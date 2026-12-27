@@ -225,7 +225,7 @@ func serveFriends(ctx context.Context, server *tsnet.Server, client *local.Clien
 		if ctx.Err() != nil {
 			return
 		}
-		ln, err := server.ListenFunnel("tcp", ":443", tsnet.FunnelTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		ln, err := server.ListenFunnel("tcp", ":443", tsnet.FunnelTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, Certificates: []tls.Certificate{cert}}))
 		if err != nil {
 			clearFunnel(ctx, client)
 			publish(FriendsStatus{State: "unavailable", Address: address})

@@ -263,9 +263,8 @@ func (h *Node) revoke(id string) error {
 	return err
 }
 
-// setRole changes an incoming grant's role in place. The grant keeps its key,
-// request and generation. Live connections close so the controller reconnects
-// under the new role; setting the current role changes nothing.
+// Removing full control permanently retires actions bound to that generation,
+// even if the app was offline until after the role was restored.
 func (h *Node) setRole(id, role string) error {
 	if h.controller {
 		return ErrControllerOnly
@@ -283,6 +282,13 @@ func (h *Node) setRole(id, role string) error {
 		return nil
 	}
 	grant := old
+	if role == RoleControlNoSSH {
+		generation, err := newRequestID()
+		if err != nil {
+			return err
+		}
+		grant.Generation = generation
+	}
 	grant.Role = role
 	h.disk.Incoming[id] = grant
 	err := h.store.save(h.disk)

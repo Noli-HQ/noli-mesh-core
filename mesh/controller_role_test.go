@@ -182,7 +182,7 @@ func TestChatOnlyRoleRefusesSSHOnly(t *testing.T) {
 	}
 }
 
-// set_role changes a grant's role in place: request ID and generation stay, the
+// A promotion keeps the request ID and generation. The
 // new role persists and governs SSH at once, and only a host's own grant with
 // a role from the closed set can be changed: a controller never raises its own.
 func TestSetRoleChangesTheGrantInPlace(t *testing.T) {
@@ -225,4 +225,23 @@ func TestSetRoleChangesTheGrantInPlace(t *testing.T) {
 	b.close()
 	b = startNode(t, network, "server", b.dir, "")
 	assertGrant(t, b, p.RequestID, RoleControlFleetSync)
+}
+
+func TestDowngradeRetiresFullControlEvenAfterRestoringIt(t *testing.T) {
+	network := newNetwork()
+	a := startNode(t, network, "controller", "", "")
+	b := startNode(t, network, "server", "", "")
+	p := pairWithRole(t, a, b, RoleControlFleetSync)
+	initial := assertGrant(t, b, p.RequestID, RoleControlFleetSync).Generation
+	mustControl(t, b, controlRequest{Op: "set_role", ControllerID: a.Node.id, Role: RoleControlNoSSH}, nil)
+	lowered := assertGrant(t, b, p.RequestID, RoleControlNoSSH).Generation
+	if lowered == initial {
+		t.Fatal("downgrade left full-control grants usable")
+	}
+	mustControl(t, b, controlRequest{Op: "set_role", ControllerID: a.Node.id, Role: RoleControl}, nil)
+	b.close()
+	b = startNode(t, network, "server", b.dir, "")
+	if assertGrant(t, b, p.RequestID, RoleControl).Generation != lowered {
+		t.Fatal("promotion or restart changed the replacement generation")
+	}
 }
