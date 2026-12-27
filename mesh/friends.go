@@ -104,17 +104,15 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.resetFriendsLocked(state)
 	}
 	r := h.run
-	if rename && r != nil {
-		// A retry while the replacement backend starts must still wait for
-		// that run's cleanup, even if the old worker finished first.
-		if !on && r.friendsDone != nil {
-			h.friends.State = "stopping"
-		}
+	// Clearing the saved label takes effect on the next run. Reconnecting
+	// here would drop private shares this node serves for other gateways.
+	restart := on && rename && r != nil
+	if restart {
 		h.run = nil
 		h.state = "starting"
 	}
 	h.mu.Unlock()
-	if rename && r != nil {
+	if restart {
 		h.stopRun(r)
 		h.startRun(h.newBackend(), false)
 	}
