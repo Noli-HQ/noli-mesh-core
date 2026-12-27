@@ -60,6 +60,18 @@ func TestPrivateShareBetweenUnpairedMachines(t *testing.T) {
 	if err != nil || json.Unmarshal(line, &caller) != nil || caller.Gateway != a.Node.id {
 		t.Fatal("missing gateway identity")
 	}
+	b.Node.mu.Lock()
+	ingresses := len(b.Node.shareIngress)
+	for ingress := range b.Node.shareIngress {
+		if _, counted := b.Node.connections[ingress]; counted {
+			b.Node.mu.Unlock()
+			t.Fatal("local share counted as a second network connection")
+		}
+	}
+	b.Node.mu.Unlock()
+	if ingresses != 1 {
+		t.Fatalf("tracked %d share ingresses, want one", ingresses)
+	}
 	if _, err = conn.Write([]byte("private\n")); err != nil {
 		t.Fatal(err)
 	}
@@ -73,6 +85,7 @@ func TestPrivateShareBetweenUnpairedMachines(t *testing.T) {
 
 func TestTailnetBoundary(t *testing.T) {
 	if !sameTailnet("machine.home.example.", "home.example") ||
+		!sameTailnet("machine.Home.example.", "home.EXAMPLE.") ||
 		sameTailnet("machine.nothome.example.", "home.example") ||
 		sameTailnet("machine.example.", "") || sameTailnet("", "home.example") {
 		t.Fatal("expected a nonempty, full suffix and machine name")

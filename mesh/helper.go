@@ -89,6 +89,7 @@ type networkRun struct {
 
 type Node struct {
 	shareDevices    map[string]int
+	shareIngress    map[net.Conn]struct{}
 	shareCount      int
 	friends         FriendsStatus
 	friendsEnabled  bool
@@ -327,12 +328,15 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 		r.friendsChanged = make(chan struct{}, 1)
 		r.friendsDone = make(chan struct{})
 		b.onSelf = r.wakeFriends
+		go h.watchFriends(r, b)
+	}
+	_, shares := h.host.(ShareHost)
+	if b, ok := backend.(*tailscaleBackend); ok && shares && !controller {
 		b.onTailnet = func(suffix string) {
 			h.mu.Lock()
 			r.tailnet = suffix
 			h.mu.Unlock()
 		}
-		go h.watchFriends(r, b)
 	}
 
 	h.mu.Unlock()
@@ -448,6 +452,9 @@ func (h *Node) closeConnectionsLocked() {
 		h.resetFriendsLocked("needs_login")
 	}
 	for conn := range h.connections {
+		conn.Close()
+	}
+	for conn := range h.shareIngress {
 		conn.Close()
 	}
 	for _, p := range h.pairs {

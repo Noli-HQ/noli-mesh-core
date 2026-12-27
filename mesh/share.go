@@ -15,8 +15,8 @@ type ShareHost interface {
 }
 
 func sameTailnet(dnsName, suffix string) bool {
-	suffix = strings.TrimSuffix(suffix, ".")
-	name := strings.TrimSuffix(dnsName, ".")
+	suffix = strings.ToLower(strings.TrimSuffix(suffix, "."))
+	name := strings.ToLower(strings.TrimSuffix(dnsName, "."))
 	return suffix != "" && len(name) > len(suffix)+1 && strings.HasSuffix(name, "."+suffix)
 }
 
@@ -41,12 +41,15 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	}
 	if h.shareDevices == nil {
 		h.shareDevices = make(map[string]int)
+		h.shareIngress = make(map[net.Conn]struct{})
 	}
+	var local net.Conn
 	h.shareCount++
 	h.shareDevices[device]++
 	h.mu.Unlock()
 	defer func() {
 		h.mu.Lock()
+		delete(h.shareIngress, local)
 		h.shareCount--
 		h.shareDevices[device]--
 		if h.shareDevices[device] == 0 {
@@ -54,7 +57,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		}
 		h.mu.Unlock()
 	}()
-	local, err := host.DialShareIngress(ctx)
+	local, err = host.DialShareIngress(ctx)
 	if err != nil {
 		http.Error(w, "share service unavailable", 503)
 		return
@@ -66,10 +69,14 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	}
 	defer h.untrack(conn)
 	defer conn.Close()
-	if h.track(r, local) != nil {
+	// The network half already counts against Mesh's connection limit.
+	h.mu.Lock()
+	if h.run != r || !h.disk.Enabled || h.state != "online" {
+		h.mu.Unlock()
 		return
 	}
-	defer h.untrack(local)
+	h.shareIngress[local] = struct{}{}
+	h.mu.Unlock()
 	local.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	key := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	if writeJSON(local, struct {
