@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"golang.org/x/time/rate"
 	"tailscale.com/client/local"
@@ -36,6 +37,32 @@ func TestFunnelStartupWatchStopsWithSharing(t *testing.T) {
 	if _, err := client.WatchIPNBus(context.Background(), ipn.NotifyInitialState); !called || !errors.Is(err, context.Canceled) {
 		t.Fatal("startup did not observe cancellation", err)
 	}
+}
+
+func TestOffReportsFailedRestartOnFirstRequestAndRetry(t *testing.T) {
+	r := &networkRun{ctx: context.Background(), started: make(chan struct{}), friendsDone: make(chan struct{})}
+	close(r.started)
+	h := &Node{run: r, state: "error", friends: FriendsStatus{State: "stopping"}}
+	h.watchFriends(r, &tailscaleBackend{})
+	if h.friends.State != "unavailable" {
+		t.Fatal("waiting for cleanup with no local client", h.friends)
+	}
+	if err := h.SetFriends(false, nil); err != nil || h.friends.State != "unavailable" {
+		t.Fatal("retry waited for an exited worker", h.friends, err)
+	}
+}
+
+func TestFunnelCleanupBoundsAnUnresponsiveLocalClient(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &local.Client{OmitAuth: true, Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		})}
+		start := time.Now()
+		if err := clearFunnel(context.Background(), client); !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Second {
+			t.Fatal("cleanup did not respect its deadline", err, time.Since(start))
+		}
+	})
 }
 
 func TestOffWaitsForRestartAndRechecksFunnelAfterReconnect(t *testing.T) {

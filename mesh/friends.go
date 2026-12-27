@@ -73,7 +73,12 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.friendsEnabled = false
 		state := "off"
 		if h.run != nil && h.run.friendsDone != nil {
-			state = "stopping"
+			select {
+			case <-h.run.friendsDone:
+				state = "unavailable"
+			default:
+				state = "stopping"
+			}
 		}
 		h.resetFriendsLocked(state)
 	}
@@ -119,7 +124,14 @@ func (h *Node) SetFriends(on bool, name *string) error {
 // One owner of the serve configuration per run. A quick off/on cannot let
 // an old listener's cleanup remove a new listener.
 func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
-	defer close(r.friendsDone)
+	defer func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		if h.run == r && h.friends.State == "stopping" {
+			h.friends.State = "unavailable"
+		}
+		close(r.friendsDone)
+	}()
 	select {
 	case <-r.ctx.Done():
 		return
@@ -173,9 +185,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 			}
 		}
 		if !cleaned || stopping {
-			cleanup, cancel := context.WithTimeout(r.ctx, 10*time.Second)
-			cleaned = clearFunnel(cleanup, client) == nil
-			cancel()
+			cleaned = clearFunnel(r.ctx, client) == nil
 			h.mu.Lock()
 			if h.run == r && revision == h.friendsRevision {
 				if !cleaned {
@@ -233,6 +243,8 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 }
 
 func clearFunnel(ctx context.Context, client *local.Client) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
 	sc, err := client.GetServeConfig(ctx)
 	if err != nil || sc == nil || len(sc.AllowFunnel) == 0 {
 		return err

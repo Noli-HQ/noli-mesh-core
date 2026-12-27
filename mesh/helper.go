@@ -424,6 +424,7 @@ func (h *Node) runError(r *networkRun, message string) {
 		h.state = "error"
 		h.lastError = &message
 		h.closeConnectionsLocked()
+		r.wakeFriends()
 	}
 }
 func (h *Node) closeConnectionsLocked() {
