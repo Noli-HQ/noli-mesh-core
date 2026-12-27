@@ -3,10 +3,13 @@ package mesh
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
+	"strings"
 	"testing"
+	"testing/synctest"
 
 	"golang.org/x/time/rate"
 	"tailscale.com/client/local"
@@ -33,6 +36,77 @@ func TestFunnelStartupWatchStopsWithSharing(t *testing.T) {
 	if _, err := client.WatchIPNBus(context.Background(), ipn.NotifyInitialState); !called || !errors.Is(err, context.Canceled) {
 		t.Fatal("startup did not observe cancellation", err)
 	}
+}
+
+func TestOffWaitsForRestartAndRechecksFunnelAfterReconnect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		r := &networkRun{ctx: ctx, started: make(chan struct{}), friendsChanged: make(chan struct{}, 1), friendsDone: make(chan struct{})}
+		close(r.started)
+		h := &Node{run: r, state: "online", friends: FriendsStatus{State: "off"}}
+		var stale, refuse bool
+		checks := 0
+		client := &local.Client{OmitAuth: true, Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
+			body := "{}"
+			if req.Method == "GET" {
+				checks++
+				if stale {
+					body = `{"AllowFunnel":{"demo.example:443":true}}`
+				}
+			} else if refuse {
+				return nil, net.ErrClosed
+			} else {
+				stale = false
+			}
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		go h.watchFriends(r, &tailscaleBackend{client: client})
+		r.wakeFriends()
+		synctest.Wait()
+		if checks != 1 {
+			t.Fatal("startup did not check the saved configuration")
+		}
+		transition := func(state string) {
+			h.mu.Lock()
+			h.state = state
+			h.mu.Unlock()
+			r.wakeFriends()
+			synctest.Wait()
+		}
+		stale = true
+		transition("starting")
+		for range 2 {
+			if err := h.SetFriends(false, nil); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if h.friends.State != "stopping" || checks != 1 {
+				t.Fatal("premature confirmation", h.friends)
+			}
+		}
+		refuse = true
+		transition("online")
+		if h.friends.State != "unavailable" || !stale {
+			t.Fatal("lost cleanup failure")
+		}
+		refuse = false
+		if err := h.SetFriends(false, nil); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if h.friends.State != "off" || stale {
+			t.Fatal("failed to remove the public grant")
+		}
+		transition("starting")
+		stale = true
+		transition("online")
+		if stale {
+			t.Fatal("reused the previous online check")
+		}
+		cancel()
+		<-r.friendsDone
+	})
 }
 
 type funnelWaitBackend struct {

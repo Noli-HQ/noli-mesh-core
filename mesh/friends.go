@@ -72,7 +72,7 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		// The old name can be retried. Never keep a public listener alive for a disk write.
 		h.friendsEnabled = false
 		state := "off"
-		if h.run != nil && h.run.friendsDone != nil && h.state == "online" {
+		if h.run != nil && h.run.friendsDone != nil {
 			state = "stopping"
 		}
 		h.resetFriendsLocked(state)
@@ -100,6 +100,11 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	}
 	r := h.run
 	if rename && r != nil {
+		// A retry while the replacement backend starts must still wait for
+		// that run's cleanup, even if the old worker finished first.
+		if !on && r.friendsDone != nil {
+			h.friends.State = "stopping"
+		}
 		h.run = nil
 		h.state = "starting"
 	}
@@ -126,17 +131,19 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 	}
 	var stop context.CancelFunc
 	var done chan struct{}
+	var cleaned bool
 	closeListener := func() {
 		if stop != nil {
 			stop()
 			<-done
 			stop = nil
+			// Closing tsnet's listener only removes grants that it added itself.
+			cleaned = false
 		}
 	}
 	defer closeListener()
 	var lastRevision uint64
 	var lastHost string
-	var cleaned bool
 	for {
 		select {
 		case <-r.ctx.Done():
@@ -146,13 +153,24 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		h.mu.Lock()
 		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
 		stopping := h.friends.State == "stopping"
+		starting := h.state == "starting" || h.run != r
 		h.mu.Unlock()
-		if !online {
-			closeListener()
-			continue
+		host := ""
+		if online && enabled {
+			st, err := client.StatusWithoutPeers(r.ctx)
+			if err == nil && st.Self != nil && ipn.CheckFunnelAccess(443, st.Self) == nil && len(st.CertDomains) > 0 {
+				host = strings.TrimSuffix(st.CertDomains[0], ".")
+			}
+			if stop != nil && revision == lastRevision && host == lastHost {
+				continue
+			}
 		}
-		if !enabled {
-			closeListener()
+		closeListener()
+		if !online {
+			cleaned = false
+			if !stopping || starting {
+				continue
+			}
 		}
 		if !cleaned || stopping {
 			cleanup, cancel := context.WithTimeout(r.ctx, 10*time.Second)
@@ -168,18 +186,14 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 			}
 			h.mu.Unlock()
 		}
+		if !online {
+			// Recheck the saved configuration after reconnecting.
+			cleaned = false
+			continue
+		}
 		if !cleaned || !enabled {
 			continue
 		}
-		host := ""
-		st, err := client.StatusWithoutPeers(r.ctx)
-		if err == nil && st.Self != nil && ipn.CheckFunnelAccess(443, st.Self) == nil && len(st.CertDomains) > 0 {
-			host = strings.TrimSuffix(st.CertDomains[0], ".")
-		}
-		if stop != nil && revision == lastRevision && host == lastHost {
-			continue
-		}
-		closeListener()
 		lastHost, lastRevision = host, revision
 		ctx, cancel := context.WithCancel(r.ctx)
 		h.mu.Lock()
