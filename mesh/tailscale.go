@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -111,6 +112,7 @@ const stateStorageFailed = "storage_failed"
 
 type tailscaleBackend struct {
 	onSelf      func()
+	funnelStart context.Context
 	server      *tsnet.Server
 	protected   *protectedTailscale
 	initialized bool
@@ -191,6 +193,12 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	// child can stall before exec, so logout, status and shutdown hung behind
 	// it (noli-mesh-core#9). OmitAuth keeps every request in memory.
 	client := &local.Client{Dial: inMemory.Dial, OmitAuth: true}
+	if b.onSelf != nil {
+		// ListenFunnel uses tsnet's own LocalClient. Configure it before first use,
+		// keeping the Mesh status watcher on the separate client above.
+		inMemory.OmitAuth = true
+		inMemory.Transport = funnelTransport{b, &http.Transport{DialContext: inMemory.Dial, DisableKeepAlives: true}}
+	}
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()

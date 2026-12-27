@@ -474,13 +474,15 @@ func (h *Node) stopRun(r *networkRun) {
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
 	<-r.started
-	if r.friendsDone != nil {
-		<-r.friendsDone
-	}
 	if r.server != nil {
 		r.server.Close()
 	}
+	// ListenFunnel waits for Running on tsnet's own context. Close the backend
+	// to release that wait before joining the worker.
 	r.backend.close()
+	if r.friendsDone != nil {
+		<-r.friendsDone
+	}
 }
 func (h *Node) disconnect() error {
 	h.lifecycle.Lock()

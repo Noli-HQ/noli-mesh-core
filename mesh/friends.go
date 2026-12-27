@@ -213,7 +213,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 				}
 				return
 			}
-			serveFriends(ctx, b.server, client, h.host.(FriendsHost), host, publish)
+			serveFriends(ctx, b, client, h.host.(FriendsHost), host, publish)
 		}()
 	}
 }
@@ -227,7 +227,46 @@ func clearFunnel(ctx context.Context, client *local.Client) error {
 	return client.SetServeConfig(ctx, sc)
 }
 
-func serveFriends(ctx context.Context, server *tsnet.Server, client *local.Client, host FriendsHost, address string, publish func(FriendsStatus)) {
+// tsnet 1.102.5 calls Up(context.Background()) inside ListenFunnel. An
+// already-streaming LocalAPI watch can outlive HTTP server shutdown. Bind
+// that watch to the current attempt so Off and Mesh shutdown both cancel it.
+type funnelTransport struct {
+	backend *tailscaleBackend
+	base    http.RoundTripper
+}
+
+func (t funnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Path == "/localapi/v0/watch-ipn-bus" && req.Context().Done() == nil {
+		t.backend.mu.RLock()
+		ctx := t.backend.funnelStart
+		t.backend.mu.RUnlock()
+		if ctx != nil {
+			req = req.WithContext(ctx)
+		}
+	}
+	return t.base.RoundTrip(req)
+}
+
+func (b *tailscaleBackend) listenFunnel(ctx context.Context, cert tls.Certificate) (net.Listener, error) {
+	start, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	b.mu.Lock()
+	b.funnelStart = start
+	b.mu.Unlock()
+	ln, err := b.server.ListenFunnel("tcp", ":443", tsnet.FunnelTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, Certificates: []tls.Certificate{cert}}))
+	b.mu.Lock()
+	b.funnelStart = nil
+	b.mu.Unlock()
+	if start.Err() != nil {
+		if ln != nil {
+			ln.Close()
+		}
+		return nil, start.Err()
+	}
+	return ln, err
+}
+
+func serveFriends(ctx context.Context, b *tailscaleBackend, client *local.Client, host FriendsHost, address string, publish func(FriendsStatus)) {
 	publish(FriendsStatus{State: "starting", Address: address})
 	for ctx.Err() == nil {
 		req, end := context.WithTimeout(ctx, 3*time.Minute)
@@ -241,7 +280,7 @@ func serveFriends(ctx context.Context, server *tsnet.Server, client *local.Clien
 		if ctx.Err() != nil {
 			return
 		}
-		ln, err := server.ListenFunnel("tcp", ":443", tsnet.FunnelTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}, Certificates: []tls.Certificate{cert}}))
+		ln, err := b.listenFunnel(ctx, cert)
 		if err != nil {
 			clearFunnel(ctx, client)
 			publish(FriendsStatus{State: "unavailable", Address: address})

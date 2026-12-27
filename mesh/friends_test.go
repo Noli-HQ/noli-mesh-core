@@ -2,11 +2,58 @@ package mesh
 
 import (
 	"context"
-	"golang.org/x/time/rate"
+	"errors"
 	"net"
+	"net/http"
 	"net/netip"
 	"testing"
+
+	"golang.org/x/time/rate"
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
 )
+
+type watchRequest func(*http.Request) (*http.Response, error)
+
+func (f watchRequest) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestFunnelStartupWatchStopsWithSharing(t *testing.T) {
+	start, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &tailscaleBackend{funnelStart: start}
+	called := false
+	client := &local.Client{OmitAuth: true, Transport: funnelTransport{b, watchRequest(func(r *http.Request) (*http.Response, error) {
+		called = true
+		cancel()
+		if r.Context().Err() != context.Canceled {
+			t.Fatal("the pinned LocalAPI watch is still using a background context")
+		}
+		return nil, r.Context().Err()
+	})}}
+	if _, err := client.WatchIPNBus(context.Background(), ipn.NotifyInitialState); !called || !errors.Is(err, context.Canceled) {
+		t.Fatal("startup did not observe cancellation", err)
+	}
+}
+
+type funnelWaitBackend struct {
+	*testBackend
+	stopped chan struct{}
+}
+
+func (b *funnelWaitBackend) close() { close(b.stopped) }
+
+func TestMeshShutdownClosesBackendBeforeWaitingForFunnel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := &funnelWaitBackend{stopped: make(chan struct{})}
+	r := &networkRun{backend: b, ctx: ctx, cancel: cancel, started: make(chan struct{}), friendsDone: b.stopped}
+	close(r.started)
+	h := &Node{}
+	h.stopRun(r)
+	if ctx.Err() == nil {
+		t.Fatal("worker still allowed to publish after shutdown")
+	}
+}
 
 type friendsHost struct{ testHost }
 
