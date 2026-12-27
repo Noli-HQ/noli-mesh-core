@@ -210,7 +210,7 @@ Assets: `manifest.json`, plus each pair below:
 - `manifest-ios.json`, `noli-mesh-ios.tar.gz`
 - `manifest-android.json`, `noli-mesh-android.tar.gz`
 
-`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 4`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
+`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 5`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
 
 ### Desktop helpers
 
@@ -287,3 +287,10 @@ The lock is the trust root; the manifest's SHA-256 pins every file hash inside i
 ### Publication and integrity
 
 Public downloads require no credentials. Publication uses only `GITHUB_TOKEN` through `gh release`. The publisher preflights existing assets and refuses differing bytes before uploading; byte-identical complete releases and partial drafts can be safely retried without replacing any asset. Consumers must retain independent trusted SHA-256 pins, verify every downloaded/cached byte, refuse mismatched contracts/source/targets and never select `latest` or silently rebuild from source.
+
+
+## Friends on desktop
+
+Desktop IPC 5 adds an optional `friends` status and two private control operations. The desktop host must explicitly request `friends_on` with a DNS label in `public_name` after every helper start. The label persists independently of the display name. `friends_off` retains it unless given an empty label. A controller-only or protected node cannot enable this listener.
+
+Public TLS terminates here. After a JSON line containing the source IP in `address`, the helper sends HTTP/1.1 only to the separate `<ingress>.friends` endpoint. It grants no Mesh identity. Never serve ordinary ingress routes there. Status may include a Tailscale approval URL and reports the public address separately from the reachability check. While enabling, the check looks up that name through Cloudflare's public resolver and requests the fixed invitation page with no credential.

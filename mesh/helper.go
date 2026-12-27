@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -44,6 +45,7 @@ type pendingPair struct {
 }
 
 type Status struct {
+	Friends     *FriendsStatus `json:"friends,omitempty"`
 	Enabled     bool           `json:"enabled"`
 	State       string         `json:"state"`
 	AuthURL     *string        `json:"auth_url"`
@@ -54,19 +56,21 @@ type Status struct {
 	Servers     []PairedServer `json:"servers"`
 	Controllers []Controller   `json:"controllers"`
 	Pairings    []Pairing      `json:"pairings"`
-	ContextAPI uint32 `json:"context_api"`
+	ContextAPI  uint32         `json:"context_api"`
 	// StateReset names why protected state was replaced by a new identity
 	// (StateReset* constants). Empty for desktop state and after acknowledgement.
 	StateReset string `json:"state_reset,omitempty"`
 }
 
 type networkRun struct {
-	backend  networkBackend
-	identity tls.Certificate
-	id       string
-	ctx      context.Context
-	cancel   context.CancelFunc
-	started  chan struct{}
+	friendsChanged chan struct{}
+	friendsDone    chan struct{}
+	backend        networkBackend
+	identity       tls.Certificate
+	id             string
+	ctx            context.Context
+	cancel         context.CancelFunc
+	started        chan struct{}
 	// Signalled each time the run comes online, so discovery runs then rather than waiting
 	// for its next interval. Before the first netmap a pass would find nobody.
 	online chan struct{}
@@ -81,19 +85,23 @@ type networkRun struct {
 }
 
 type Node struct {
+	friends         FriendsStatus
+	friendsEnabled  bool
+	friendsRevision uint64
+	friendsCancel   context.CancelFunc
 	// mu wakes status waiters on every unlock (events.go).
-	mu          stateMutex
-	lifecycle   lifecycleLock
-	discovery   sync.Mutex
-	store       *stateStore
-	disk        diskState
-	identity    tls.Certificate
-	id          string
-	name        string
-	host        Host
-	state       string
-	authURL     *string
-	lastError   *string
+	mu        stateMutex
+	lifecycle lifecycleLock
+	discovery sync.Mutex
+	store     *stateStore
+	disk      diskState
+	identity  tls.Certificate
+	id        string
+	name      string
+	host      Host
+	state     string
+	authURL   *string
+	lastError *string
 	// discoveryWarning is runtime-only and never replaces lastError.
 	discoveryWarning *string
 	// carried holds the peers the last discovery pass kept without finishing
@@ -101,14 +109,14 @@ type Node struct {
 	carried map[string]bool
 	// discoveryDeadline replaces the 8 s pass bound when set (tests). Guarded by discovery.
 	discoveryDeadline time.Duration
-	run         *networkRun
-	pairs       map[string]*pendingPair
-	connections map[net.Conn]struct{}
-	inbound     map[string]map[net.Conn]struct{}
-	outbound    map[string]map[net.Conn]struct{}
-	contextActive int
-	closed      bool
-	controller  bool
+	run               *networkRun
+	pairs             map[string]*pendingPair
+	connections       map[net.Conn]struct{}
+	inbound           map[string]map[net.Conn]struct{}
+	outbound          map[string]map[net.Conn]struct{}
+	contextActive     int
+	closed            bool
+	controller        bool
 	// newBackend builds each run's network backend from this node's store.
 	newBackend func() networkBackend
 	// suspended is set by Suspend until Resume, Enable, Disconnect or Logout.
@@ -179,7 +187,21 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 	h := &Node{store: store, disk: state, identity: identity, id: id, name: cleanName(name), host: host,
 		state: "disabled", pairs: map[string]*pendingPair{}, connections: map[net.Conn]struct{}{},
 		inbound: map[string]map[net.Conn]struct{}{}, outbound: map[string]map[net.Conn]struct{}{}, controller: controller}
-	h.newBackend = func() networkBackend { return store.newBackend(h.name) }
+	if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
+		public, _, err := readPrivateFile(filepath.Join(dir, "public-name"), 63)
+		if err != nil || len(public) > 0 && !validPublicName(string(public)) {
+			store.close()
+			return nil, ErrStateUnreadable
+		}
+		h.friends = FriendsStatus{State: "off", PublicName: string(public)}
+	}
+	h.newBackend = func() networkBackend {
+		b := store.newBackend(h.name)
+		if h.friends.PublicName != "" {
+			b.(*tailscaleBackend).server.Hostname = h.friends.PublicName
+		}
+		return b
+	}
 	return h, nil
 }
 
@@ -194,6 +216,10 @@ func (h *Node) statusLocked() Status {
 	s := Status{Enabled: h.disk.Enabled, State: h.state, AuthURL: h.authURL, Error: h.lastError,
 		InstanceID: h.id, Name: h.name, Peers: []Peer{}, Servers: []PairedServer{}, Controllers: []Controller{}, Pairings: []Pairing{},
 		StateReset: h.disk.StateReset}
+	if h.friends.State != "" {
+		f := h.friends
+		s.Friends = &f
+	}
 	if s.Error == nil && h.state == "online" {
 		s.Error = h.discoveryWarning
 	}
@@ -286,6 +312,13 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 	h.mu.Lock()
 	r := &networkRun{backend: backend, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1)}
 	controller := h.controller
+	if b, ok := backend.(*tailscaleBackend); ok && h.friends.State != "" {
+		r.friendsChanged = make(chan struct{}, 1)
+		r.friendsDone = make(chan struct{})
+		b.onSelf = r.wakeFriends
+		go h.watchFriends(r, b)
+	}
+
 	h.mu.Unlock()
 	if !controller {
 		h.newMeshServer(r)
@@ -321,6 +354,9 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 				case r.online <- struct{}{}:
 				default:
 				}
+			}
+			if state != h.state {
+				r.wakeFriends()
 			}
 			h.state, h.authURL = state, nil
 			if auth != "" && safeAuthURL(auth) {
@@ -391,6 +427,9 @@ func (h *Node) runError(r *networkRun, message string) {
 	}
 }
 func (h *Node) closeConnectionsLocked() {
+	if h.friendsEnabled {
+		h.resetFriendsLocked("needs_login")
+	}
 	for conn := range h.connections {
 		conn.Close()
 	}
@@ -435,6 +474,9 @@ func (h *Node) stopRun(r *networkRun) {
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
 	<-r.started
+	if r.friendsDone != nil {
+		<-r.friendsDone
+	}
 	if r.server != nil {
 		r.server.Close()
 	}

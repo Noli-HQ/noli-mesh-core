@@ -110,6 +110,7 @@ type networkBackend interface {
 const stateStorageFailed = "storage_failed"
 
 type tailscaleBackend struct {
+	onSelf      func()
 	server      *tsnet.Server
 	protected   *protectedTailscale
 	initialized bool
@@ -210,6 +211,9 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 					update("error", "")
 				}
 				return
+			}
+			if n.SelfChange != nil && b.onSelf != nil {
+				b.onSelf()
 			}
 			if state == statePolicyRequiresLogs {
 				continue

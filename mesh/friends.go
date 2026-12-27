@@ -1,0 +1,377 @@
+package mesh
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"net"
+	"net/http"
+	"net/netip"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+	"tailscale.com/client/local"
+	"tailscale.com/ipn"
+	"tailscale.com/tsnet"
+)
+
+// FriendsHost must never dial the authenticated Mesh ingress for public traffic.
+type FriendsHost interface {
+	DialFriendsIngress(context.Context) (net.Conn, error)
+}
+
+type FriendsStatus struct {
+	State       string `json:"state"`
+	PublicName  string `json:"public_name,omitempty"`
+	Address     string `json:"address,omitempty"`
+	ApprovalURL string `json:"approval_url,omitempty"`
+	Check       string `json:"check,omitempty"`
+}
+
+var publicLabel = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+
+func validPublicName(name string) bool { return publicLabel.MatchString(name) }
+
+func (r *networkRun) wakeFriends() {
+	if r != nil && r.friendsChanged != nil {
+		select {
+		case r.friendsChanged <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (h *Node) resetFriendsLocked(state string) {
+	if h.friendsCancel != nil {
+		h.friendsCancel()
+		h.friendsCancel = nil
+	}
+	h.friendsRevision++
+	h.friends = FriendsStatus{State: state, PublicName: h.friends.PublicName}
+	h.run.wakeFriends()
+}
+
+// SetFriends persists only the name. The host must opt in again after each
+// process start, once its policy and dedicated listener are ready.
+func (h *Node) SetFriends(on bool, name *string) error {
+	h.lifecycle.Lock()
+	defer h.lifecycle.Unlock()
+	h.mu.Lock()
+	if h.closed || h.friends.State == "" {
+		h.mu.Unlock()
+		return errors.New("friends unavailable")
+	}
+	current := h.friends.PublicName
+	h.mu.Unlock()
+	if on && (name == nil || !validPublicName(*name)) || !on && name != nil && *name != "" {
+		return errors.New("invalid public name")
+	}
+	rename := name != nil && *name != current
+	if rename {
+		if err := writePrivateFile(h.store.dir, "public-name", []byte(*name), h.store.sync); err != nil {
+			return errors.New("cannot store public name")
+		}
+	}
+	h.mu.Lock()
+	if rename {
+		h.friends.PublicName = *name
+	}
+	h.friendsEnabled = on
+	state := "off"
+	if on {
+		state = "needs_login"
+		if h.state == "online" {
+			state = "starting"
+		}
+	}
+	h.resetFriendsLocked(state)
+	r := h.run
+	if rename && r != nil {
+		h.run = nil
+		h.state = "starting"
+	}
+	h.mu.Unlock()
+	if rename && r != nil {
+		h.stopRun(r)
+		h.startRun(h.newBackend(), false)
+	}
+	return nil
+}
+
+// One owner of the serve configuration per run. A quick off/on cannot let
+// an old listener's cleanup remove a new listener.
+func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
+	defer close(r.friendsDone)
+	select {
+	case <-r.ctx.Done():
+		return
+	case <-r.started:
+	}
+	client, err := b.localClient()
+	if err != nil {
+		return
+	}
+	var stop context.CancelFunc
+	var done chan struct{}
+	closeListener := func() {
+		if stop != nil {
+			stop()
+			<-done
+			stop = nil
+		}
+	}
+	defer closeListener()
+	var lastRevision uint64
+	var lastHost string
+	var cleaned bool
+	for {
+		select {
+		case <-r.ctx.Done():
+			return
+		case <-r.friendsChanged:
+		}
+		h.mu.Lock()
+		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
+		h.mu.Unlock()
+		if !online {
+			closeListener()
+			continue
+		}
+		if !cleaned {
+			if clearFunnel(r.ctx, client) != nil {
+				h.mu.Lock()
+				if h.run == r && revision == h.friendsRevision {
+					h.friends.State = "unavailable"
+				}
+				h.mu.Unlock()
+				continue
+			}
+			cleaned = true
+		}
+		if !enabled {
+			closeListener()
+			continue
+		}
+		host := ""
+		st, err := client.StatusWithoutPeers(r.ctx)
+		if err == nil && st.Self != nil && ipn.CheckFunnelAccess(443, st.Self) == nil && len(st.CertDomains) > 0 {
+			host = strings.TrimSuffix(st.CertDomains[0], ".")
+		}
+		if stop != nil && revision == lastRevision && host == lastHost {
+			continue
+		}
+		closeListener()
+		lastHost, lastRevision = host, revision
+		ctx, cancel := context.WithCancel(r.ctx)
+		h.mu.Lock()
+		if h.run != r || h.friendsRevision != revision || !h.friendsEnabled || h.state != "online" {
+			h.mu.Unlock()
+			cancel()
+			continue
+		}
+		h.friendsCancel = cancel
+		h.mu.Unlock()
+		stop = cancel
+		done = make(chan struct{})
+		publish := func(s FriendsStatus) {
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.run == r && ctx.Err() == nil && h.friendsRevision == revision {
+				s.PublicName = h.friends.PublicName
+				h.friends = s
+			}
+		}
+		go func() {
+			defer close(done)
+			if host == "" {
+				req, finish := context.WithTimeout(ctx, 20*time.Second)
+				defer finish()
+				info, err := client.QueryFeature(req, "funnel")
+				if err == nil && safeAuthURL(info.URL) && strings.HasPrefix(info.URL, "https://login.tailscale.com/") {
+					publish(FriendsStatus{State: "needs_approval", ApprovalURL: info.URL})
+				} else {
+					publish(FriendsStatus{State: "not_allowed"})
+				}
+				return
+			}
+			serveFriends(ctx, b.server, client, h.host.(FriendsHost), host, publish)
+		}()
+	}
+}
+
+func clearFunnel(ctx context.Context, client *local.Client) error {
+	sc, err := client.GetServeConfig(ctx)
+	if err != nil || sc == nil || len(sc.AllowFunnel) == 0 {
+		return err
+	}
+	sc.AllowFunnel = nil
+	return client.SetServeConfig(ctx, sc)
+}
+
+func serveFriends(ctx context.Context, server *tsnet.Server, client *local.Client, host FriendsHost, address string, publish func(FriendsStatus)) {
+	publish(FriendsStatus{State: "starting", Address: address})
+	for ctx.Err() == nil {
+		req, end := context.WithTimeout(ctx, 3*time.Minute)
+		certPEM, keyPEM, err := client.CertPair(req, address)
+		end()
+		cert, parseErr := tls.X509KeyPair(certPEM, keyPEM)
+		if err != nil || parseErr != nil || cert.Leaf == nil || cert.Leaf.VerifyHostname(address) != nil || time.Until(cert.Leaf.NotAfter) < 7*24*time.Hour {
+			publish(FriendsStatus{State: "certificate_error", Address: address})
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		ln, err := server.ListenFunnel("tcp", ":443", tsnet.FunnelTLSConfig(&tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}}))
+		if err != nil {
+			clearFunnel(ctx, client)
+			publish(FriendsStatus{State: "unavailable", Address: address})
+			return
+		}
+		active, stop := context.WithCancel(ctx)
+		closed := make(chan struct{})
+		context.AfterFunc(active, func() { defer close(closed); ln.Close() })
+		renew := time.AfterFunc(max(time.Hour, time.Until(cert.Leaf.NotAfter)-14*24*time.Hour), stop)
+		publish(FriendsStatus{State: "on", Address: address, Check: "pending"})
+		go checkFriends(active, address, publish)
+		acceptFriends(active, ln, host)
+		failed := active.Err() == nil
+		stop()
+		renew.Stop()
+		<-closed
+		if failed {
+			publish(FriendsStatus{State: "unavailable", Address: address})
+			return
+		}
+	}
+}
+
+type friendLimits struct {
+	mu      sync.Mutex
+	total   int
+	callers map[netip.Addr]int
+	rate    *rate.Limiter
+}
+
+func (l *friendLimits) reserve(ip netip.Addr) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !ip.IsValid() || l.total >= 256 || l.callers[ip] >= 48 || !l.rate.Allow() {
+		return false
+	}
+	l.callers[ip]++
+	l.total++
+	return true
+}
+func (l *friendLimits) release(ip netip.Addr) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.total--
+	l.callers[ip]--
+	if l.callers[ip] == 0 {
+		delete(l.callers, ip)
+	}
+}
+
+func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
+	limits := friendLimits{callers: make(map[netip.Addr]int), rate: rate.NewLimiter(20, 20)}
+	for ctx.Err() == nil {
+		raw, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		c, ok := raw.(*tls.Conn)
+		if !ok {
+			raw.Close()
+			continue
+		}
+		src, _ := netip.ParseAddrPort(c.RemoteAddr().String())
+		if f, ok := c.NetConn().(*ipn.FunnelConn); ok {
+			src = f.Src
+		}
+		ip := src.Addr().Unmap()
+		if !limits.reserve(ip) {
+			c.NetConn().Close()
+			continue
+		}
+		go func() {
+			defer limits.release(ip)
+			defer c.Close()
+			cancel := context.AfterFunc(ctx, func() { c.NetConn().Close() })
+			defer cancel()
+			deadline := time.Now().Add(10 * time.Second)
+			c.SetDeadline(deadline)
+			if c.HandshakeContext(ctx) != nil {
+				return
+			}
+			dial, finish := context.WithDeadline(ctx, deadline)
+			local, err := host.DialFriendsIngress(dial)
+			finish()
+			if err != nil {
+				return
+			}
+			defer local.Close()
+			local.SetWriteDeadline(deadline)
+			if writeJSON(local, struct {
+				Address string `json:"address"`
+			}{ip.String()}) != nil {
+				return
+			}
+			local.SetWriteDeadline(time.Time{})
+			c.SetDeadline(time.Time{})
+			bridge(c, local)
+		}()
+	}
+}
+
+func checkFriends(ctx context.Context, address string, publish func(FriendsStatus)) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
+	resolver := net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+		var d net.Dialer
+		return d.DialContext(ctx, network, "1.1.1.1:53")
+	}}
+	check := "unverified"
+	for delay := 5 * time.Second; ctx.Err() == nil; delay = min(delay*2, time.Minute) {
+		req, finish := context.WithTimeout(ctx, 10*time.Second)
+		ips, _ := resolver.LookupNetIP(req, "ip", address)
+		ok := false
+		for _, ip := range ips {
+			ip = ip.Unmap()
+			if !ip.IsGlobalUnicast() || ip.IsPrivate() || netip.MustParsePrefix("100.64.0.0/10").Contains(ip) {
+				continue
+			}
+			tr := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", netip.AddrPortFrom(ip, 443).String())
+			}}
+			request, err := http.NewRequestWithContext(req, "GET", "https://"+address+"/join", nil)
+			if err != nil {
+				break
+			}
+			resp, err := tr.RoundTrip(request)
+			if err == nil {
+				resp.Body.Close()
+				ok = resp.StatusCode == 200 && resp.Header.Get("X-Noli-Friends") == "1"
+			}
+			if ok {
+				break
+			}
+		}
+		finish()
+		if ok {
+			check = "reachable"
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(delay):
+		}
+	}
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		publish(FriendsStatus{State: "on", Address: address, Check: check})
+	}
+}

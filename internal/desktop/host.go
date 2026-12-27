@@ -32,6 +32,10 @@ func (h *Host) DialContextIngress(ctx context.Context) (net.Conn, error) {
 	return dialLocal(ctx, h.ingress+".context")
 }
 
+func (h *Host) DialFriendsIngress(ctx context.Context) (net.Conn, error) {
+	return dialLocal(ctx, h.ingress+".friends")
+}
+
 func (h *Host) ReserveSSH() (func(), bool) { return h.ssh.ReserveSSH() }
 
 func (h *Host) ServeSSH(ctx context.Context, conn net.Conn, key crypto.PrivateKey) {

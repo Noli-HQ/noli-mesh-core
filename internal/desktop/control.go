@@ -43,7 +43,8 @@ type controlRequest struct {
 	// Forwarded is dial's and refused on any other op: the caller bridges this
 	// tunnel to something other than itself, such as a loopback port. The
 	// server is told, so it can refuse to grant anything on identity alone.
-	Forwarded *bool `json:"forwarded,omitempty"`
+	PublicName *string `json:"public_name,omitempty"`
+	Forwarded  *bool   `json:"forwarded,omitempty"`
 }
 
 // dialReply is dial's value: whether the tunnel was marked forwarded, so a
@@ -54,6 +55,9 @@ type dialReply struct {
 
 // validControlRequest refuses fields that belong to another op.
 func validControlRequest(req controlRequest) bool {
+	if req.PublicName != nil && req.Op != "friends_on" && req.Op != "friends_off" {
+		return false
+	}
 	if req.Role != "" && req.Op != "pair_approve" && req.Op != "set_role" {
 		return false
 	}
@@ -181,6 +185,11 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		if errors.Is(err, context.Canceled) {
 			// The client closed its connection; nobody reads a reply.
 			return
+		}
+	case "friends_on", "friends_off":
+		err = h.SetFriends(req.Op == "friends_on", req.PublicName)
+		if err == nil {
+			value = h.Status()
 		}
 	case "login":
 		err = h.Enable(true)
