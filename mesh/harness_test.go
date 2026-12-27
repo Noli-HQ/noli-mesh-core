@@ -79,11 +79,11 @@ func (b *testBackend) peers(ctx context.Context) ([]networkPeer, error) {
 	}
 	return peers, nil
 }
-func (b *testBackend) peerID(_ context.Context, remote string) (string, error) {
+func (b *testBackend) peerID(_ context.Context, remote string, requireSameTailnet bool) (string, error) {
 	b.network.mu.Lock()
 	defer b.network.mu.Unlock()
 	id := b.network.callers[remote]
-	if id == "" {
+	if id == "" || (requireSameTailnet && b.foreign.Load()) {
 		return "", fmt.Errorf("unknown test peer")
 	}
 	return id, nil

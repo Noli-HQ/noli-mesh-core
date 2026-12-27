@@ -40,6 +40,12 @@ func TestPrivateShareBetweenUnpairedMachines(t *testing.T) {
 		t.Fatal("dialed a device outside our current tailnet")
 	}
 	a.backend.foreign.Store(false)
+	b.backend.foreign.Store(true)
+	if conn, err := a.Node.DialShare(b.Node.id); err == nil {
+		conn.Close()
+		t.Fatal("source accepted a gateway outside its current tailnet")
+	}
+	b.backend.foreign.Store(false)
 	conn, err := a.Node.DialShare(b.Node.id)
 	if err != nil {
 		t.Fatal(err)

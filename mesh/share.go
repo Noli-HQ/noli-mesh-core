@@ -28,7 +28,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 	defer cancel()
-	device, err := r.backend.peerID(ctx, req.RemoteAddr)
+	device, err := r.backend.peerID(ctx, req.RemoteAddr, true)
 	if err != nil || device == "" {
 		http.Error(w, "unknown device", 403)
 		return

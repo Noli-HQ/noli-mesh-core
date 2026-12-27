@@ -100,7 +100,7 @@ type networkBackend interface {
 	listen() (net.Listener, error)
 	dial(context.Context, string) (net.Conn, error)
 	peers(context.Context) ([]networkPeer, error)
-	peerID(context.Context, string) (string, error)
+	peerID(context.Context, string, bool) (string, error)
 	logout(context.Context) error
 	// networkChanged makes the backend re-read interfaces and routes now.
 	networkChanged() error
@@ -248,11 +248,11 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			if b.onTailnet != nil && (n.SelfChange != nil || n.State != nil) || initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
 				status, err := client.StatusWithoutPeers(ctx)
 				if b.onTailnet != nil {
-					suffix := ""
 					if err == nil {
-						suffix = strings.TrimSuffix(status.MagicDNSSuffix, ".")
+						b.onTailnet(strings.TrimSuffix(status.MagicDNSSuffix, "."))
+					} else if n.State != nil {
+						b.onTailnet("")
 					}
-					b.onTailnet(suffix)
 				}
 				if err == nil && tailnetRequiresLogs(status) {
 					state, authURL = statePolicyRequiresLogs, ""
@@ -332,7 +332,7 @@ func meshIPv4Addresses(ips []netip.Addr) []string {
 	}
 	return addresses
 }
-func (b *tailscaleBackend) peerID(ctx context.Context, address string) (string, error) {
+func (b *tailscaleBackend) peerID(ctx context.Context, address string, requireSameTailnet bool) (string, error) {
 	client, err := b.localClient()
 	if err != nil {
 		return "", err
@@ -340,6 +340,12 @@ func (b *tailscaleBackend) peerID(ctx context.Context, address string) (string, 
 	who, err := client.WhoIs(ctx, address)
 	if err != nil || who.Node == nil || strings.TrimSpace(string(who.Node.StableID)) == "" {
 		return "", errors.New("unknown Tailscale peer")
+	}
+	if requireSameTailnet {
+		status, err := client.StatusWithoutPeers(ctx)
+		if err != nil || !sameTailnet(who.Node.Name, status.MagicDNSSuffix) {
+			return "", errors.New("different or unknown tailnet")
+		}
 	}
 	return string(who.Node.StableID), nil
 }
