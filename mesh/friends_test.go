@@ -65,3 +65,35 @@ func TestFriendsLimitsReleaseAddresses(t *testing.T) {
 		t.Fatal("permit or address leaked")
 	}
 }
+
+func TestFriendsOffCancelsEvenWhenClearingTheNameFails(t *testing.T) {
+	h, err := Open(t.TempDir(), "desktop", &friendsHost{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	name := "share"
+	if err := h.SetFriends(true, &name); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h.mu.Lock()
+	h.friendsCancel = cancel
+	h.mu.Unlock()
+	h.store.syncFile = persistenceSyncFault(false)
+	empty := ""
+	if err := h.SetFriends(false, &empty); err == nil {
+		t.Fatal("cleanup failure was lost")
+	}
+	if ctx.Err() == nil || h.friendsEnabled {
+		t.Fatal("listener not cancelled on disk failure")
+	}
+	h.store.syncFile = nil
+	if err := h.SetFriends(false, &empty); err != nil {
+		t.Fatal(err)
+	}
+	if got := h.Status().Friends; got.State != "off" || got.PublicName != "" {
+		t.Fatal(got)
+	}
+}

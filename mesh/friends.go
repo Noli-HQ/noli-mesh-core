@@ -59,17 +59,28 @@ func (h *Node) resetFriendsLocked(state string) {
 func (h *Node) SetFriends(on bool, name *string) error {
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
+	if on && (name == nil || !validPublicName(*name)) || !on && name != nil && *name != "" {
+		return errors.New("invalid public name")
+	}
 	h.mu.Lock()
 	if h.closed || h.friends.State == "" {
 		h.mu.Unlock()
 		return errors.New("friends unavailable")
 	}
-	current := h.friends.PublicName
-	h.mu.Unlock()
-	if on && (name == nil || !validPublicName(*name)) || !on && name != nil && *name != "" {
-		return errors.New("invalid public name")
+	rename := name != nil && *name != h.friends.PublicName
+	if !on {
+		// The old name can be retried. Never keep a public listener alive for a disk write.
+		h.friendsEnabled = false
+		state := "off"
+		if h.run != nil && h.run.friendsDone != nil && h.state == "online" {
+			state = "stopping"
+		}
+		h.resetFriendsLocked(state)
 	}
-	rename := name != nil && *name != current
+	h.mu.Unlock()
+	if !on && !rename {
+		return nil
+	}
 	if rename {
 		if err := writePrivateFile(h.store.dir, "public-name", []byte(*name), h.store.sync); err != nil {
 			return errors.New("cannot store public name")
@@ -79,15 +90,14 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	if rename {
 		h.friends.PublicName = *name
 	}
-	h.friendsEnabled = on
-	state := "off"
 	if on {
-		state = "needs_login"
+		h.friendsEnabled = true
+		state := "needs_login"
 		if h.state == "online" {
 			state = "starting"
 		}
+		h.resetFriendsLocked(state)
 	}
-	h.resetFriendsLocked(state)
 	r := h.run
 	if rename && r != nil {
 		h.run = nil
@@ -135,24 +145,30 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		}
 		h.mu.Lock()
 		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
+		stopping := h.friends.State == "stopping"
 		h.mu.Unlock()
 		if !online {
 			closeListener()
 			continue
 		}
-		if !cleaned {
-			if clearFunnel(r.ctx, client) != nil {
-				h.mu.Lock()
-				if h.run == r && revision == h.friendsRevision {
-					h.friends.State = "unavailable"
-				}
-				h.mu.Unlock()
-				continue
-			}
-			cleaned = true
-		}
 		if !enabled {
 			closeListener()
+		}
+		if !cleaned || stopping {
+			cleanup, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+			cleaned = clearFunnel(cleanup, client) == nil
+			cancel()
+			h.mu.Lock()
+			if h.run == r && revision == h.friendsRevision {
+				if !cleaned {
+					h.friends.State = "unavailable"
+				} else if !enabled {
+					h.friends.State = "off"
+				}
+			}
+			h.mu.Unlock()
+		}
+		if !cleaned || !enabled {
 			continue
 		}
 		host := ""
