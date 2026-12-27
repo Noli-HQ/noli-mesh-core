@@ -104,6 +104,7 @@ func statusWait(h *mesh.Node, reader *bufio.Reader, req controlRequest) (statusW
 func ServeControl(h *mesh.Node, listener net.Listener) error {
 	requests := make(chan struct{}, maxControlRequests)
 	tunnels := make(chan struct{}, maxControlTunnels)
+	shares := make(chan struct{}, 256)
 	contexts := make(chan struct{}, maxControlContexts)
 	waits := make(chan struct{}, maxControlWaits)
 	for {
@@ -113,7 +114,7 @@ func ServeControl(h *mesh.Node, listener net.Listener) error {
 		}
 		select {
 		case requests <- struct{}{}:
-			go controlConn(h, conn, requests, tunnels, contexts, waits)
+			go controlConn(h, conn, requests, tunnels, contexts, waits, shares)
 		default:
 			conn.Close()
 		}
@@ -143,7 +144,7 @@ func controlReply(conn net.Conn, value any, err error) error {
 	return writeErr
 }
 
-func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits chan struct{}) {
+func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits, shares chan struct{}) {
 	defer func() {
 		if requests != nil {
 			<-requests
@@ -242,7 +243,10 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		// EOF closes the remote scoped connection even during dial/read.
 		go func() { reader.ReadByte(); cancel() }()
 		value, err = h.ContextRequest(ctx, req.InstanceID, req.Payload)
-	case "dial", "ssh_dial":
+	case "dial", "ssh_dial", "share_dial":
+		if req.Op == "share_dial" {
+			tunnels = shares
+		}
 		select {
 		case tunnels <- struct{}{}:
 			defer func() { <-tunnels }()
@@ -252,7 +256,9 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		}
 		var tunnel net.Conn
 		var reply any
-		if req.Op == "ssh_dial" {
+		if req.Op == "share_dial" {
+			tunnel, err = h.DialShare(req.InstanceID)
+		} else if req.Op == "ssh_dial" {
 			tunnel, err = h.DialSSH(req.InstanceID)
 		} else {
 			forwarded := req.Forwarded != nil && *req.Forwarded

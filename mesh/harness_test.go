@@ -34,6 +34,7 @@ type testBackend struct {
 	listens  atomic.Int32
 	dials    atomic.Int32
 	kicks    atomic.Int32
+	foreign  atomic.Bool
 }
 
 func (b *testBackend) start(_ context.Context, _ bool, update func(string, string)) error {
@@ -73,7 +74,7 @@ func (b *testBackend) peers(ctx context.Context) ([]networkPeer, error) {
 	var peers []networkPeer
 	for id, address := range b.network.addresses {
 		if id != b.id {
-			peers = append(peers, networkPeer{ID: id, Addresses: []string{address}, Online: !b.network.offline[id]})
+			peers = append(peers, networkPeer{ID: id, sameTailnet: !b.foreign.Load(), Addresses: []string{address}, Online: !b.network.offline[id]})
 		}
 	}
 	return peers, nil

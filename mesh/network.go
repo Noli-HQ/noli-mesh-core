@@ -181,7 +181,12 @@ func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request
 	switch {
 	case req.Method == "GET" && req.URL.Path == "/v1/discovery":
 		w.Header().Set("Content-Type", "application/json")
+		if _, ok := h.host.(ShareHost); ok && !h.controller {
+			w.Header().Set("Noli-Share", "1")
+		}
 		writeJSON(w, discoveryInfo{1, r.id, h.name})
+	case req.Method == "CONNECT" && req.URL.Path == "/v1/share":
+		h.acceptShare(r, w, req)
 	case req.Method == "POST" && req.URL.Path == "/v1/pair":
 		h.acceptPair(r, w, req)
 	case req.Method == "POST" && req.URL.Path == "/v1/context":
@@ -429,7 +434,7 @@ func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin [
 	}
 	var info discoveryInfo
 	if err == nil && response.StatusCode == 200 && readJSON(bufio.NewReader(io.LimitReader(response.Body, maxWireLine+1)), &info) == nil && info.Version == 1 && info.InstanceID == fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) && info.InstanceID != r.id {
-		return Peer{PeerID: peer.ID, InstanceID: info.InstanceID, Name: cleanName(info.Name), Online: true}, true
+		return Peer{PeerID: peer.ID, InstanceID: info.InstanceID, Name: cleanName(info.Name), Online: true, shareAPI: response.Header.Get("Noli-Share") == "1"}, true
 	}
 	return Peer{}, false
 }

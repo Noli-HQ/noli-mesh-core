@@ -45,6 +45,8 @@ type pendingPair struct {
 }
 
 type Status struct {
+	ShareAPI    uint32         `json:"share_api,omitempty"`
+	Tailnet     string         `json:"tailnet,omitempty"`
 	Friends     *FriendsStatus `json:"friends,omitempty"`
 	Enabled     bool           `json:"enabled"`
 	State       string         `json:"state"`
@@ -63,6 +65,7 @@ type Status struct {
 }
 
 type networkRun struct {
+	tailnet        string
 	friendsChanged chan struct{}
 	friendsDone    chan struct{}
 	backend        networkBackend
@@ -85,6 +88,8 @@ type networkRun struct {
 }
 
 type Node struct {
+	shareDevices    map[string]int
+	shareCount      int
 	friends         FriendsStatus
 	friendsEnabled  bool
 	friendsRevision uint64
@@ -223,6 +228,12 @@ func (h *Node) statusLocked() Status {
 	if s.Error == nil && h.state == "online" {
 		s.Error = h.discoveryWarning
 	}
+	if _, ok := h.host.(ShareHost); ok && !h.controller {
+		s.ShareAPI = 1
+		if h.run != nil && h.state == "online" {
+			s.Tailnet = h.run.tailnet
+		}
+	}
 	if _, supported := h.host.(ContextHost); supported {
 		s.ContextAPI = 1
 	}
@@ -316,6 +327,11 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 		r.friendsChanged = make(chan struct{}, 1)
 		r.friendsDone = make(chan struct{})
 		b.onSelf = r.wakeFriends
+		b.onTailnet = func(suffix string) {
+			h.mu.Lock()
+			r.tailnet = suffix
+			h.mu.Unlock()
+		}
 		go h.watchFriends(r, b)
 	}
 

@@ -210,7 +210,7 @@ Assets: `manifest.json`, plus each pair below:
 - `manifest-ios.json`, `noli-mesh-ios.tar.gz`
 - `manifest-android.json`, `noli-mesh-android.tar.gz`
 
-`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 5`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
+`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 6`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
 
 ### Desktop helpers
 
@@ -290,6 +290,8 @@ Public downloads require no credentials. Publication uses only `GITHUB_TOKEN` th
 
 
 ## Friends on desktop
+
+Desktop IPC 6 adds `share_dial`, `share_api` and `tailnet`. Discovery advertises private sharing in the Noli-Share header. The private `.share` ingress identifies the gateway by its Mesh key and grants no ordinary RPC access.
 
 Desktop IPC 5 adds an optional `friends` status and two private control operations. The desktop host must explicitly request `friends_on` with a DNS label in `public_name` after every helper start. The label persists independently of the display name. `friends_off` retains it unless given an empty label. A controller-only or protected node cannot enable this listener.
 

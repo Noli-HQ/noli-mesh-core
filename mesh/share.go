@@ -1,0 +1,142 @@
+package mesh
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"strings"
+	"time"
+)
+
+// ShareHost accepts only the private per-thread service, never ordinary RPCs.
+type ShareHost interface {
+	DialShareIngress(context.Context) (net.Conn, error)
+}
+
+func sameTailnet(dnsName, suffix string) bool {
+	suffix = strings.TrimSuffix(suffix, ".")
+	name := strings.TrimSuffix(dnsName, ".")
+	return suffix != "" && len(name) > len(suffix)+1 && strings.HasSuffix(name, "."+suffix)
+}
+
+func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	host, ok := h.host.(ShareHost)
+	if !ok || h.controller || req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
+		http.NotFound(w, req)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	defer cancel()
+	device, err := r.backend.peerID(ctx, req.RemoteAddr)
+	if err != nil || device == "" {
+		http.Error(w, "unknown device", 403)
+		return
+	}
+	h.mu.Lock()
+	if h.shareCount >= 256 || h.shareDevices[device] >= 64 || h.run != r || h.state != "online" {
+		h.mu.Unlock()
+		http.Error(w, "unavailable", 503)
+		return
+	}
+	if h.shareDevices == nil {
+		h.shareDevices = make(map[string]int)
+	}
+	h.shareCount++
+	h.shareDevices[device]++
+	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		h.shareCount--
+		h.shareDevices[device]--
+		if h.shareDevices[device] == 0 {
+			delete(h.shareDevices, device)
+		}
+		h.mu.Unlock()
+	}()
+	local, err := host.DialShareIngress(ctx)
+	if err != nil {
+		http.Error(w, "share service unavailable", 503)
+		return
+	}
+	defer local.Close()
+	conn, rw, err := http.NewResponseController(w).Hijack()
+	if err != nil {
+		return
+	}
+	defer h.untrack(conn)
+	defer conn.Close()
+	if h.track(r, local) != nil {
+		return
+	}
+	defer h.untrack(local)
+	local.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	key := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
+	if writeJSON(local, struct {
+		Gateway string `json:"gateway"`
+	}{key}) != nil {
+		return
+	}
+	local.SetWriteDeadline(time.Time{})
+	if _, err = rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || rw.Flush() != nil {
+		return
+	}
+	conn.SetDeadline(time.Time{})
+	bridge(&bufferedConn{Conn: conn, reader: rw.Reader}, local)
+}
+
+// DialShare checks current Tailscale membership independently of discovery.
+// The authenticated Mesh key is the destination, even for an unpaired peer.
+func (h *Node) DialShare(id string) (net.Conn, error) {
+	if _, ok := h.host.(ShareHost); !ok || h.controller {
+		return nil, ErrControllerOnly
+	}
+	r, err := h.currentRun()
+	if err != nil {
+		return nil, err
+	}
+	h.mu.Lock()
+	var target Peer
+	for _, p := range h.disk.Peers {
+		if p.InstanceID == id && p.Online {
+			target = p
+			break
+		}
+	}
+	h.mu.Unlock()
+	if target.PeerID == "" {
+		return nil, ErrOffline
+	}
+	if !target.shareAPI {
+		return nil, errors.New("share service requires an update")
+	}
+	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+	defer cancel()
+	peers, err := r.backend.peers(ctx)
+	if err != nil {
+		return nil, ErrOffline
+	}
+	for _, peer := range peers {
+		if peer.ID != target.PeerID {
+			continue
+		}
+		if !peer.sameTailnet {
+			return nil, errors.New("different or unknown tailnet")
+		}
+		conn, err := h.dialAddresses(ctx, r, peer.Addresses, nil)
+		if err != nil {
+			return nil, err
+		}
+		if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
+			response, reader, err := request(conn, "CONNECT", "/v1/share", nil)
+			if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
+				conn.SetDeadline(time.Time{})
+				return &tunnelConn{Conn: &bufferedConn{Conn: conn, reader: reader}, Node: h, raw: conn, id: id}, nil
+			}
+		}
+		conn.Close()
+		h.untrack(conn)
+		break
+	}
+	return nil, ErrOffline
+}

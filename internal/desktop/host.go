@@ -32,6 +32,9 @@ func (h *Host) DialContextIngress(ctx context.Context) (net.Conn, error) {
 	return dialLocal(ctx, h.ingress+".context")
 }
 
+func (h *Host) DialShareIngress(ctx context.Context) (net.Conn, error) {
+	return dialLocal(ctx, h.ingress+".share")
+}
 func (h *Host) DialFriendsIngress(ctx context.Context) (net.Conn, error) {
 	return dialLocal(ctx, h.ingress+".friends")
 }

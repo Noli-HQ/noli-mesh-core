@@ -87,8 +87,9 @@ func tailnetRequiresLogs(status *ipnstate.Status) bool {
 }
 
 type networkPeer struct {
-	ID        string
-	Addresses []string
+	sameTailnet bool
+	ID          string
+	Addresses   []string
 	// Online is control's view that the peer is connected; it is a readiness
 	// hint only and never an authorization input.
 	Online bool
@@ -111,6 +112,7 @@ type networkBackend interface {
 const stateStorageFailed = "storage_failed"
 
 type tailscaleBackend struct {
+	onTailnet   func(string)
 	onSelf      func()
 	funnelStart context.Context
 	server      *tsnet.Server
@@ -243,8 +245,16 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			}
 			// Upstream refuses an audit-log tailnet with an ErrMessage and
 			// WantRunning=false; confirm it from the node's own capabilities.
-			if initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
-				if status, err := client.StatusWithoutPeers(ctx); err == nil && tailnetRequiresLogs(status) {
+			if b.onTailnet != nil && (n.SelfChange != nil || n.State != nil) || initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
+				status, err := client.StatusWithoutPeers(ctx)
+				if b.onTailnet != nil {
+					suffix := ""
+					if err == nil {
+						suffix = strings.TrimSuffix(status.MagicDNSSuffix, ".")
+					}
+					b.onTailnet(suffix)
+				}
+				if err == nil && tailnetRequiresLogs(status) {
 					state, authURL = statePolicyRequiresLogs, ""
 				}
 			}
@@ -301,7 +311,7 @@ func (b *tailscaleBackend) peers(ctx context.Context) ([]networkPeer, error) {
 		if peer.ID == "" {
 			continue
 		}
-		p := networkPeer{ID: string(peer.ID), Online: peer.Online}
+		p := networkPeer{ID: string(peer.ID), Online: peer.Online, sameTailnet: sameTailnet(peer.DNSName, status.MagicDNSSuffix)}
 		p.Addresses = meshIPv4Addresses(peer.TailscaleIPs)
 		if len(peer.TailscaleIPs) > 0 {
 			result = append(result, p)

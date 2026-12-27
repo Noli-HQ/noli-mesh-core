@@ -1,0 +1,80 @@
+//go:build unix
+
+package mesh
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"net"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func (h *testHost) DialShareIngress(ctx context.Context) (net.Conn, error) {
+	var d net.Dialer
+	return d.DialContext(ctx, "unix", h.ingress+".share")
+}
+
+func TestPrivateShareBetweenUnpairedMachines(t *testing.T) {
+	network := newNetwork()
+	ingress := filepath.Join(privateTemp(t), "ingress")
+	listener, err := net.Listen("unix", ingress+".share")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	a := startNode(t, network, "gateway", "", "")
+	b := startNode(t, network, "source", "", ingress)
+	r, err := a.Node.currentRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Node.discover(r); err != nil {
+		t.Fatal(err)
+	}
+	a.backend.foreign.Store(true)
+	if conn, err := a.Node.DialShare(b.Node.id); err == nil {
+		conn.Close()
+		t.Fatal("dialed a device outside our current tailnet")
+	}
+	a.backend.foreign.Store(false)
+	conn, err := a.Node.DialShare(b.Node.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	private, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer private.Close()
+	private.SetDeadline(time.Now().Add(3 * time.Second))
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	reader := bufio.NewReader(private)
+	line, err := reader.ReadBytes('\n')
+	var caller struct {
+		Gateway string `json:"gateway"`
+	}
+	if err != nil || json.Unmarshal(line, &caller) != nil || caller.Gateway != a.Node.id {
+		t.Fatal("missing gateway identity")
+	}
+	if _, err = conn.Write([]byte("private\n")); err != nil {
+		t.Fatal(err)
+	}
+	if value, err := reader.ReadString('\n'); err != nil || value != "private\n" {
+		t.Fatal("private stream failed")
+	}
+	if len(a.Node.status().Servers) != 0 || len(b.Node.status().Controllers) != 0 {
+		t.Fatal("unexpected pairing")
+	}
+}
+
+func TestTailnetBoundary(t *testing.T) {
+	if !sameTailnet("machine.home.example.", "home.example") ||
+		sameTailnet("machine.nothome.example.", "home.example") ||
+		sameTailnet("machine.example.", "") || sameTailnet("", "home.example") {
+		t.Fatal("expected a nonempty, full suffix and machine name")
+	}
+}

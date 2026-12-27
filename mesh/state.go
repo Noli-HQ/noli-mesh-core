@@ -60,6 +60,7 @@ type incomingGrant struct {
 }
 
 type Peer struct {
+	shareAPI   bool
 	PeerID     string `json:"peer_id"`
 	InstanceID string `json:"instance_id"`
 	Name       string `json:"name"`
