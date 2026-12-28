@@ -37,14 +37,14 @@ type controlRequest struct {
 	// AfterSeq and TimeoutMS are status_wait's and refused on any other op.
 	// An omitted after_seq is 0 (the current status at once); an omitted or
 	// larger timeout_ms is maxStatusWait.
-	AfterSeq  *uint64         `json:"after_seq,omitempty"`
-	TimeoutMS *int64          `json:"timeout_ms,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
+	AfterSeq   *uint64         `json:"after_seq,omitempty"`
+	TimeoutMS  *int64          `json:"timeout_ms,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+	PublicName *string         `json:"public_name,omitempty"`
 	// Forwarded is dial's and refused on any other op: the caller bridges this
 	// tunnel to something other than itself, such as a loopback port. The
 	// server is told, so it can refuse to grant anything on identity alone.
-	PublicName *string `json:"public_name,omitempty"`
-	Forwarded  *bool   `json:"forwarded,omitempty"`
+	Forwarded *bool `json:"forwarded,omitempty"`
 }
 
 // dialReply is dial's value: whether the tunnel was marked forwarded, so a

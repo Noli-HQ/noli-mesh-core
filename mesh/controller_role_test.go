@@ -118,7 +118,9 @@ func TestGrantBindingValidation(t *testing.T) {
 	grant := b.Node.disk.Incoming[a.Node.id]
 	stateJSON, err := json.Marshal(b.Node.disk)
 	b.Node.mu.Unlock()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, binding := range []struct{ requestID, role string }{
 		{"", RoleControl},
 		{grant.Generation, ""},
@@ -128,7 +130,9 @@ func TestGrantBindingValidation(t *testing.T) {
 		{"zz" + grant.Generation[2:], RoleControl},
 	} {
 		var state map[string]any
-		if err := json.Unmarshal(stateJSON, &state); err != nil { t.Fatal(err) }
+		if err := json.Unmarshal(stateJSON, &state); err != nil {
+			t.Fatal(err)
+		}
 		stored := state["incoming"].(map[string]any)[a.Node.id].(map[string]any)
 		stored["request_id"], stored["role"] = binding.requestID, binding.role
 		data, _ := json.Marshal(state)
@@ -136,7 +140,9 @@ func TestGrantBindingValidation(t *testing.T) {
 			t.Fatalf("state with request %q role %q accepted", binding.requestID, binding.role)
 		}
 	}
-	if _, err := decodeState(stateJSON); err != nil { t.Fatal("well-formed grant binding refused", err) }
+	if _, err := decodeState(stateJSON); err != nil {
+		t.Fatal("well-formed grant binding refused", err)
+	}
 }
 
 // A chat-only grant (RoleControlNoSSH) is approved, persisted and reported like

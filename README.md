@@ -191,7 +191,7 @@ Both run `scripts/mobile/check-symbols.sh`, which fails unless the library's glo
 
 ## Tagged packages
 
-**Publish through CI, not a local upload.** Push a semver tag (`v0.1.0`, including semver prerelease/build-metadata forms). The release workflow validates the tag, runs CI and the VPN MTU gate, builds all seven targets, revalidates every package, uploads a draft release's assets, downloads and byte-compares them, then publishes the GitHub Release. Only the publisher job has `contents: write`; all others use `contents: read`. No Apple credentials or external secret is required. Post-publication native desktop smokes and mobile consumer verification download public release assets.
+**Publish through CI, not a local upload.** Push a semver tag (`v0.1.0`, including semver prerelease/build-metadata forms). The release workflow validates the tag, runs CI and the VPN MTU gate, builds all eight targets, revalidates every package, uploads a draft release's assets, downloads and byte-compares them, then publishes the GitHub Release. Only the publisher job has `contents: write`; all others use `contents: read`. No Apple credentials or external secret is required. Post-publication native desktop smokes and mobile consumer verification download public release assets.
 
 Public download base (version excludes the `v`):
 
@@ -210,7 +210,7 @@ Assets: `manifest.json`, plus each pair below:
 - `manifest-ios.json`, `noli-mesh-ios.tar.gz`
 - `manifest-android.json`, `noli-mesh-android.tar.gz`
 
-`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 6`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
+`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 6`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0 and 0.2.1 published `desktop_ipc: 4`, 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
 
 ### Desktop helpers
 
