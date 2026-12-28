@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -161,7 +162,7 @@ type friendsHost struct{ testHost }
 func (*friendsHost) DialFriendsIngress(context.Context) (net.Conn, error) { return nil, net.ErrClosed }
 
 func TestPublicNameSurvivesRestartWithoutOptingIn(t *testing.T) {
-	dir := t.TempDir()
+	dir := privateTemp(t)
 	open := func(label string) *Node {
 		h, err := Open(dir, label, &friendsHost{})
 		if err != nil {
@@ -215,7 +216,7 @@ func TestFriendsLimitsReleaseAddresses(t *testing.T) {
 }
 
 func TestFriendsOffCancelsEvenWhenClearingTheNameFails(t *testing.T) {
-	h, err := Open(t.TempDir(), "desktop", &friendsHost{})
+	h, err := Open(privateTemp(t), "desktop", &friendsHost{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -229,7 +230,7 @@ func TestFriendsOffCancelsEvenWhenClearingTheNameFails(t *testing.T) {
 	h.mu.Lock()
 	h.friendsCancel = cancel
 	h.mu.Unlock()
-	h.store.syncFile = persistenceSyncFault(false)
+	h.store.syncFile = func(*os.File) error { return errors.New("injected sync failure") }
 	empty := ""
 	if err := h.SetFriends(false, &empty); err == nil {
 		t.Fatal("cleanup failure was lost")

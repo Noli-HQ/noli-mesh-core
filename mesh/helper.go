@@ -85,6 +85,8 @@ type networkRun struct {
 	// paired server's latest one, so a pass that began earlier keeps them.
 	listings     uint64
 	listedOnline map[string]uint64
+	// Under Node.mu: peer ID to the instance that advertised sharing this run.
+	sharePeers map[string]string
 }
 
 type Node struct {

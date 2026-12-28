@@ -110,11 +110,12 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 			break
 		}
 	}
+	supportsShare := r.sharePeers[target.PeerID] == id
 	h.mu.Unlock()
 	if target.PeerID == "" {
 		return nil, ErrOffline
 	}
-	if !target.shareAPI {
+	if !supportsShare {
 		return nil, errors.New("share service requires an update")
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)

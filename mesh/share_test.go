@@ -27,13 +27,8 @@ func TestPrivateShareBetweenUnpairedMachines(t *testing.T) {
 	defer listener.Close()
 	a := startNode(t, network, "gateway", "", "")
 	b := startNode(t, network, "source", "", ingress)
-	r, err := a.Node.currentRun()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.Node.discover(r); err != nil {
-		t.Fatal(err)
-	}
+	discoverWithin(t, a, 0)
+	assertVisibleStatePersisted(t, a.Node)
 	a.backend.foreign.Store(true)
 	if conn, err := a.Node.DialShare(b.Node.id); err == nil {
 		conn.Close()
