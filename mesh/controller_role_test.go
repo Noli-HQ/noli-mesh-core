@@ -118,7 +118,9 @@ func TestGrantBindingValidation(t *testing.T) {
 	grant := b.Node.disk.Incoming[a.Node.id]
 	stateJSON, err := json.Marshal(b.Node.disk)
 	b.Node.mu.Unlock()
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, binding := range []struct{ requestID, role string }{
 		{"", RoleControl},
 		{grant.Generation, ""},
@@ -128,7 +130,9 @@ func TestGrantBindingValidation(t *testing.T) {
 		{"zz" + grant.Generation[2:], RoleControl},
 	} {
 		var state map[string]any
-		if err := json.Unmarshal(stateJSON, &state); err != nil { t.Fatal(err) }
+		if err := json.Unmarshal(stateJSON, &state); err != nil {
+			t.Fatal(err)
+		}
 		stored := state["incoming"].(map[string]any)[a.Node.id].(map[string]any)
 		stored["request_id"], stored["role"] = binding.requestID, binding.role
 		data, _ := json.Marshal(state)
@@ -136,7 +140,9 @@ func TestGrantBindingValidation(t *testing.T) {
 			t.Fatalf("state with request %q role %q accepted", binding.requestID, binding.role)
 		}
 	}
-	if _, err := decodeState(stateJSON); err != nil { t.Fatal("well-formed grant binding refused", err) }
+	if _, err := decodeState(stateJSON); err != nil {
+		t.Fatal("well-formed grant binding refused", err)
+	}
 }
 
 // A chat-only grant (RoleControlNoSSH) is approved, persisted and reported like
@@ -182,7 +188,7 @@ func TestChatOnlyRoleRefusesSSHOnly(t *testing.T) {
 	}
 }
 
-// set_role changes a grant's role in place: request ID and generation stay, the
+// A promotion keeps the request ID and generation. The
 // new role persists and governs SSH at once, and only a host's own grant with
 // a role from the closed set can be changed: a controller never raises its own.
 func TestSetRoleChangesTheGrantInPlace(t *testing.T) {
@@ -225,4 +231,23 @@ func TestSetRoleChangesTheGrantInPlace(t *testing.T) {
 	b.close()
 	b = startNode(t, network, "server", b.dir, "")
 	assertGrant(t, b, p.RequestID, RoleControlFleetSync)
+}
+
+func TestDowngradeRetiresFullControlEvenAfterRestoringIt(t *testing.T) {
+	network := newNetwork()
+	a := startNode(t, network, "controller", "", "")
+	b := startNode(t, network, "server", "", "")
+	p := pairWithRole(t, a, b, RoleControlFleetSync)
+	initial := assertGrant(t, b, p.RequestID, RoleControlFleetSync).Generation
+	mustControl(t, b, controlRequest{Op: "set_role", ControllerID: a.Node.id, Role: RoleControlNoSSH}, nil)
+	lowered := assertGrant(t, b, p.RequestID, RoleControlNoSSH).Generation
+	if lowered == initial {
+		t.Fatal("downgrade left full-control grants usable")
+	}
+	mustControl(t, b, controlRequest{Op: "set_role", ControllerID: a.Node.id, Role: RoleControl}, nil)
+	b.close()
+	b = startNode(t, network, "server", b.dir, "")
+	if assertGrant(t, b, p.RequestID, RoleControl).Generation != lowered {
+		t.Fatal("promotion or restart changed the replacement generation")
+	}
 }

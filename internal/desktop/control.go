@@ -37,9 +37,10 @@ type controlRequest struct {
 	// AfterSeq and TimeoutMS are status_wait's and refused on any other op.
 	// An omitted after_seq is 0 (the current status at once); an omitted or
 	// larger timeout_ms is maxStatusWait.
-	AfterSeq  *uint64         `json:"after_seq,omitempty"`
-	TimeoutMS *int64          `json:"timeout_ms,omitempty"`
-	Payload   json.RawMessage `json:"payload,omitempty"`
+	AfterSeq   *uint64         `json:"after_seq,omitempty"`
+	TimeoutMS  *int64          `json:"timeout_ms,omitempty"`
+	Payload    json.RawMessage `json:"payload,omitempty"`
+	PublicName *string         `json:"public_name,omitempty"`
 	// Forwarded is dial's and refused on any other op: the caller bridges this
 	// tunnel to something other than itself, such as a loopback port. The
 	// server is told, so it can refuse to grant anything on identity alone.
@@ -54,6 +55,9 @@ type dialReply struct {
 
 // validControlRequest refuses fields that belong to another op.
 func validControlRequest(req controlRequest) bool {
+	if req.PublicName != nil && req.Op != "friends_on" && req.Op != "friends_off" {
+		return false
+	}
 	if req.Role != "" && req.Op != "pair_approve" && req.Op != "set_role" {
 		return false
 	}
@@ -100,6 +104,7 @@ func statusWait(h *mesh.Node, reader *bufio.Reader, req controlRequest) (statusW
 func ServeControl(h *mesh.Node, listener net.Listener) error {
 	requests := make(chan struct{}, maxControlRequests)
 	tunnels := make(chan struct{}, maxControlTunnels)
+	shares := make(chan struct{}, 256)
 	contexts := make(chan struct{}, maxControlContexts)
 	waits := make(chan struct{}, maxControlWaits)
 	for {
@@ -109,7 +114,7 @@ func ServeControl(h *mesh.Node, listener net.Listener) error {
 		}
 		select {
 		case requests <- struct{}{}:
-			go controlConn(h, conn, requests, tunnels, contexts, waits)
+			go controlConn(h, conn, requests, tunnels, contexts, waits, shares)
 		default:
 			conn.Close()
 		}
@@ -139,7 +144,7 @@ func controlReply(conn net.Conn, value any, err error) error {
 	return writeErr
 }
 
-func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits chan struct{}) {
+func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits, shares chan struct{}) {
 	defer func() {
 		if requests != nil {
 			<-requests
@@ -181,6 +186,11 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		if errors.Is(err, context.Canceled) {
 			// The client closed its connection; nobody reads a reply.
 			return
+		}
+	case "friends_on", "friends_off":
+		err = h.SetFriends(req.Op == "friends_on", req.PublicName)
+		if err == nil {
+			value = h.Status()
 		}
 	case "login":
 		err = h.Enable(true)
@@ -233,7 +243,10 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		// EOF closes the remote scoped connection even during dial/read.
 		go func() { reader.ReadByte(); cancel() }()
 		value, err = h.ContextRequest(ctx, req.InstanceID, req.Payload)
-	case "dial", "ssh_dial":
+	case "dial", "ssh_dial", "share_dial":
+		if req.Op == "share_dial" {
+			tunnels = shares
+		}
 		select {
 		case tunnels <- struct{}{}:
 			defer func() { <-tunnels }()
@@ -243,7 +256,9 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		}
 		var tunnel net.Conn
 		var reply any
-		if req.Op == "ssh_dial" {
+		if req.Op == "share_dial" {
+			tunnel, err = h.DialShare(req.InstanceID)
+		} else if req.Op == "ssh_dial" {
 			tunnel, err = h.DialSSH(req.InstanceID)
 		} else {
 			forwarded := req.Forwarded != nil && *req.Forwarded

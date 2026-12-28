@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2
+
+- Desktop hosts can share a thread with a friend through Tailscale Funnel. The host must turn sharing on after each helper start. The helper remembers the public name and sends incoming requests only to the separate Friends endpoint.
+- A gateway can reach a thread on another machine in the same tailnet through a private share stream. The source receives the gateway's Mesh identity and decides which thread it can serve. A share grants no ordinary Mesh session.
+- Changing a controller to chat-only retires its previous grant generation. Restoring full control leaves grants tied to the old generation inactive.
+- Desktop IPC advances from 4 to 6. This includes the public listener controls from IPC 5 and the private share capability and dial from IPC 6. The Mesh wire contract stays at 1, state at 2 and the mobile C ABI at 2.
+
 ## 0.2.1
 
 - Adds the `windows-arm64` desktop helper, for Windows on ARM.
