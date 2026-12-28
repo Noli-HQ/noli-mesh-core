@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io/fs"
 	"net"
+	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
@@ -86,8 +87,9 @@ func tailnetRequiresLogs(status *ipnstate.Status) bool {
 }
 
 type networkPeer struct {
-	ID        string
-	Addresses []string
+	sameTailnet bool
+	ID          string
+	Addresses   []string
 	// Online is control's view that the peer is connected; it is a readiness
 	// hint only and never an authorization input.
 	Online bool
@@ -98,7 +100,7 @@ type networkBackend interface {
 	listen() (net.Listener, error)
 	dial(context.Context, string) (net.Conn, error)
 	peers(context.Context) ([]networkPeer, error)
-	peerID(context.Context, string) (string, error)
+	peerID(context.Context, string, bool) (string, error)
 	logout(context.Context) error
 	// networkChanged makes the backend re-read interfaces and routes now.
 	networkChanged() error
@@ -110,6 +112,9 @@ type networkBackend interface {
 const stateStorageFailed = "storage_failed"
 
 type tailscaleBackend struct {
+	onTailnet   func(string)
+	onSelf      func()
+	funnelStart context.Context
 	server      *tsnet.Server
 	protected   *protectedTailscale
 	initialized bool
@@ -190,6 +195,12 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	// child can stall before exec, so logout, status and shutdown hung behind
 	// it (noli-mesh-core#9). OmitAuth keeps every request in memory.
 	client := &local.Client{Dial: inMemory.Dial, OmitAuth: true}
+	if b.onSelf != nil {
+		// ListenFunnel uses tsnet's own LocalClient. Configure it before first use,
+		// keeping the Mesh status watcher on the separate client above.
+		inMemory.OmitAuth = true
+		inMemory.Transport = funnelTransport{b, &http.Transport{DialContext: inMemory.Dial, DisableKeepAlives: true}}
+	}
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()
@@ -211,6 +222,9 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 				}
 				return
 			}
+			if n.SelfChange != nil && b.onSelf != nil {
+				b.onSelf()
+			}
 			if state == statePolicyRequiresLogs {
 				continue
 			}
@@ -231,8 +245,16 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			}
 			// Upstream refuses an audit-log tailnet with an ErrMessage and
 			// WantRunning=false; confirm it from the node's own capabilities.
-			if initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
-				if status, err := client.StatusWithoutPeers(ctx); err == nil && tailnetRequiresLogs(status) {
+			if b.onTailnet != nil && (n.SelfChange != nil || n.State != nil) || initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
+				status, err := client.StatusWithoutPeers(ctx)
+				if b.onTailnet != nil {
+					if err == nil {
+						b.onTailnet(strings.TrimSuffix(status.MagicDNSSuffix, "."))
+					} else if n.State != nil {
+						b.onTailnet("")
+					}
+				}
+				if err == nil && tailnetRequiresLogs(status) {
 					state, authURL = statePolicyRequiresLogs, ""
 				}
 			}
@@ -289,7 +311,7 @@ func (b *tailscaleBackend) peers(ctx context.Context) ([]networkPeer, error) {
 		if peer.ID == "" {
 			continue
 		}
-		p := networkPeer{ID: string(peer.ID), Online: peer.Online}
+		p := networkPeer{ID: string(peer.ID), Online: peer.Online, sameTailnet: sameTailnet(peer.DNSName, status.MagicDNSSuffix)}
 		p.Addresses = meshIPv4Addresses(peer.TailscaleIPs)
 		if len(peer.TailscaleIPs) > 0 {
 			result = append(result, p)
@@ -310,7 +332,7 @@ func meshIPv4Addresses(ips []netip.Addr) []string {
 	}
 	return addresses
 }
-func (b *tailscaleBackend) peerID(ctx context.Context, address string) (string, error) {
+func (b *tailscaleBackend) peerID(ctx context.Context, address string, requireSameTailnet bool) (string, error) {
 	client, err := b.localClient()
 	if err != nil {
 		return "", err
@@ -318,6 +340,12 @@ func (b *tailscaleBackend) peerID(ctx context.Context, address string) (string, 
 	who, err := client.WhoIs(ctx, address)
 	if err != nil || who.Node == nil || strings.TrimSpace(string(who.Node.StableID)) == "" {
 		return "", errors.New("unknown Tailscale peer")
+	}
+	if requireSameTailnet {
+		status, err := client.StatusWithoutPeers(ctx)
+		if err != nil || !sameTailnet(who.Node.Name, status.MagicDNSSuffix) {
+			return "", errors.New("different or unknown tailnet")
+		}
 	}
 	return string(who.Node.StableID), nil
 }

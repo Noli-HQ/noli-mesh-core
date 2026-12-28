@@ -213,7 +213,7 @@ func TestEmbeddedLocalAPIStartsNoProcesses(t *testing.T) {
 	if err != nil || status.Self == nil || len(status.Self.TailscaleIPs) == 0 {
 		t.Fatal("cannot read embedded node address")
 	}
-	if _, err := run.backend.peerID(ctx, status.Self.TailscaleIPs[0].String()); err != nil {
+	if _, err := run.backend.peerID(ctx, status.Self.TailscaleIPs[0].String(), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := run.backend.logout(ctx); err != nil {

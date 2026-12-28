@@ -187,7 +187,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
 	defer cancel()
-	peerID, err := r.backend.peerID(ctx, req.RemoteAddr)
+	peerID, err := r.backend.peerID(ctx, req.RemoteAddr, false)
 	if err != nil {
 		http.Error(w, "unknown peer", 403)
 		return

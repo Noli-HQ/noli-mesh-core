@@ -395,6 +395,8 @@ func TestHostDialsNoliIngressThroughItsKeyFiles(t *testing.T) {
 	for path, dial := range map[string]func(context.Context) (net.Conn, error){
 		ingress:              host.DialIngress,
 		ingress + ".context": host.DialContextIngress,
+		ingress + ".share":   host.DialShareIngress,
+		ingress + ".friends": host.DialFriendsIngress,
 	} {
 		listener, err := listenPipe(path)
 		if err != nil {

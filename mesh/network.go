@@ -181,7 +181,12 @@ func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request
 	switch {
 	case req.Method == "GET" && req.URL.Path == "/v1/discovery":
 		w.Header().Set("Content-Type", "application/json")
+		if _, ok := h.host.(ShareHost); ok && !h.controller {
+			w.Header().Set("Noli-Share", "1")
+		}
 		writeJSON(w, discoveryInfo{1, r.id, h.name})
+	case req.Method == "CONNECT" && req.URL.Path == "/v1/share":
+		h.acceptShare(r, w, req)
 	case req.Method == "POST" && req.URL.Path == "/v1/pair":
 		h.acceptPair(r, w, req)
 	case req.Method == "POST" && req.URL.Path == "/v1/context":
@@ -314,7 +319,7 @@ func (h *Node) discoverLocked(r *networkRun) error {
 	if len(peers) > 512 {
 		peers = peers[:512]
 	}
-	results := make(chan Peer, len(peers))
+	results := make(chan discoveredPeer, len(peers))
 	// Peers probed in full that did not answer as a Noli application. One the
 	// pass deadline cut short, or never reached, is not among them.
 	failed := make(chan string, len(peers))
@@ -392,7 +397,8 @@ feed:
 	for peer := range results {
 		delete(carried, peer.PeerID)
 		if _, known := h.disk.Peers[peer.PeerID]; known || len(h.disk.Peers) < 1024 {
-			h.disk.Peers[peer.PeerID] = peer
+			h.disk.Peers[peer.PeerID] = peer.Peer
+			r.recordShareLocked(peer)
 		}
 	}
 	err = h.store.save(h.disk)
@@ -406,16 +412,37 @@ feed:
 		message := err.Error()
 		h.lastError = &message
 	}
+	for id, instance := range r.sharePeers {
+		if p := h.disk.Peers[id]; !p.Online || p.InstanceID != instance {
+			delete(r.sharePeers, id)
+		}
+	}
 	return err
 }
 
+type discoveredPeer struct {
+	Peer
+	shareAPI bool
+}
+
+func (r *networkRun) recordShareLocked(peer discoveredPeer) {
+	if !peer.shareAPI {
+		delete(r.sharePeers, peer.PeerID)
+		return
+	}
+	if r.sharePeers == nil {
+		r.sharePeers = make(map[string]string)
+	}
+	r.sharePeers[peer.PeerID] = peer.InstanceID
+}
+
 // probe asks one peer, within 2 s, whether it is a Noli application and which.
-func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin []byte) (Peer, bool) {
+func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin []byte) (discoveredPeer, bool) {
 	probeCtx, stop := context.WithTimeout(ctx, 2*time.Second)
 	defer stop()
 	conn, err := h.dialAddresses(probeCtx, r, peer.Addresses, pin)
 	if err != nil {
-		return Peer{}, false
+		return discoveredPeer{}, false
 	}
 	defer func() {
 		conn.Close()
@@ -429,9 +456,12 @@ func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin [
 	}
 	var info discoveryInfo
 	if err == nil && response.StatusCode == 200 && readJSON(bufio.NewReader(io.LimitReader(response.Body, maxWireLine+1)), &info) == nil && info.Version == 1 && info.InstanceID == fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) && info.InstanceID != r.id {
-		return Peer{PeerID: peer.ID, InstanceID: info.InstanceID, Name: cleanName(info.Name), Online: true}, true
+		return discoveredPeer{
+			Peer:     Peer{PeerID: peer.ID, InstanceID: info.InstanceID, Name: cleanName(info.Name), Online: true},
+			shareAPI: response.Header.Get("Noli-Share") == "1",
+		}, true
 	}
-	return Peer{}, false
+	return discoveredPeer{}, false
 }
 
 // probeMissingPaired probes only the servers this node controls that are not
@@ -476,7 +506,7 @@ func (h *Node) probeMissingPaired(r *networkRun) {
 // listPairedOnline lists a paired server that answered its probe as online at
 // once, without waiting for the rest of the pass: dialling it needs nothing
 // else, and status waiters see it now. The pass saves it with everything else.
-func (h *Node) listPairedOnline(r *networkRun, peer Peer) {
+func (h *Node) listPairedOnline(r *networkRun, found discoveredPeer) {
 	h.mu.Lock()
 	if h.run != r || h.state != "online" {
 		h.mu.unlockQuiet()
@@ -485,6 +515,8 @@ func (h *Node) listPairedOnline(r *networkRun, peer Peer) {
 	if r.listedOnline == nil {
 		r.listedOnline = map[string]uint64{}
 	}
+	r.recordShareLocked(found)
+	peer := found.Peer
 	r.listings++
 	r.listedOnline[peer.PeerID] = r.listings
 	if known, ok := h.disk.Peers[peer.PeerID]; ok && known == peer {
