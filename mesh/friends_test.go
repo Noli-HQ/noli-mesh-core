@@ -736,4 +736,233 @@ func TestAcceptFriendsGracefulCloseNotifyAndStalledFallback(t *testing.T) {
 			t.Fatalf("canceled bridgeFriends attempted %d close_notify writes, want 0", got)
 		}
 	})
+
+	t.Run("half_closed_strict_client_receives_delayed_close_delimited_response", func(t *testing.T) {
+		body := bytes.Repeat([]byte("friends-delayed-halfclose-response\n"), 256)
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		})
+
+		// Use a real loopback TCP listener for ingress so local supports
+		// CloseWrite(), matching production Unix/TCP Friends ingress sockets.
+		ingressLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ingressLn.Close()
+
+		ingressErr := make(chan error, 1)
+		go func() {
+			b, err := ingressLn.Accept()
+			if err != nil {
+				ingressErr <- err
+				return
+			}
+			defer b.Close()
+			br := bufio.NewReader(b)
+			if _, err := br.ReadBytes('\n'); err != nil {
+				ingressErr <- err
+				return
+			}
+			req, err := http.ReadRequest(br)
+			if err != nil {
+				ingressErr <- err
+				return
+			}
+			_ = req.Body.Close()
+			// Wait for the client's CloseWrite() EOF to propagate through
+			// bridgeFriends and delay before responding.
+			if _, err := io.ReadAll(br); err != nil {
+				ingressErr <- err
+				return
+			}
+			time.Sleep(50 * time.Millisecond)
+			resp := append([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"), body...)
+			_, err = b.Write(resp)
+			ingressErr <- err
+		}()
+
+		host := &funcFriendsHost{
+			dial: func(ctx context.Context) (net.Conn, error) {
+				var d net.Dialer
+				return d.DialContext(ctx, "tcp", ingressLn.Addr().String())
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			acceptFriends(ctx, tlsLn, host)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = tlsLn.Close()
+			select {
+			case <-acceptDone:
+			case <-time.After(5 * time.Second):
+				t.Error("acceptFriends did not exit on cleanup")
+			}
+		})
+
+		rawCli, err := net.Dial("tcp", rawLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
+		cliTLS := tls.Client(strictCli, &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		defer cliTLS.Close()
+		if err := cliTLS.Handshake(); err != nil {
+			t.Fatalf("strict client TLS handshake: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://friends.invalid/join", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := req.Write(cliTLS); err != nil {
+			t.Fatalf("write HTTP request: %v", err)
+		}
+		if err := cliTLS.CloseWrite(); err != nil {
+			t.Fatalf("cliTLS.CloseWrite: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(cliTLS), req)
+		if err != nil {
+			t.Fatalf("http.ReadResponse after CloseWrite: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("strict TLS client failed reading delayed half-closed response: %v", err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("response length = %d, want %d", len(got), len(body))
+		}
+		select {
+		case err := <-ingressErr:
+			if err != nil {
+				t.Fatalf("friends ingress error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for friends ingress")
+		}
+	})
+
+	t.Run("early_ingress_response_during_client_upload_sends_close_notify", func(t *testing.T) {
+		body := bytes.Repeat([]byte("payload-too-large-error-body\n"), 256)
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		})
+
+		ingressErr := make(chan error, 1)
+		host := &funcFriendsHost{
+			dial: func(context.Context) (net.Conn, error) {
+				a, b := net.Pipe()
+				go func() {
+					defer b.Close()
+					br := bufio.NewReader(b)
+					if _, err := br.ReadBytes('\n'); err != nil {
+						ingressErr <- err
+						return
+					}
+					// Read only request headers, leaving the large upload body
+					// unread so bridgeFriends hits local.Write error on early close.
+					for {
+						line, err := br.ReadBytes('\n')
+						if err != nil {
+							ingressErr <- err
+							return
+						}
+						if bytes.Equal(line, []byte("\r\n")) {
+							break
+						}
+					}
+					resp := append([]byte("HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"), body...)
+					_, err := b.Write(resp)
+					ingressErr <- err
+				}()
+				return a, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			acceptFriends(ctx, tlsLn, host)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = tlsLn.Close()
+			select {
+			case <-acceptDone:
+			case <-time.After(5 * time.Second):
+				t.Error("acceptFriends did not exit on cleanup")
+			}
+		})
+
+		rawCli, err := net.Dial("tcp", rawLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
+		cliTLS := tls.Client(strictCli, &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		defer cliTLS.Close()
+		if err := cliTLS.Handshake(); err != nil {
+			t.Fatalf("strict client TLS handshake: %v", err)
+		}
+
+		uploadDone := make(chan struct{})
+		go func() {
+			defer close(uploadDone)
+			hdr := "POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 524288\r\nConnection: close\r\n\r\n"
+			if _, err := cliTLS.Write([]byte(hdr)); err != nil {
+				return
+			}
+			chunk := bytes.Repeat([]byte("U"), 4096)
+			for range 128 {
+				if _, err := cliTLS.Write(chunk); err != nil {
+					return
+				}
+			}
+		}()
+
+		dummyReq, _ := http.NewRequest(http.MethodPost, "https://friends.invalid/upload", nil)
+		resp, err := http.ReadResponse(bufio.NewReader(cliTLS), dummyReq)
+		if err != nil {
+			t.Fatalf("http.ReadResponse on early 413: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		<-uploadDone
+		if err != nil {
+			t.Fatalf("strict TLS client failed reading early close-delimited 413 response: %v", err)
+		}
+		if resp.StatusCode != http.StatusRequestEntityTooLarge || !bytes.Equal(got, body) {
+			t.Fatalf("status=%d bodyLen=%d, want 413 and %d", resp.StatusCode, len(got), len(body))
+		}
+		select {
+		case err := <-ingressErr:
+			if err != nil {
+				t.Fatalf("friends ingress error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for friends ingress")
+		}
+	})
 }

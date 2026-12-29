@@ -356,50 +356,57 @@ func (c *tlsRecordCountingConn) Write(p []byte) (int, error) {
 
 func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 	t.Run("single_app_write_small_and_max_context", func(t *testing.T) {
-		for _, body := range [][]byte{
-			[]byte(`{"op":"check","reference_id":"secret-ref-small"}`),
-			[]byte(`{"op":"read","reference_id":"ref","before":"` + strings.Repeat("x", maxContextRequest-64) + `"}`),
-		} {
-			client, server := net.Pipe()
-			counted := &writeCountingConn{Conn: client}
-			gotReq := make(chan []byte, 1)
-			go func() {
-				defer server.Close()
-				reader := bufio.NewReader(server)
-				// Read HTTP request and verify full body arrives cleanly.
-				var buf bytes.Buffer
-				for {
-					line, err := reader.ReadBytes('\n')
-					if err != nil {
+		cases := []struct {
+			name string
+			body []byte
+		}{
+			{name: "small", body: []byte(`{"op":"check","reference_id":"secret-ref-small"}`)},
+			{name: "max_context", body: []byte(`{"op":"read","reference_id":"ref","before":"` + strings.Repeat("x", maxContextRequest-64) + `"}`)},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				body := tc.body
+				client, server := net.Pipe()
+				counted := &writeCountingConn{Conn: client}
+				gotReq := make(chan []byte, 1)
+				go func() {
+					defer server.Close()
+					reader := bufio.NewReader(server)
+					// Read HTTP request and verify full body arrives cleanly.
+					var buf bytes.Buffer
+					for {
+						line, err := reader.ReadBytes('\n')
+						if err != nil {
+							return
+						}
+						buf.Write(line)
+						if bytes.Equal(line, []byte("\r\n")) {
+							break
+						}
+					}
+					payload := make([]byte, len(body))
+					if _, err := io.ReadFull(reader, payload); err != nil {
 						return
 					}
-					buf.Write(line)
-					if bytes.Equal(line, []byte("\r\n")) {
-						break
-					}
-				}
-				payload := make([]byte, len(body))
-				if _, err := io.ReadFull(reader, payload); err != nil {
-					return
-				}
-				gotReq <- payload
-				_, _ = server.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
-			}()
+					gotReq <- payload
+					_, _ = server.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
+				}()
 
-			usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
-			resp, _, err := request(counted, "POST", "/v1/context", body)
-			client.Close()
-			if err != nil || resp.StatusCode != 200 {
-				t.Fatalf("request len=%d: resp=%v err=%v", len(body), resp, err)
-			}
-			if got := counted.writes.Load(); got != 1 {
-				t.Fatalf("POST /v1/context len=%d issued %d Write calls, want 1", len(body), got)
-			}
-			if got := <-gotReq; !bytes.Equal(got, body) {
-				t.Fatalf("server received mismatched body len=%d want=%d", len(got), len(body))
-			}
+				usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
+				resp, _, err := request(counted, "POST", "/v1/context", body)
+				client.Close()
+				if err != nil || resp.StatusCode != 200 {
+					t.Fatalf("request len=%d: resp=%v err=%v", len(body), resp, err)
+				}
+				if got := counted.writes.Load(); got != 1 {
+					t.Fatalf("POST /v1/context len=%d issued %d Write calls, want 1", len(body), got)
+				}
+				if got := <-gotReq; !bytes.Equal(got, body) {
+					t.Fatalf("server received mismatched body len=%d want=%d", len(got), len(body))
+				}
 
-			assertCapturedPoolBuffersZeroed(t, "meshRequestPool after write", usedReqBufs())
+				assertCapturedPoolBuffersZeroed(t, "meshRequestPool after write", usedReqBufs())
+			})
 		}
 	})
 
@@ -498,14 +505,15 @@ func (c *bypassTrapConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(onlyWriter{c.Conn}, r)
 }
 
-func capturePoolBuffers(t *testing.T, pool *sync.Pool) func() []*[]byte {
+func capturePoolBuffers(t *testing.T, pool **sync.Pool) func() []*[]byte {
 	t.Helper()
-	origNew := pool.New
+	orig := *pool
+	origNew := orig.New
 	var (
 		mu   sync.Mutex
 		used []*[]byte
 	)
-	*pool = sync.Pool{
+	*pool = &sync.Pool{
 		New: func() any {
 			bp := origNew().(*[]byte)
 			mu.Lock()
@@ -515,7 +523,7 @@ func capturePoolBuffers(t *testing.T, pool *sync.Pool) func() []*[]byte {
 		},
 	}
 	t.Cleanup(func() {
-		*pool = sync.Pool{New: origNew}
+		*pool = orig
 	})
 	return func() []*[]byte {
 		mu.Lock()

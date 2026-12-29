@@ -30,19 +30,19 @@ const (
 )
 
 var (
-	meshLinePool = sync.Pool{
+	meshLinePool = &sync.Pool{
 		New: func() any {
 			buf := make([]byte, 0, maxWireLine)
 			return &buf
 		},
 	}
-	meshRequestPool = sync.Pool{
+	meshRequestPool = &sync.Pool{
 		New: func() any {
 			buf := make([]byte, 0, maxWireLine)
 			return &buf
 		},
 	}
-	bridgeBufPool = sync.Pool{
+	bridgeBufPool = &sync.Pool{
 		New: func() any {
 			buf := make([]byte, bridgeBufferSize)
 			return &buf

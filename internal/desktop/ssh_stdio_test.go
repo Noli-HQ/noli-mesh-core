@@ -97,6 +97,49 @@ type failingReader struct {
 
 func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
 
+type gatedHalfCloseConn struct {
+	net.Conn
+	allowRead       <-chan struct{}
+	writeErrOnce    sync.Once
+	writeErrSeen    chan struct{}
+	closeWriteCalls atomic.Int32
+}
+
+func (c *gatedHalfCloseConn) Read(p []byte) (int, error) {
+	<-c.allowRead
+	return c.Conn.Read(p)
+}
+
+func (c *gatedHalfCloseConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if err != nil {
+		c.writeErrOnce.Do(func() { close(c.writeErrSeen) })
+	}
+	return n, err
+}
+
+func (c *gatedHalfCloseConn) CloseWrite() error {
+	c.closeWriteCalls.Add(1)
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return errors.New("CloseWrite unsupported")
+}
+
+type repeatBytesReader struct {
+	chunk []byte
+	stop  <-chan struct{}
+}
+
+func (r repeatBytesReader) Read(p []byte) (int, error) {
+	select {
+	case <-r.stop:
+		return 0, io.EOF
+	default:
+	}
+	return copy(p, r.chunk), nil
+}
+
 type blockingWriter struct {
 	entered chan struct{}
 	once    sync.Once
@@ -268,6 +311,119 @@ func TestSSHStdioNonHalfCloseFallbackAndWriteError(t *testing.T) {
 		}
 		if got := wrapped.closeWriteCalls.Load(); got != 0 {
 			t.Fatalf("CloseWrite called %d times on stdin error, want 0", got)
+		}
+	})
+
+	t.Run("stdin_read_error_on_real_halfclose_socket_is_returned", func(t *testing.T) {
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		accepted := make(chan net.Conn, 1)
+		go func() {
+			conn, err := ln.Accept()
+			if err == nil {
+				accepted <- conn
+			}
+		}()
+
+		cli, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		srv := <-accepted
+		defer srv.Close()
+		go func() { _, _ = io.Copy(io.Discard, srv) }()
+
+		// Pass the unmodified *net.TCPConn directly so stream.Close() produces a
+		// real net.ErrClosed on the blocked reader rather than a synthetic EOF.
+		wantErr := errors.New("real socket stdin failure")
+		var out flushSpyWriter
+		if err := bridgeStdio(context.Background(), failingReader{err: wantErr}, &out, cli); !errors.Is(err, wantErr) {
+			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("stream_write_epipe_drains_buffered_remote_output_on_unix_socket", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("unix domain sockets are not used for desktop ssh-stdio on Windows")
+		}
+		sockDir, err := os.MkdirTemp("/tmp", "noli-stdio-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+		sockPath := filepath.Join(sockDir, "s.sock")
+		ln, err := net.Listen("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		payload := bytes.Repeat([]byte("SSH-DISCONNECT-FINAL-OUTPUT\n"), 512)
+		srvDone := make(chan error, 1)
+		go func() {
+			srv, err := ln.Accept()
+			if err != nil {
+				srvDone <- err
+				return
+			}
+			_, werr := srv.Write(payload)
+			_ = srv.Close()
+			srvDone <- werr
+		}()
+
+		cli, err := net.Dial("unix", sockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cli.Close()
+		if err := <-srvDone; err != nil {
+			t.Fatalf("server write: %v", err)
+		}
+
+		allowRead := make(chan struct{})
+		writeErrSeen := make(chan struct{})
+		stopStdin := make(chan struct{})
+		defer close(stopStdin)
+		gated := &gatedHalfCloseConn{
+			Conn:         cli,
+			allowRead:    allowRead,
+			writeErrSeen: writeErrSeen,
+		}
+
+		var out flushSpyWriter
+		bridgeDone := make(chan error, 1)
+		go func() {
+			bridgeDone <- bridgeStdio(context.Background(), repeatBytesReader{
+				chunk: bytes.Repeat([]byte("x"), 4096),
+				stop:  stopStdin,
+			}, &out, gated)
+		}()
+
+		// Deterministically wait for stdin's stream.Write to fail with EPIPE
+		// before releasing the reader goroutine to drain the unread buffer.
+		select {
+		case <-writeErrSeen:
+		case <-time.After(5 * time.Second):
+			close(allowRead)
+			t.Fatal("timed out waiting for stream.Write EPIPE")
+		}
+		close(allowRead)
+
+		select {
+		case err := <-bridgeDone:
+			if err != nil {
+				t.Fatalf("bridgeStdio failed after EPIPE on clean remote exit: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("bridgeStdio did not finish draining after EPIPE")
+		}
+		if !bytes.Equal(out.buf.Bytes(), payload) {
+			t.Fatalf("stdout len=%d, want %d (trailing remote output truncated)", out.buf.Len(), len(payload))
 		}
 	})
 }

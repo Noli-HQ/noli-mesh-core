@@ -120,12 +120,45 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 	var remoteClosed atomic.Bool
 	stdinErr := make(chan error, 1)
 	go func() {
-		_, err := copyPooled(stream, stdin)
-		if err != nil {
+		bufp := bridgeBufPool.Get().(*[]byte)
+		buf := *bufp
+		defer func() {
+			clear(buf)
+			bridgeBufPool.Put(bufp)
+		}()
+		var inErr, outErr error
+		for {
+			n, rerr := stdin.Read(buf)
+			if n > 0 {
+				if _, werr := stream.Write(buf[:n]); werr != nil {
+					outErr = werr
+					break
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					inErr = rerr
+				}
+				break
+			}
+		}
+		if inErr != nil {
 			if !remoteClosed.Load() && !localClosed.Load() {
-				// Record the stdin/write error before closing stream so a
-				// concurrent remote EOF cannot mask a real stdin failure.
-				stdinErr <- err
+				// Record the stdin read error and mark localClosed before closing
+				// stream so the reader ignores self-induced net.ErrClosed and the
+				// caller receives the original stdin failure.
+				stdinErr <- inErr
+				localClosed.Store(true)
+				_ = stream.Close()
+			}
+			return
+		}
+		if outErr != nil {
+			// Stream write error (for example EPIPE during clean remote exit):
+			// half-close when supported so unread remote output can still drain
+			// to EOF; on non-half-close streams close without localClosed so the
+			// transport failure is not masked.
+			if !closeWrite(stream) {
 				_ = stream.Close()
 			}
 			return

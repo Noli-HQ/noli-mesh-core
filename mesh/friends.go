@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -489,10 +490,57 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 		_ = forceCloseConn(local)
 		done <- struct{}{}
 	}()
-	copyPooled(local, client)
-	_ = forceCloseConn(client)
-	_ = forceCloseConn(local)
-	<-done
+
+	bufp := bridgeBufPool.Get().(*[]byte)
+	buf := *bufp
+	var readErr, writeErr error
+	for {
+		n, rerr := client.Read(buf)
+		if n > 0 {
+			if _, werr := local.Write(buf[:n]); werr != nil {
+				writeErr = werr
+				break
+			}
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
+			break
+		}
+	}
+	clear(buf)
+	bridgeBufPool.Put(bufp)
+
+	switch {
+	case writeErr != nil:
+		// Ingress closed local early (for example an HTTP 400/403/413 response
+		// while the client is still uploading): let the response goroutine
+		// finish draining local -> client and run bounded closeTLSGracefully.
+	case readErr == nil:
+		// Clean client EOF (e.g., TLS CloseWrite() after submitting an HTTP
+		// request): propagate half-close to ingress when supported so any
+		// pending response can finish and send close_notify cleanly.
+		if cw, ok := local.(interface{ CloseWrite() error }); !ok || cw.CloseWrite() != nil {
+			_ = forceCloseConn(client)
+			_ = forceCloseConn(local)
+		}
+	default:
+		_ = forceCloseConn(client)
+		_ = forceCloseConn(local)
+	}
+
+	if ctx != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			_ = forceCloseConn(client)
+			_ = forceCloseConn(local)
+			<-done
+		}
+	} else {
+		<-done
+	}
 }
 
 func checkFriends(ctx context.Context, address string, publish func(FriendsStatus)) {

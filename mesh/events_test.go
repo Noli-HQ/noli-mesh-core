@@ -587,6 +587,7 @@ func (*testFriendsHost) DialFriendsIngress(context.Context) (net.Conn, error) {
 // both success and later-line failure.
 func TestRequestWithHeaderAndPayloadSameRead(t *testing.T) {
 	t.Run("long_header_and_payload_in_single_read", func(t *testing.T) {
+		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -616,18 +617,12 @@ func TestRequestWithHeaderAndPayloadSameRead(t *testing.T) {
 			t.Fatalf("tunnel payload=%q, want %q", gotPayload, tunnelPayload)
 		}
 
-		// Verify any re-pooled buffer from meshLinePool has zeroed backing bytes.
-		bufp := meshLinePool.Get().(*[]byte)
-		backing := (*bufp)[:cap(*bufp)]
-		for i, b := range backing {
-			if b != 0 {
-				t.Fatalf("meshLinePool byte %d not cleared after long header: %#x", i, b)
-			}
-		}
-		meshLinePool.Put(bufp)
+		// Verify every pooled buffer allocated during requestWith has zeroed backing bytes.
+		assertCapturedPoolBuffersZeroed(t, "meshLinePool after long header", usedLineBufs())
 	})
 
 	t.Run("long_header_followed_by_truncated_line_error", func(t *testing.T) {
+		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -642,14 +637,7 @@ func TestRequestWithHeaderAndPayloadSameRead(t *testing.T) {
 		if _, _, err := requestWith(client, "GET", "/v1/discovery", nil, ""); err == nil {
 			t.Fatal("expected error for truncated header")
 		}
-		bufp := meshLinePool.Get().(*[]byte)
-		backing := (*bufp)[:cap(*bufp)]
-		for i, b := range backing {
-			if b != 0 {
-				t.Fatalf("meshLinePool byte %d not cleared after header error: %#x", i, b)
-			}
-		}
-		meshLinePool.Put(bufp)
+		assertCapturedPoolBuffersZeroed(t, "meshLinePool after header error", usedLineBufs())
 	})
 }
 
