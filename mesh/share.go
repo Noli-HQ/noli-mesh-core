@@ -35,7 +35,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	}
 	h.mu.Lock()
 	if h.shareCount >= 256 || h.shareDevices[device] >= 64 || h.run != r || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		http.Error(w, "unavailable", 503)
 		return
 	}
@@ -46,7 +46,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	var local net.Conn
 	h.shareCount++
 	h.shareDevices[device]++
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()
 		delete(h.shareIngress, local)
@@ -55,7 +55,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		if h.shareDevices[device] == 0 {
 			delete(h.shareDevices, device)
 		}
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 	}()
 	local, err = host.DialShareIngress(ctx)
 	if err != nil {
@@ -72,11 +72,11 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	// The network half already counts against Mesh's connection limit.
 	h.mu.Lock()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return
 	}
 	h.shareIngress[local] = struct{}{}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	local.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	key := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	if writeJSON(local, struct {
@@ -89,7 +89,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	bridge(&bufferedConn{Conn: conn, reader: rw.Reader}, local)
+	bridge(unwrapBufferedConn(conn, rw.Reader), local)
 }
 
 // DialShare checks current Tailscale membership independently of discovery.
@@ -111,7 +111,7 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 		}
 	}
 	supportsShare := r.sharePeers[target.PeerID] == id
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if target.PeerID == "" {
 		return nil, ErrOffline
 	}
@@ -120,31 +120,25 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
-	peers, err := r.backend.peers(ctx)
-	if err != nil {
+	peer, ok, err := r.backend.sameTailnetPeer(ctx, target.PeerID)
+	if err != nil || !ok {
 		return nil, ErrOffline
 	}
-	for _, peer := range peers {
-		if peer.ID != target.PeerID {
-			continue
-		}
-		if !peer.sameTailnet {
-			return nil, errors.New("different or unknown tailnet")
-		}
-		conn, err := h.dialAddresses(ctx, r, peer.Addresses, nil)
-		if err != nil {
-			return nil, err
-		}
-		if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
-			response, reader, err := request(conn, "CONNECT", "/v1/share", nil)
-			if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
-				conn.SetDeadline(time.Time{})
-				return &tunnelConn{Conn: &bufferedConn{Conn: conn, reader: reader}, Node: h, raw: conn, id: id}, nil
-			}
-		}
-		conn.Close()
-		h.untrack(conn)
-		break
+	if !peer.sameTailnet {
+		return nil, errors.New("different or unknown tailnet")
 	}
+	conn, err := h.dialAddresses(ctx, r, peer.Addresses, nil)
+	if err != nil {
+		return nil, err
+	}
+	if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
+		response, stream, err := request(conn, "CONNECT", "/v1/share", nil)
+		if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
+			conn.SetDeadline(time.Time{})
+			return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
+		}
+	}
+	conn.Close()
+	h.untrack(conn)
 	return nil, ErrOffline
 }

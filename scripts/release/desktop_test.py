@@ -8,14 +8,15 @@ same parser that reads the real helpers."""
 import io
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
-from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build  # noqa: E402
+import mobile  # noqa: E402
 import publish  # noqa: E402
 
 
@@ -60,20 +61,23 @@ def candidate(target, data, minimum, name=None):
 
 
 class MacOSMinimumTest(unittest.TestCase):
-    def test_intel_helper_supports_macos_12_and_builds_with_go_1_26(self):
-        self.assertEqual(build.MACOS_MINIMUM["darwin-amd64"], "12.0")
-        self.assertTrue(build.GO_FLOOR["darwin-amd64"].startswith("go1.26."))
+    def test_intel_helper_supports_macos_13_with_no_go_floor(self):
+        self.assertEqual(build.MACOS_MINIMUM["darwin-amd64"], "13.0")
+        self.assertEqual(build.MACOS_MINIMUM["darwin-arm64"], "13.0")
+        self.assertFalse(hasattr(build, "GO_FLOOR"))
+        self.assertFalse(hasattr(build, "FLOOR_MODFILE"))
+        self.assertFalse(hasattr(build, "floor_modfile"))
 
     def test_minimum_is_read_from_the_executable(self):
-        self.assertEqual(build.macos_executable_minimum(executable("amd64", "12.0"), "amd64"), "12.0")
+        self.assertEqual(build.macos_executable_minimum(executable("amd64", "13.0"), "amd64"), "13.0")
         self.assertEqual(build.macos_executable_minimum(executable("arm64", "26.0"), "arm64"), "26.0")
 
     def test_other_architectures_platforms_and_files_are_not_macos_executables(self):
-        self.assertIsNone(build.macos_executable_minimum(executable("arm64", "12.0"), "amd64"))
-        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "12.0", platform=2), "amd64"))
-        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "12.0", filetype=6), "amd64"))
+        self.assertIsNone(build.macos_executable_minimum(executable("arm64", "13.0"), "amd64"))
+        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "13.0", platform=2), "amd64"))
+        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "13.0", filetype=6), "amd64"))
         self.assertIsNone(build.macos_executable_minimum(b"\x7fELF" + bytes(60), "amd64"))
-        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "12.0")[:40], "amd64"))
+        self.assertIsNone(build.macos_executable_minimum(executable("amd64", "13.0")[:40], "amd64"))
 
     def test_publisher_accepts_only_the_declared_minimum(self):
         for target, minimum in build.MACOS_MINIMUM.items():
@@ -84,7 +88,7 @@ class MacOSMinimumTest(unittest.TestCase):
                 publish.validate_archive(*candidate(target, executable(goarch, "26.0"), minimum))
             # An honest binary under a manifest that misstates it.
             with self.assertRaisesRegex(publish.PublishError, "minimum macOS"):
-                publish.validate_archive(*candidate(target, executable(goarch, minimum), "11.0"))
+                publish.validate_archive(*candidate(target, executable(goarch, minimum), "12.0"))
             with self.assertRaisesRegex(publish.PublishError, "minimum macOS"):
                 publish.validate_archive(*candidate(target, executable(goarch, minimum), None))
 
@@ -94,22 +98,23 @@ class MacOSMinimumTest(unittest.TestCase):
             with self.subTest(target=target):
                 publish.validate_archive(*candidate(target, elf, None))
                 with self.assertRaisesRegex(publish.PublishError, "Only macOS"):
-                    publish.validate_archive(*candidate(target, elf, "12.0"))
+                    publish.validate_archive(*candidate(target, elf, "13.0"))
 
-    def test_floor_modfile_changes_only_the_go_directive(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            module = "module example.test/m\n\ngo 1.27.1\n\nrequire tailscale.com v1.102.5\n"
-            (root / "go.mod").write_text(module)
-            (root / "go.sum").write_bytes(b"tailscale.com v1.102.5 h1:x\n")
-            with mock.patch.object(build, "ROOT", root):
-                path = build.floor_modfile("darwin-amd64")
-                self.assertEqual(path, root / build.FLOOR_MODFILE)
-                self.assertEqual(path.read_text(), module.replace("go 1.27.1", "go " + build.GO_FLOOR["darwin-amd64"][2:]))
-                self.assertEqual((path.parent / "go.sum").read_bytes(), b"tailscale.com v1.102.5 h1:x\n")
-                (root / "go.mod").write_text(module + "go 1.27.1\n")
-                with self.assertRaisesRegex(build.ReleaseError, "exactly one go directive"):
-                    build.floor_modfile("darwin-amd64")
+    def test_desktop_tags_preserve_required_features_and_omit_logtail(self):
+        tags = set(build.DESKTOP_TAGS)
+        self.assertEqual(build.DESKTOP_TAGS, mobile.COMMON_OMIT_TAGS)
+        self.assertEqual(build.DESKTOP_TAG_ARG, ",".join(build.DESKTOP_TAGS))
+        self.assertEqual(list(build.DESKTOP_TAGS), sorted(tags))
+        for omitted in ("ts_omit_logtail", "ts_omit_netlog", "ts_omit_peerapiclient", "ts_omit_webclient", "ts_omit_syspolicy"):
+            self.assertIn(omitted, tags)
+        for kept in (
+            "acme", "bakedroots", "cachenetmap", "cloud", "dns", "gro", "health", "ipnbus",
+            "listenrawdisco", "nattraversal", "netstack", "peerapiserver", "portmapper",
+            "serve", "tailnetlock", "udptransport", "useproxy",
+        ):
+            self.assertNotIn("ts_omit_" + kept, tags)
+        printed = subprocess.check_output([sys.executable, str(Path(__file__).resolve().parent / "build.py"), "tags"], text=True).strip()
+        self.assertEqual(printed, build.DESKTOP_TAG_ARG)
 
 
 class WindowsHelperTest(unittest.TestCase):
@@ -183,9 +188,15 @@ class PublisherTargetsTest(unittest.TestCase):
     def test_publisher_and_builder_share_targets(self):
         self.assertIs(publish.TARGETS, build.TARGETS)
         self.assertIn("darwin-amd64", publish.RELEASE_DESCRIPTION)
-        self.assertIn("darwin-amd64 12.0", publish.RELEASE_DESCRIPTION)
+        self.assertIn("darwin-amd64 13.0", publish.RELEASE_DESCRIPTION)
         self.assertIn("windows-amd64 10.0", publish.RELEASE_DESCRIPTION)
         self.assertIn("windows-arm64 10.0", publish.RELEASE_DESCRIPTION)
+
+    def test_desktop_ipc_contract_is_8_and_other_contracts_unchanged(self):
+        expected_desktop = {"desktop_ipc": 8, "mesh_wire": 1, "state": 2, "mobile_c_abi": None}
+        self.assertEqual(build.CONTRACTS, expected_desktop)
+        self.assertEqual(publish.DESKTOP_CONTRACTS, expected_desktop)
+        self.assertEqual(publish.release_contracts(2), {"desktop_ipc": 8, "mesh_wire": 1, "state": 2, "mobile_c_abi": 2})
 
 
 if __name__ == "__main__":

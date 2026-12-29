@@ -3,6 +3,8 @@ package desktop
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
+	"strings"
 )
 
 // Windows endpoint names, shared with Noli (noli-platform's ipc module) and
@@ -32,4 +34,31 @@ func isPipeKey(key string) bool {
 		}
 	}
 	return true
+}
+
+func isWinSep(c byte) bool { return c == '\\' || c == '/' }
+
+// validateWindowsControlPath requires an absolute drive-letter local path
+// without UNC/device prefixes (\\, //, \/, /\) or parent traversal segments,
+// while keeping the exact unmodified path bytes for pipeName hashing.
+func validateWindowsControlPath(path string) error {
+	if len(path) < 3 {
+		return errors.New("control path must be an absolute local path")
+	}
+	if isWinSep(path[0]) && isWinSep(path[1]) {
+		return errors.New("control path must be a local path")
+	}
+	drive := path[0]
+	if !('A' <= drive && drive <= 'Z' || 'a' <= drive && drive <= 'z') || path[1] != ':' || !isWinSep(path[2]) {
+		return errors.New("control path must be an absolute local path")
+	}
+	if isWinSep(path[len(path)-1]) {
+		return errors.New("control path must name a file")
+	}
+	for _, seg := range strings.FieldsFunc(path[3:], func(r rune) bool { return r == '/' || r == '\\' }) {
+		if seg == ".." {
+			return errors.New("control path must not contain parent traversal")
+		}
+	}
+	return nil
 }

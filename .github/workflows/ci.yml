@@ -21,17 +21,17 @@ jobs:
       matrix:
         include:
           - runner: ubuntu-22.04
-            go: 1.27.1
+            go: 1.27.4
           - runner: ubuntu-22.04-arm
-            go: 1.27.1
+            go: 1.27.4
           - runner: macos-15
-            go: 1.27.1
+            go: 1.27.4
           - runner: macos-15-intel
-            go: 1.26.9
+            go: 1.27.4
           - runner: windows-2022
-            go: 1.27.1
+            go: 1.27.4
           - runner: windows-11-arm
-            go: 1.27.1
+            go: 1.27.4
     runs-on: ${{ matrix.runner == 'macos-15' && github.actor == github.repository_owner && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -46,36 +46,81 @@ jobs:
           python-version: '3.14'
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y openssh-client
-      - if: runner.os != 'Windows' && matrix.go != '1.26.9'
+      - if: runner.os != 'Windows' && matrix.runner != 'macos-15-intel'
         run: |
+          DESKTOP_TAGS=$(python3 scripts/release/build.py tags)
           go test -race ./...
           go vet ./...
-          go build -o noli-mesh ./cmd/noli-mesh
+          go test -race -tags="$DESKTOP_TAGS" ./cmd/... ./internal/... ./mesh/...
+          go vet -tags="$DESKTOP_TAGS" ./cmd/... ./internal/... ./mesh/...
+          go build -tags="$DESKTOP_TAGS" -trimpath -buildvcs=false -ldflags="-s -w -X main.version=ci" -o noli-mesh ./cmd/noli-mesh
           ./noli-mesh --version
-      - if: matrix.go == '1.26.9'
+      - if: runner.os == 'Linux'
+        run: |
+          MOBILE_TAGS=$(python3 scripts/release/mobile.py tags)
+          export NOLI_MESH_ABI_TAGS="$MOBILE_TAGS"
+          go test -race -tags="$MOBILE_TAGS" ./bindings/c ./mesh ./internal/fdbridge
+          go vet -tags="$MOBILE_TAGS" ./bindings/c ./mesh ./internal/fdbridge
+      - if: matrix.runner == 'macos-15-intel'
         env:
           GOTOOLCHAIN: local
-          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          MACOSX_DEPLOYMENT_TARGET: '13.0'
         run: |
-          GOFLAGS="-modfile=$(python3 scripts/release/build.py modfile darwin-amd64)"
-          export GOFLAGS
-          # Cold c-archive builds exceeded the default 600s package deadline on Intel.
-          go test -race -timeout 30m -skip '^TestPinnedTailscaleNetworkHooks$' ./...
+          DESKTOP_TAGS=$(python3 scripts/release/build.py tags)
+          # Cold c-archive builds exceeded the default 600s package deadline on Intel,
+          # and running bindings/c concurrently with ./mesh starves tight mesh timeouts
+          # on the 3-core runner. Serialize package test execution with -p 1.
+          go test -race -p 1 -timeout 30m ./...
           go vet ./...
-          go build -o noli-mesh ./cmd/noli-mesh
+          go test -race -p 1 -timeout 30m -tags="$DESKTOP_TAGS" ./cmd/... ./internal/... ./mesh/...
+          go vet -tags="$DESKTOP_TAGS" ./cmd/... ./internal/... ./mesh/...
+          set +e
+          go test -race -timeout 15m -tags="$DESKTOP_TAGS" -count=24 -json -run '^TestEmbeddedLocalAPIStartsNoProcesses$' ./mesh > shutdown-24.jsonl
+          rc=$?
+          set -e
+          RC="$rc" python3 - <<'PY'
+          import json, os, sys
+          rc = int(os.environ["RC"])
+          passed = failed = skipped = 0
+          for line in open("shutdown-24.jsonl", encoding="utf-8", errors="replace"):
+              try:
+                  ev = json.loads(line)
+              except json.JSONDecodeError:
+                  continue
+              if ev.get("Test") == "TestEmbeddedLocalAPIStartsNoProcesses":
+                  action = ev.get("Action")
+                  if action == "pass":
+                      passed += 1
+                  elif action == "fail":
+                      failed += 1
+                  elif action == "skip":
+                      skipped += 1
+                  elif action == "output":
+                      sys.stdout.write(ev.get("Output", ""))
+          print(f"Intel 24-cycle shutdown qualification: {passed}/24 passed, {failed} failed, {skipped} skipped (exit {rc})")
+          if rc != 0 or passed != 24 or failed != 0 or skipped != 0:
+              sys.exit(1)
+          PY
+          go build -tags="$DESKTOP_TAGS" -trimpath -buildvcs=false -ldflags="-s -w -X main.version=ci" -o noli-mesh ./cmd/noli-mesh
           ./noli-mesh --version
-          otool -l noli-mesh | grep -A4 LC_BUILD_VERSION | grep -qx ' *minos 12.0'
+          otool -l noli-mesh | grep -A4 LC_BUILD_VERSION | grep -qx ' *minos 13.0'
       - if: runner.os == 'Windows'
         env:
           CGO_ENABLED: '0'
           GOTOOLCHAIN: local
         shell: pwsh
         run: |
+          $desktopTags = (python scripts/release/build.py tags).Trim()
+          if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($desktopTags)) { exit 1 }
           go test ./cmd/... ./internal/... ./mesh/...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           go vet ./cmd/... ./internal/... ./mesh/...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          go build -o noli-mesh.exe ./cmd/noli-mesh
+          go test "-tags=$desktopTags" ./cmd/... ./internal/... ./mesh/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go vet "-tags=$desktopTags" ./cmd/... ./internal/... ./mesh/...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go build "-tags=$desktopTags" -trimpath -buildvcs=false "-ldflags=-s -w -X main.version=ci" -o noli-mesh.exe ./cmd/noli-mesh
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./scripts/release/windows-smoke.ps1 --local noli-mesh.exe
   scripts:
@@ -87,7 +132,9 @@ jobs:
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: '3.14'
-      - run: python3 -m unittest discover -v -s scripts/release -p '*_test.py'
+      - run: |
+          python3 -m unittest discover -v -s scripts/release -p '*_test.py'
+          python3 -m unittest discover -v -s scripts/smoke -p '*_test.py'
   mobile:
     if: github.ref_type != 'tag'
     strategy:
@@ -110,7 +157,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: '1.27.1'
+          go-version: '1.27.4'
           cache: false
       - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:

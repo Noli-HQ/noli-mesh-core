@@ -1,3 +1,5 @@
+//go:build !ios && !android && !ts_omit_serve && !ts_omit_acme
+
 package mesh
 
 import (
@@ -17,6 +19,8 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 )
+
+const friendsSupported = true
 
 // FriendsHost must never dial the authenticated Mesh ingress for public traffic.
 type FriendsHost interface {
@@ -63,11 +67,32 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		return errors.New("invalid public name")
 	}
 	h.mu.Lock()
+	if on && h.stopping != nil {
+		// Wait once for an overrun Suspend stop on this node to release its
+		// tsnet server slot before checking process-wide MTU conflicts. A
+		// retained sign-in completing concurrently while suspended can still
+		// queue another stop, which yields a retryable conflict error.
+		stopping := h.stopping
+		h.mu.unlockQuiet()
+		<-stopping
+		h.mu.Lock()
+	}
 	if h.closed || h.friends.State == "" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return errors.New("friends unavailable")
 	}
 	rename := name != nil && *name != h.friends.PublicName
+	desiredMTU := desiredTunnelMTU(on)
+	var res *tsnetMTUReservation
+	if on {
+		var err error
+		res, err = reserveTunnelMTU(h.run, desiredMTU)
+		if err != nil {
+			h.mu.unlockQuiet()
+			return err
+		}
+		defer func() { res.release() }()
+	}
 	if !on {
 		// The old name can be retried. Never keep a public listener alive for a disk write.
 		h.friendsEnabled = false
@@ -81,8 +106,10 @@ func (h *Node) SetFriends(on bool, name *string) error {
 			}
 		}
 		h.resetFriendsLocked(state)
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
 	}
-	h.mu.Unlock()
 	if !on && !rename {
 		return nil
 	}
@@ -104,17 +131,33 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.resetFriendsLocked(state)
 	}
 	r := h.run
-	// Clearing the saved label takes effect on the next run. Reconnecting
-	// here would drop private shares this node serves for other gateways.
-	restart := on && rename && r != nil
+	// Restart on opt-in when renaming the node or when the active run's MTU
+	// differs from the desired gateway MTU (including post-restart opt-in where
+	// public-name was already persisted so rename == false, and including
+	// needs_login runs started at 1200). Operator TS_DEBUG_MTU overrides keep
+	// r.mtu == desiredMTU so repeated opt-in without rename never restarts.
+	// Turning Friends off or clearing the saved label never restarts: keeping
+	// the run alive lets watchFriends finish clearFunnel and avoids dropping
+	// private shares served for other gateways; the next natural run start
+	// reverts to vpnTunnelSafeMTU (1200).
+	restart := on && r != nil && (rename || r.mtu != desiredMTU)
 	if restart {
 		h.run = nil
+		h.replacing = true
 		h.state = "starting"
+		r.closeAllMux(true)
 	}
-	h.mu.Unlock()
+	if rename || on || restart {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	if restart {
 		h.stopRun(r)
-		h.startRun(h.newBackend(), false)
+		backend := h.newBackend()
+		transfer := res
+		res = nil
+		h.startRunWithReservation(backend, false, transfer)
 	}
 	return nil
 }
@@ -124,11 +167,17 @@ func (h *Node) SetFriends(on bool, name *string) error {
 func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 	defer func() {
 		h.mu.Lock()
-		defer h.mu.Unlock()
+		changed := false
 		if h.run == r && h.friends.State == "stopping" {
 			h.friends.State = "unavailable"
+			changed = true
 		}
 		close(r.friendsDone)
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 	}()
 	select {
 	case <-r.ctx.Done():
@@ -164,7 +213,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
 		stopping := h.friends.State == "stopping"
 		starting := h.state == "starting" || h.run != r
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		host := ""
 		if online && enabled {
 			st, err := client.StatusWithoutPeers(r.ctx)
@@ -185,14 +234,21 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		if !cleaned || stopping {
 			cleaned = clearFunnel(r.ctx, client) == nil
 			h.mu.Lock()
+			changed := false
 			if h.run == r && revision == h.friendsRevision {
-				if !cleaned {
+				if !cleaned && h.friends.State != "unavailable" {
 					h.friends.State = "unavailable"
-				} else if !enabled {
+					changed = true
+				} else if cleaned && !enabled && h.friends.State != "off" {
 					h.friends.State = "off"
+					changed = true
 				}
 			}
-			h.mu.Unlock()
+			if changed {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
 		}
 		if !online {
 			// Recheck the saved configuration after reconnecting.
@@ -206,20 +262,28 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		ctx, cancel := context.WithCancel(r.ctx)
 		h.mu.Lock()
 		if h.run != r || h.friendsRevision != revision || !h.friendsEnabled || h.state != "online" {
-			h.mu.Unlock()
+			h.mu.unlockQuiet()
 			cancel()
 			continue
 		}
 		h.friendsCancel = cancel
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		stop = cancel
 		done = make(chan struct{})
 		publish := func(s FriendsStatus) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			changed := false
 			if h.run == r && ctx.Err() == nil && h.friendsRevision == revision {
 				s.PublicName = h.friends.PublicName
-				h.friends = s
+				if h.friends != s {
+					h.friends = s
+					changed = true
+				}
+			}
+			if changed {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
 			}
 		}
 		go func() {
@@ -251,12 +315,17 @@ func clearFunnel(ctx context.Context, client *local.Client) error {
 	return client.SetServeConfig(ctx, sc)
 }
 
-// tsnet 1.102.5 calls Up(context.Background()) inside ListenFunnel. An
+// tsnet 1.106.8 still calls Up(context.Background()) inside ListenFunnel. An
 // already-streaming LocalAPI watch can outlive HTTP server shutdown. Bind
 // that watch to the current attempt so Off and Mesh shutdown both cancel it.
 type funnelTransport struct {
 	backend *tailscaleBackend
 	base    http.RoundTripper
+}
+
+func configureFunnelClient(inMemory *local.Client, b *tailscaleBackend) {
+	inMemory.OmitAuth = true
+	inMemory.Transport = funnelTransport{b, &http.Transport{DialContext: inMemory.Dial, DisableKeepAlives: true}}
 }
 
 func (t funnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {

@@ -197,11 +197,14 @@ uint32_t noli_mesh_goroutine_count(void);
  * with its state protected by `protector` (required; the struct is copied, its
  * `context` is kept), and writes a new handle to `*out_handle`. `name` is the display
  * name offered to servers when pairing (control characters removed, at most
- * 80 characters; empty means "Noli"). The node starts disconnected. Opening
- * removes ambient Tailscale credential/control-URL environment variables from
- * the process and points Tailscale's log-state directory inside `state_dir`.
- * State that holds incoming controller grants is refused
- * (NOLI_MESH_E_UNSUPPORTED). */
+ * 80 characters; empty means "Noli"). The node starts disconnected. Library
+ * initialization removes any present ambient Tailscale credential/control-URL
+ * environment variables from the process and disables Tailscale's plaintext
+ * netmap disk cache; opening sets `TS_LOGS_DIR` inside `state_dir` only when
+ * logtail is compiled in (shipped mobile builds omit logtail and do not set
+ * `TS_LOGS_DIR`) and sets `TMPDIR` inside `state_dir` once if unset (hosts
+ * should pre-set `TMPDIR` before loading the library). State that holds
+ * incoming controller grants is refused (NOLI_MESH_E_UNSUPPORTED). */
 /* A locked or failing keystore returns NOLI_MESH_E_KEY_LOCKED or
  * NOLI_MESH_E_KEY_UNAVAILABLE and changes nothing. A new identity replaces the
  * state, reported in status `state_reset`, when keys exist without state
@@ -329,9 +332,12 @@ int32_t noli_mesh_suspend(noli_mesh_handle handle, uint32_t timeout_ms, char *er
  * NOLI_MESH_E_STATE until the network was reported. */
 int32_t noli_mesh_resume(noli_mesh_handle handle, char *err, size_t err_len);
 
-/* Probes tailnet peers once for Noli servers, paired servers first; bounded to
- * 8 s, 16 concurrent probes and 512 peers. Results appear in status `peers`.
- * Discovery is not trust: a discovered identity is never pinned by itself. */
+/* Probes tailnet peers on demand for Noli servers, paired servers and known
+ * peers first; the foreground pass is bounded to 8 s, 16 concurrent probes and
+ * 512 peers, followed by a bounded asynchronous check (up to 32 concurrent
+ * probes, 60 s wave limit) for offline-flagged peers. Results appear in status
+ * `peers` and wake `noli_mesh_status_wait`. Discovery is not trust: a
+ * discovered identity is never pinned by itself. */
 int32_t noli_mesh_discover(noli_mesh_handle handle, char *err, size_t err_len);
 
 /* Starts outgoing comparison pairing with a discovered online peer and writes

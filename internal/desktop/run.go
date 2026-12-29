@@ -12,11 +12,22 @@ import (
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
 )
 
-// Run serves the desktop helper using its original CLI and supervisor contract.
+// Run dispatches the desktop helper's serve and ssh-stdio subcommands.
 func Run(args []string) error {
-	if len(args) == 0 || args[0] != "serve" {
-		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET --ingress SOCKET --name NAME --owner-stdin")
+	if len(args) == 0 {
+		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET --ingress SOCKET --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET INSTANCE_ID")
 	}
+	switch args[0] {
+	case "serve":
+		return runServe(args[1:])
+	case "ssh-stdio":
+		return runSSHStdio(args[1:], os.Stdin, os.Stdout)
+	default:
+		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET --ingress SOCKET --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET INSTANCE_ID")
+	}
+}
+
+func runServe(args []string) error {
 	flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	stateDir := flags.String("state-dir", "", "persistent private mesh directory")
@@ -24,7 +35,7 @@ func Run(args []string) error {
 	ingress := flags.String("ingress", "", "dedicated Rust mesh ingress Unix socket")
 	name := flags.String("name", "Noli", "peer display name")
 	ownerStdin := flags.Bool("owner-stdin", false, "stop when supervisor closes stdin")
-	if flags.Parse(args[1:]) != nil || flags.NArg() != 0 || *stateDir == "" || *control == "" || *ingress == "" {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *stateDir == "" || *control == "" || *ingress == "" {
 		return errors.New("invalid helper arguments")
 	}
 	if filepath.Clean(*control) == filepath.Clean(*ingress) {

@@ -1,4 +1,4 @@
-//go:build unix
+//go:build unix && !ts_omit_logtail
 
 package mesh
 
@@ -9,7 +9,6 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,10 +16,8 @@ import (
 
 	"tailscale.com/envknob"
 	"tailscale.com/hostinfo"
-	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/logtail"
 	"tailscale.com/logtail/filch"
-	"tailscale.com/tailcfg"
 	"tailscale.com/types/logid"
 )
 
@@ -130,8 +127,8 @@ func seedStaleLogState(t *testing.T, dir string) {
 }
 
 func TestStaleTailscaleLogBufferIsRemovedBeforeUpload(t *testing.T) {
-	// Positive control: the kill switch only drops new entries. A logger over a
-	// buffer left by an older release still sends it to a working HTTP client.
+	// Tailscale v1.106.8 stops uploading immediately when logtail.Disable() is
+	// active, even over a stale filch buffer left by an older release.
 	control := t.TempDir()
 	seedStaleLogState(t, control)
 	buffer, err := filch.New(filepath.Join(control, "tailscaled"), filch.Options{})
@@ -141,10 +138,12 @@ func TestStaleTailscaleLogBufferIsRemovedBeforeUpload(t *testing.T) {
 	catcher := newLogCatcher(t)
 	shutdownUploader(t, newUploader(t, catcher, buffer))
 	buffer.Close()
-	if uploads := catcher.uploads(); len(uploads) == 0 || !strings.Contains(strings.Join(uploads, ""), "stale buffered line") {
-		t.Fatal("positive control did not observe the stale buffer upload")
+	if uploads := catcher.uploads(); len(uploads) != 0 {
+		t.Fatalf("disabled logtail uploaded %d stale batches", len(uploads))
 	}
 
+	// Defense in depth: removeTailscaleLogState still purges legacy log files
+	// on disk while preserving the node identity state.
 	dir := t.TempDir()
 	seedStaleLogState(t, dir)
 	if err := removeTailscaleLogState(dir); err != nil {
@@ -161,7 +160,7 @@ func TestStaleTailscaleLogBufferIsRemovedBeforeUpload(t *testing.T) {
 	if err := removeTailscaleLogState(dir); err != nil {
 		t.Fatal("removing already absent log state failed")
 	}
-	// What tsnet then does on Start: a fresh, empty filch and a new logger.
+	// What untagged tsnet then does on Start: a fresh, empty filch and a new logger.
 	buffer, err = filch.New(filepath.Join(dir, "tailscaled"), filch.Options{})
 	if err != nil {
 		t.Fatal(err)
@@ -178,86 +177,5 @@ func TestStaleTailscaleLogBufferIsRemovedBeforeUpload(t *testing.T) {
 		if info, err := os.Stat(filepath.Join(dir, name)); err != nil || info.Size() != 0 {
 			t.Fatalf("%s is not an empty buffer after disabled logging", name)
 		}
-	}
-}
-
-func TestTailnetRequiresLogsFromNodeCapability(t *testing.T) {
-	for _, tc := range []struct {
-		name   string
-		status *ipnstate.Status
-		want   bool
-	}{
-		{"cap map", &ipnstate.Status{Self: &ipnstate.PeerStatus{CapMap: tailcfg.NodeCapMap{tailcfg.CapabilityDataPlaneAuditLogs: nil}}}, true},
-		{"legacy capability list", &ipnstate.Status{Self: &ipnstate.PeerStatus{Capabilities: []tailcfg.NodeCapability{tailcfg.CapabilityDataPlaneAuditLogs}}}, true},
-		{"unrelated capability", &ipnstate.Status{Self: &ipnstate.PeerStatus{CapMap: tailcfg.NodeCapMap{tailcfg.CapabilityAdmin: nil}}}, false},
-		{"no capabilities", &ipnstate.Status{Self: &ipnstate.PeerStatus{}}, false},
-		{"no self node", &ipnstate.Status{}, false},
-		{"no status", nil, false},
-	} {
-		if got := tailnetRequiresLogs(tc.status); got != tc.want {
-			t.Errorf("%s: tailnetRequiresLogs = %v, want %v", tc.name, got, tc.want)
-		}
-	}
-}
-
-// policyBackend reports what tailscaleBackend reports for an audit-log tailnet.
-type policyBackend struct {
-	testBackend
-	starts atomic.Int64
-}
-
-func (b *policyBackend) start(_ context.Context, _ bool, update func(string, string)) error {
-	b.starts.Add(1)
-	update(statePolicyRequiresLogs, "")
-	return nil
-}
-
-func TestPolicyRequiresLogsIsTerminalForRun(t *testing.T) {
-	h, err := openHelper(filepath.Join(privateTemp(t), "state"), "policy", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.close()
-	h.mu.Lock()
-	h.disk.Enabled = true
-	err = h.store.save(h.disk)
-	h.mu.Unlock()
-	if err != nil {
-		t.Fatal(err)
-	}
-	backend := &policyBackend{testBackend: testBackend{network: newNetwork(), id: "policy"}}
-	h.startRun(backend, false)
-	await(t, func() bool { return h.status().State == statePolicyRequiresLogs })
-	s := h.status()
-	if s.Error == nil || *s.Error != policyRequiresLogsMessage || s.AuthURL != nil {
-		t.Fatal("policy status lacks the actionable log-policy message")
-	}
-	h.mu.Lock()
-	run := h.run
-	h.mu.Unlock()
-	// Connect (automatic or interactive) must not restart into the same refusal.
-	for _, interactive := range []bool{false, true} {
-		if err := h.enable(interactive); err != nil {
-			t.Fatal(err)
-		}
-	}
-	h.mu.Lock()
-	restarted := h.run != run
-	h.mu.Unlock()
-	if restarted || backend.starts.Load() != 1 || h.status().State != statePolicyRequiresLogs {
-		t.Fatal("log-policy refusal restarted the embedded node")
-	}
-	// Background and foreground keep the refusal instead of re-running it.
-	if err := h.Suspend(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.Resume(); err != nil {
-		t.Fatal(err)
-	}
-	h.mu.Lock()
-	restarted = h.run != run
-	h.mu.Unlock()
-	if restarted || backend.starts.Load() != 1 || h.status().State != statePolicyRequiresLogs {
-		t.Fatal("suspend/resume restarted the log-policy refusal")
 	}
 }

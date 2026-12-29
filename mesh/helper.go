@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -66,6 +67,7 @@ type Status struct {
 
 type networkRun struct {
 	tailnet        string
+	mtu            string
 	friendsChanged chan struct{}
 	friendsDone    chan struct{}
 	backend        networkBackend
@@ -81,12 +83,85 @@ type networkRun struct {
 	// Set under Node.mu once protected tsnet state failed to persist; the run
 	// stays unavailable until replaced.
 	storageFailed bool
-	// Under Node.mu: a count of listPairedOnline listings, and the count at each
-	// paired server's latest one, so a pass that began earlier keeps them.
-	listings     uint64
-	listedOnline map[string]uint64
 	// Under Node.mu: peer ID to the instance that advertised sharing this run.
 	sharePeers map[string]string
+	// Under Node.mu: remote peer-arrival wakeup channels for WaitServer.
+	peerWaiters  map[string]chan struct{}
+	peerNotifies bool
+	// Monotonic sequence generator for snapshots, probe dials, and removals.
+	probeSeq atomic.Uint64
+	// Under Node.mu: per-peer monotonic sequence tracking, removal tombstones,
+	// discovery caches, arrival retries, and paired recovery tracking.
+	peerSeq             map[string]uint64
+	seqEvictionFloor    uint64
+	peerRemovedSeq      map[string]uint64
+	tombstoneFloor      uint64
+	peerChangedSeq      map[string]uint64
+	changedSeqFloor     uint64
+	staleReachable      map[string]struct{}
+	negCache            map[string]negCacheEntry
+	offlineBackoff      map[string]time.Time
+	targetRetries       map[string]targetRetryEntry
+	restartFollowUps    bool
+	controlOnlinePaired map[string]bool
+	// Ordered coalescing peer-event mailbox and bounded continuation backlog for
+	// discoveryLoop (both guarded by peerEvMu).
+	peerEvMu          sync.Mutex
+	peerEvReconcile   bool
+	peerEvPending     map[string]peerEvKind
+	continuationQueue []string
+	continuationSet   map[string]struct{}
+	peerEvWake        chan struct{}
+	// Rotating cursors for targeted and full Tier-2 fairness across large tailnets (guarded by Node.discovery).
+	targetCursor    string
+	fullTier2Cursor string
+	// Count of auto-pass lock attempts (diagnostics & backoff regression tests).
+	autoPassAttempts atomic.Int64
+	// Foreground pass coordination & manual preemption (guarded by passMu).
+	passMu         sync.Mutex
+	manualWaiting  int
+	manualActive   *manualDiscoveryFlight
+	autoPassCancel context.CancelFunc
+	autoPreempted  *atomic.Bool
+	passDone       chan struct{}
+	// Coordinated bounded background fallback for !peer.Online peers (guarded by bgMu).
+	bgMu                sync.Mutex
+	bgRunning           bool
+	bgStopped           bool
+	bgPendingFull       bool
+	bgPendingManual     bool
+	bgManualWake        bool
+	bgManualSeq         uint64
+	bgProbeStaleOnFull  bool
+	bgOverflowSweep     bool
+	bgOverflowWavesLeft int
+	bgPendingTargets    map[string]struct{}
+	bgRetryTargets      map[string]struct{}
+	bgActiveCancel      context.CancelFunc
+	bgCursor            string
+	bgRetryCursor       string
+	bgPendingCursor     string
+	bgWg                sync.WaitGroup
+	// Android SetNetwork deduplication: networkMu serializes backend
+	// networkChanged() kicks outside Node.mu; notifiedGen and networkEpoch are
+	// guarded by Node.mu.
+	networkMu    sync.Mutex
+	notifiedGen  uint64
+	networkEpoch uint64
+	// Dedicated persistent noli-mux/1 registry (lock order: Node.mu -> muxMu -> sess.mu -> stream.mu -> ctrlMu).
+	muxMu                    sync.Mutex
+	muxClosed                bool
+	muxEpoch                 uint64
+	muxPeerEpoch             map[string]uint64
+	outboundMux              map[string]*muxSession
+	outboundMuxDraining      map[string]map[*muxSession]struct{}
+	outboundMuxTotal         int
+	outboundMuxDialing       map[string]*muxDialFlight
+	muxUnsupported           map[string]muxUnsupportedEntry
+	inboundMux               map[string]map[*muxSession]struct{}
+	inboundMuxTotal          int
+	inboundMuxStreamsTotal   int
+	inboundMuxStreamsPerPeer map[string]int
 }
 
 type Node struct {
@@ -97,7 +172,9 @@ type Node struct {
 	friendsEnabled  bool
 	friendsRevision uint64
 	friendsCancel   context.CancelFunc
-	// mu wakes status waiters on every unlock (events.go).
+	// mu wakes status and WaitServer waiters on status-relevant mutations via
+	// Unlock(); read-only and internal-bookkeeping critical sections release
+	// via unlockQuiet() (events.go).
 	mu        stateMutex
 	lifecycle lifecycleLock
 	discovery sync.Mutex
@@ -115,16 +192,33 @@ type Node struct {
 	// carried holds the peers the last discovery pass kept without finishing
 	// their probes; each is kept that way for one pass at most. Guarded by discovery.
 	carried map[string]bool
+	// undispatched tracks consecutive passes where an eligible foreground peer
+	// was not dispatched (bounded by maxUndispatchedGrace). Guarded by discovery.
+	undispatched map[string]int
 	// discoveryDeadline replaces the 8 s pass bound when set (tests). Guarded by discovery.
 	discoveryDeadline time.Duration
-	run               *networkRun
-	pairs             map[string]*pendingPair
-	connections       map[net.Conn]struct{}
-	inbound           map[string]map[net.Conn]struct{}
-	outbound          map[string]map[net.Conn]struct{}
-	contextActive     int
-	closed            bool
-	controller        bool
+	// Test overrides for discovery intervals/timeouts (0 uses production defaults).
+	discoverySweep          time.Duration
+	discoveryNegTTL         time.Duration
+	discoveryOfflineBackoff time.Duration
+	discoveryFallbackBudget time.Duration
+	discoveryProbeTimeout   time.Duration
+	discoveryRetryDelays    []time.Duration
+	discoveryLoopRetryMin   time.Duration
+	discoveryLoopRetryMax   time.Duration
+	discoveryPairedMin      time.Duration
+	discoveryPairedMax      time.Duration
+	run                     *networkRun
+	pairs                   map[string]*pendingPair
+	connections             map[net.Conn]struct{}
+	inbound                 map[string]map[net.Conn]struct{}
+	outbound                map[string]map[net.Conn]struct{}
+	contextActive           int
+	closed                  bool
+	controller              bool
+	// udpPort caches the last locally bound Tailscale UDP port in memory across
+	// Suspend/Resume (cleared on Logout). Guarded by mu.
+	udpPort uint16
 	// newBackend builds each run's network backend from this node's store.
 	newBackend func() networkBackend
 	// suspended is set by Suspend until Resume, Enable, Disconnect or Logout.
@@ -136,6 +230,33 @@ type Node struct {
 	// the encoding of the last numbered one. Guarded by mu.
 	eventSeq uint64
 	eventKey []byte
+	// replacing is set while Enable or SetFriends swaps an old run for a new
+	// one under lifecycle, so WaitServer does not report a false ErrOffline.
+	// Guarded by mu.
+	replacing bool
+	// waitServerPoll overrides WaitServer's 250 ms fallback interval in tests.
+	// Guarded by mu.
+	waitServerPoll time.Duration
+	// onSuspendReclaim overrides debug.FreeOSMemory after a suspended run stops
+	// (tests only). Guarded by mu.
+	onSuspendReclaim func()
+	// Test overrides for noli-mux/1 timers and hooks (0/nil uses production defaults).
+	// Guarded by mu.
+	muxKeepaliveInterval   time.Duration
+	muxKeepaliveTimeout    time.Duration
+	muxClientIdleTimeout   time.Duration
+	muxServerIdleTimeout   time.Duration
+	muxWriteTimeout        time.Duration
+	muxFlushInactivity     time.Duration
+	muxFlushMaxDuration    time.Duration
+	muxFinDrainTimeout     time.Duration
+	muxLivenessWindow      time.Duration
+	muxLivenessStaleAge    time.Duration
+	muxUnsupportedTTL      time.Duration
+	muxMaxInboundSessions  int
+	muxMaxOutboundSessions int
+	muxForceLegacyDial     bool
+	muxOnAcceptDelay       func()
 }
 
 // Option configures Open and OpenController.
@@ -166,12 +287,14 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		return nil, err
 	}
 	// Finish an interrupted reset before any backend can reuse old credentials.
+	resetCleared := false
 	if state.ResetPending {
 		if err := store.clearTailscale(); err != nil {
 			store.close()
 			return nil, err
 		}
 		state.ResetPending = false
+		resetCleared = true
 	}
 	identity, id, err := loadIdentity(&state)
 	if err != nil {
@@ -182,31 +305,36 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		store.close()
 		return nil, fmt.Errorf("mesh state holds incoming controller grants: %w", ErrControllerOnly)
 	}
-	if err := store.save(state); err != nil {
-		store.close()
-		return nil, err
-	}
-	// The save above synced this document, so earlier generations (a reset
-	// that never finished, keys that survived a reinstall) can go now.
-	if err := store.prune(); err != nil {
+	if err := store.finalizeOpen(state, resetCleared); err != nil {
 		store.close()
 		return nil, err
 	}
 	h := &Node{store: store, disk: state, identity: identity, id: id, name: cleanName(name), host: host,
 		state: "disabled", pairs: map[string]*pendingPair{}, connections: map[net.Conn]struct{}{},
 		inbound: map[string]map[net.Conn]struct{}{}, outbound: map[string]map[net.Conn]struct{}{}, controller: controller}
-	if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
-		public, _, err := readPrivateFile(filepath.Join(dir, "public-name"), 63)
-		if err != nil || len(public) > 0 && !validPublicName(string(public)) {
-			store.close()
-			return nil, ErrStateUnreadable
+	if friendsSupported {
+		if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
+			public, _, err := readPrivateFile(filepath.Join(dir, "public-name"), 63)
+			if err != nil || len(public) > 0 && !validPublicName(string(public)) {
+				store.close()
+				return nil, ErrStateUnreadable
+			}
+			h.friends = FriendsStatus{State: "off", PublicName: string(public)}
 		}
-		h.friends = FriendsStatus{State: "off", PublicName: string(public)}
 	}
 	h.newBackend = func() networkBackend {
 		b := store.newBackend(h.name)
-		if h.friends.PublicName != "" {
-			b.(*tailscaleBackend).server.Hostname = h.friends.PublicName
+		h.mu.Lock()
+		publicName := h.friends.PublicName
+		udpPort := h.udpPort
+		h.mu.unlockQuiet()
+		if tb, ok := b.(*tailscaleBackend); ok {
+			if publicName != "" {
+				tb.server.Hostname = publicName
+			}
+			if udpPort != 0 {
+				tb.server.Port = udpPort
+			}
 		}
 		return b
 	}
@@ -215,12 +343,17 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 
 func (h *Node) status() Status {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.statusLocked()
+	s, changed := h.statusLocked()
+	if changed {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
+	return s
 }
 
-func (h *Node) statusLocked() Status {
-	h.expireLocked()
+func (h *Node) statusLocked() (Status, bool) {
+	expired := h.expireLocked()
 	s := Status{Enabled: h.disk.Enabled, State: h.state, AuthURL: h.authURL, Error: h.lastError,
 		InstanceID: h.id, Name: h.name, Peers: []Peer{}, Servers: []PairedServer{}, Controllers: []Controller{}, Pairings: []Pairing{},
 		StateReset: h.disk.StateReset}
@@ -259,20 +392,31 @@ func (h *Node) statusLocked() Status {
 	sort.Slice(s.Servers, func(i, j int) bool { return s.Servers[i].InstanceID < s.Servers[j].InstanceID })
 	sort.Slice(s.Controllers, func(i, j int) bool { return s.Controllers[i].ControllerID < s.Controllers[j].ControllerID })
 	sort.Slice(s.Pairings, func(i, j int) bool { return s.Pairings[i].RequestID < s.Pairings[j].RequestID })
-	return s
+	return s, expired
 }
 
-func (h *Node) expireLocked() {
+func (h *Node) expireLocked() bool {
 	now := time.Now().UnixMilli()
+	changed := false
 	for id, p := range h.pairs {
 		if now >= p.view.ExpiresMS && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "expired", ""
 			p.conn.Close()
+			changed = true
 		}
 		if now >= p.view.ExpiresMS+int64(pairLifetime/time.Millisecond) {
 			delete(h.pairs, id)
+			changed = true
 		}
 	}
+	return changed
+}
+
+func sameOptString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (h *Node) enable(interactive bool) error {
@@ -281,39 +425,51 @@ func (h *Node) enable(interactive bool) error {
 	h.settle()
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	if h.disk.ResetPending {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return errors.New("local Tailscale reset is incomplete; retry Log out and reset before signing in")
 	}
 	if h.run != nil && h.state != "error" && !(interactive && h.state == "needs_login") {
 		h.suspended = false
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return nil
 	}
 	if err := networkReady(); err != nil {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return err
 	}
 	old := h.run
+	changed := false
 	if !h.disk.Enabled {
 		h.disk.Enabled = true
 		if err := h.store.save(h.disk); err != nil {
 			if stateSaveCommitted(err) {
 				message := err.Error()
 				h.state, h.lastError = "error", &message
+				h.mu.Unlock()
 			} else {
 				h.disk.Enabled = false
+				h.mu.unlockQuiet()
 			}
-			h.mu.Unlock()
 			return err
 		}
+		changed = true
 	}
-	h.run = nil
+	if old != nil {
+		h.run = nil
+		h.replacing = true
+		old.closeAllMux(true)
+		changed = true
+	}
 	h.suspended = false
-	h.mu.Unlock()
+	if changed {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	if old != nil {
 		h.stopRun(old)
 	}
@@ -322,37 +478,77 @@ func (h *Node) enable(interactive bool) error {
 }
 
 func (h *Node) startRun(backend networkBackend, interactive bool) {
+	h.startRunWithReservation(backend, interactive, nil)
+}
+
+func (h *Node) startRunWithReservation(backend networkBackend, interactive bool, reservation *tsnetMTUReservation) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.mu.Lock()
-	r := &networkRun{backend: backend, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1)}
+	mtu := desiredTunnelMTU(h.friendsEnabled)
+	r := &networkRun{backend: backend, mtu: mtu, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1), peerEvWake: make(chan struct{}, 1)}
 	controller := h.controller
-	if b, ok := backend.(*tailscaleBackend); ok && h.friends.State != "" {
-		r.friendsChanged = make(chan struct{}, 1)
-		r.friendsDone = make(chan struct{})
-		b.onSelf = r.wakeFriends
-		go h.watchFriends(r, b)
+	if notifier, ok := backend.(peerNotifierBackend); ok {
+		r.peerNotifies = true
+		notifier.setOnPeerChange(func(ev peerChangeEvent) {
+			h.handlePeerChange(r, ev)
+		})
+	}
+	if b, ok := backend.(*tailscaleBackend); ok {
+		b.mtu = mtu
+		b.setReservation(reservation)
+		reservation = nil
+		if h.friends.State != "" {
+			r.friendsChanged = make(chan struct{}, 1)
+			r.friendsDone = make(chan struct{})
+			b.onSelf = r.wakeFriends
+			go h.watchFriends(r, b)
+		}
+	} else {
+		reservation.release()
+		reservation = nil
 	}
 	_, shares := h.host.(ShareHost)
 	if b, ok := backend.(*tailscaleBackend); ok && shares && !controller {
 		b.onTailnet = func(suffix string) {
 			h.mu.Lock()
+			changed := r.tailnet != suffix
 			r.tailnet = suffix
-			h.mu.Unlock()
+			if changed && h.run == r && h.state == "online" {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
+		}
+	}
+	if b, ok := backend.(*tailscaleBackend); ok {
+		b.onPort = func(port uint16) {
+			h.mu.Lock()
+			if h.run == r {
+				h.udpPort = port
+			}
+			h.mu.unlockQuiet()
 		}
 	}
 
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !controller {
 		h.newMeshServer(r)
 	}
 	h.mu.Lock()
-	h.run, h.state, h.authURL, h.lastError = r, "starting", nil, nil
+	h.run, h.replacing, h.state, h.authURL, h.lastError = r, false, "starting", nil, nil
 	h.discoveryWarning = nil
 	h.mu.Unlock()
 	go func() {
 		err := backend.start(ctx, interactive, func(state, auth string) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			changed := false
+			defer func() {
+				if changed {
+					h.mu.Unlock()
+				} else {
+					h.mu.unlockQuiet()
+				}
+			}()
 			if h.run != r || r.storageFailed {
 				return
 			}
@@ -363,13 +559,29 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 				message := "cannot persist protected Tailscale state; disconnect and reconnect to retry"
 				h.state, h.authURL, h.lastError = "error", nil, &message
 				h.closeConnectionsLocked()
+				changed = true
 				return
 			}
 			if h.onUpdateWhileSuspendedLocked(r, state) {
+				changed = true
 				return
+			}
+			var nextAuth *string
+			if auth != "" && safeAuthURL(auth) {
+				nextAuth = &auth
+			}
+			var nextErr *string
+			switch state {
+			case "error":
+				message := "embedded Tailscale is unavailable"
+				nextErr = &message
+			case statePolicyRequiresLogs:
+				message := policyRequiresLogsMessage
+				nextErr = &message
 			}
 			if state != "online" && h.state == "online" {
 				h.closeConnectionsLocked()
+				changed = true
 			}
 			if state == "online" && h.state != "online" {
 				select {
@@ -379,25 +591,20 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 			}
 			if state != h.state {
 				r.wakeFriends()
+				changed = true
 			}
-			h.state, h.authURL = state, nil
-			if auth != "" && safeAuthURL(auth) {
-				h.authURL = &auth
+			if !sameOptString(h.authURL, nextAuth) || !sameOptString(h.lastError, nextErr) {
+				changed = true
 			}
-			switch state {
-			case "error":
-				message := "embedded Tailscale is unavailable"
-				h.lastError = &message
-			case statePolicyRequiresLogs:
-				message := policyRequiresLogsMessage
-				h.lastError = &message
-			default:
-				h.lastError = nil
-			}
+			h.state, h.authURL, h.lastError = state, nextAuth, nextErr
 		})
 		close(r.started)
 		if err != nil {
-			h.runError(r, "cannot start embedded Tailscale")
+			message := "cannot start embedded Tailscale"
+			if errors.Is(err, errConflictingTunnelMTU) {
+				message = errConflictingTunnelMTU.Error()
+			}
+			h.runError(r, message)
 			return
 		}
 		// A controller-only node never calls listen: no socket exists on the mesh
@@ -422,9 +629,14 @@ func (h *Node) newMeshServer(r *networkRun) {
 	r.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { h.serveMesh(r, w, req) }),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second,
 		IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0),
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){
+			muxALPN: func(_ *http.Server, conn *tls.Conn, _ http.Handler) {
+				h.serveMux(r, conn)
+			},
+		},
 		ConnState: func(c net.Conn, state http.ConnState) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			defer h.mu.unlockQuiet()
 			switch state {
 			case http.StateNew:
 				if h.run != r || len(h.connections) >= 512 {
@@ -441,17 +653,22 @@ func (h *Node) newMeshServer(r *networkRun) {
 
 func (h *Node) runError(r *networkRun, message string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.run == r && !r.storageFailed {
 		h.state = "error"
 		h.lastError = &message
 		h.closeConnectionsLocked()
 		r.wakeFriends()
+		h.mu.Unlock()
+		return
 	}
+	h.mu.unlockQuiet()
 }
 func (h *Node) closeConnectionsLocked() {
 	if h.friendsEnabled {
 		h.resetFriendsLocked("needs_login")
+	}
+	if h.run != nil {
+		h.run.closeAllMux(false)
 	}
 	for conn := range h.connections {
 		conn.Close()
@@ -496,6 +713,8 @@ func offlinePeers(peers map[string]Peer, remember func(Peer) bool) map[string]Pe
 }
 func (h *Node) stopRun(r *networkRun) {
 	r.cancel()
+	r.stopBgFallback()
+	r.closeAllMux(true)
 	h.mu.Lock()
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
@@ -509,6 +728,7 @@ func (h *Node) stopRun(r *networkRun) {
 	if r.friendsDone != nil {
 		<-r.friendsDone
 	}
+	r.bgWg.Wait()
 }
 func (h *Node) disconnect() error {
 	h.lifecycle.Lock()
@@ -522,7 +742,7 @@ func (h *Node) disconnect() error {
 	if err != nil && !stateSaveCommitted(err) {
 		h.disk.Enabled = oldEnabled
 		h.disk.Peers = oldPeers
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return err
 	}
 	r := h.run
@@ -531,6 +751,9 @@ func (h *Node) disconnect() error {
 	if err != nil {
 		message := err.Error()
 		h.lastError = &message
+	}
+	if r != nil {
+		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
@@ -564,19 +787,23 @@ func (h *Node) logout() error {
 	}
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	err = h.store.rotate(state, next)
 	if err != nil && !stateSaveCommitted(err) {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		// The unused generation encrypts nothing; Open prunes it once the
 		// current document is known durable.
 		return err
 	}
 	r := h.run
 	h.run, h.state, h.authURL, h.lastError = nil, "disabled", nil, nil
+	h.udpPort = 0
 	h.suspended = false
+	if r != nil {
+		r.closeAllMux(true)
+	}
 	h.closeConnectionsLocked()
 	h.disk, h.identity, h.id = state, identity, id
 	h.pairs = map[string]*pendingPair{}
@@ -608,7 +835,7 @@ func (h *Node) logout() error {
 			if err != nil && !stateSaveCommitted(err) {
 				h.disk.ResetPending = true
 			}
-			h.mu.Unlock()
+			h.mu.unlockQuiet()
 		}
 	}
 	if err != nil {
@@ -623,7 +850,14 @@ func (h *Node) logout() error {
 // acknowledgeStateReset clears a reported StateReset condition.
 func (h *Node) acknowledgeStateReset() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	if h.closed {
 		return ErrClosed
 	}
@@ -635,7 +869,9 @@ func (h *Node) acknowledgeStateReset() error {
 	err := h.store.save(h.disk)
 	if err != nil && !stateSaveCommitted(err) {
 		h.disk.StateReset = old
+		return err
 	}
+	changed = true
 	return err
 }
 
@@ -646,6 +882,9 @@ func (h *Node) close() {
 	h.closed = true
 	r := h.run
 	h.run = nil
+	if r != nil {
+		r.closeAllMux(true)
+	}
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
 	if r != nil {
@@ -657,12 +896,12 @@ func (h *Node) close() {
 	// state that another node has since opened from the same directory.
 	h.mu.Lock()
 	h.store.close()
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 }
 
 func (h *Node) currentRun() (*networkRun, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.mu.unlockQuiet()
 	if h.run == nil || h.state != "online" {
 		return nil, ErrOffline
 	}

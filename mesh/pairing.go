@@ -63,8 +63,8 @@ func compareCode(state tls.ConnectionState, requestID, controllerID, serverID st
 	return code[:4] + "-" + code[4:8] + "-" + code[8:12] + "-" + code[12:], nil
 }
 
-func (h *Node) pairSlotLocked(direction string) error {
-	h.expireLocked()
+func (h *Node) pairSlotLocked(direction string) (bool, error) {
+	expired := h.expireLocked()
 	count := 0
 	for _, p := range h.pairs {
 		if p.view.Direction == direction && (p.view.State == "pending" || p.view.State == "approved") {
@@ -72,9 +72,9 @@ func (h *Node) pairSlotLocked(direction string) error {
 		}
 	}
 	if count >= 8 || len(h.pairs) >= 128 {
-		return ErrPairingLimit
+		return expired, ErrPairingLimit
 	}
-	return nil
+	return expired, nil
 }
 
 func (h *Node) startPair(peerID string) (Pairing, error) {
@@ -85,11 +85,16 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	h.mu.Lock()
 	peer, exists := h.disk.Peers[peerID]
 	if !exists || !peer.Online {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return Pairing{}, ErrPeerNotFound
 	}
-	if err := h.pairSlotLocked("outgoing"); err != nil {
-		h.mu.Unlock()
+	expired, err := h.pairSlotLocked("outgoing")
+	if err != nil {
+		if expired {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 		return Pairing{}, err
 	}
 	var pin []byte
@@ -98,7 +103,11 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 			pin = grant.SPKI
 		}
 	}
-	h.mu.Unlock()
+	if expired {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
 	conn, err := h.dialPeer(ctx, r, peerID, pin)
@@ -130,7 +139,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	}
 	offer, _ := json.Marshal(pairOffer{1, requestID, r.id, peer.InstanceID, h.name})
 	sent := time.Now()
-	response, reader, err := request(conn, "POST", "/v1/pair", offer)
+	response, _, err := request(conn, "POST", "/v1/pair", offer)
 	if err != nil || response.StatusCode != 200 {
 		return Pairing{}, errors.New("peer refused pairing request")
 	}
@@ -142,18 +151,22 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 		peerExpiresMS: sent.Add(pairLifetime).UnixMilli()}
 	h.mu.Lock()
 	if h.run != r {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return Pairing{}, errors.New("Tailscale disconnected")
 	}
-	if err := h.pairSlotLocked("outgoing"); err != nil {
-		h.mu.Unlock()
+	if expired, err := h.pairSlotLocked("outgoing"); err != nil {
+		if expired {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 		return Pairing{}, err
 	}
 	h.pairs[requestID] = p
 	view := p.view
 	h.mu.Unlock()
 	keep = true
-	go h.finishOutgoing(r, p, reader)
+	go h.finishOutgoing(r, p, bufio.NewReader(response.Body))
 	return view, nil
 }
 
@@ -198,19 +211,40 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		return
 	}
 	h.mu.Lock()
-	if h.run != r || h.pairSlotLocked("incoming") != nil || h.pairs[offer.RequestID] != nil {
-		h.mu.Unlock()
+	if h.run != r {
+		h.mu.unlockQuiet()
 		http.Error(w, "pairing unavailable", 409)
 		return
 	}
-	h.mu.Unlock()
+	expired, slotErr := h.pairSlotLocked("incoming")
+	dup := h.pairs[offer.RequestID] != nil
+	if expired {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
+	if slotErr != nil || dup {
+		http.Error(w, "pairing unavailable", 409)
+		return
+	}
 	conn, rw, err := w.(http.Hijacker).Hijack()
 	if err != nil {
 		return
 	}
 	h.mu.Lock()
-	if h.run != r || h.pairSlotLocked("incoming") != nil || h.pairs[offer.RequestID] != nil {
-		h.mu.Unlock()
+	if h.run != r {
+		h.mu.unlockQuiet()
+		conn.Close()
+		h.untrack(conn)
+		return
+	}
+	expired, slotErr = h.pairSlotLocked("incoming")
+	if slotErr != nil || h.pairs[offer.RequestID] != nil {
+		if expired {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 		conn.Close()
 		h.untrack(conn)
 		return
@@ -261,7 +295,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 			}
 			h.mu.Lock()
 			if h.run != r || p.view.State != "approved" || time.Now().UnixMilli() >= p.view.ExpiresMS || !approvableRole(p.role) {
-				h.mu.Unlock()
+				h.mu.unlockQuiet()
 				h.pairFailed(p)
 				return
 			}
@@ -275,6 +309,11 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 					} else {
 						delete(h.disk.Incoming, controllerID)
 					}
+				} else if exists {
+					for live := range h.inbound[controllerID] {
+						live.Close()
+					}
+					r.closeInboundMux(controllerID)
 				}
 				message := err.Error()
 				p.view.State, p.view.Code, p.view.Error = "error", "", &message
@@ -287,6 +326,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 				for live := range h.inbound[controllerID] {
 					live.Close()
 				}
+				r.closeInboundMux(controllerID)
 			}
 			p.view.State, p.view.Code = "complete", ""
 			h.mu.Unlock()
@@ -335,14 +375,14 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 			}
 			h.mu.Lock()
 			if h.run != r || (p.view.State != "pending" && p.view.State != "approved") || time.Now().UnixMilli() >= p.view.ExpiresMS {
-				h.mu.Unlock()
+				h.mu.unlockQuiet()
 				h.pairFailed(p)
 				return
 			}
 			switch message.State {
 			case "approved":
 				if p.view.State != "pending" {
-					h.mu.Unlock()
+					h.mu.unlockQuiet()
 					h.pairFailed(p)
 					return
 				}
@@ -350,7 +390,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 				h.mu.Unlock()
 			case "complete":
 				if !p.confirmed || p.view.State != "approved" {
-					h.mu.Unlock()
+					h.mu.unlockQuiet()
 					h.pairFailed(p)
 					return
 				}
@@ -363,17 +403,30 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 						} else {
 							delete(h.disk.Outgoing, p.view.InstanceID)
 						}
+					} else if exists {
+						for live := range h.outbound[p.view.InstanceID] {
+							live.Close()
+						}
+						delete(h.outbound, p.view.InstanceID)
+						r.closeOutboundMux(p.view.InstanceID)
 					}
 					message := err.Error()
 					p.view.State, p.view.Code, p.view.Error = "error", "", &message
 					h.mu.Unlock()
 					return
 				}
+				if exists {
+					for live := range h.outbound[p.view.InstanceID] {
+						live.Close()
+					}
+					delete(h.outbound, p.view.InstanceID)
+					r.closeOutboundMux(p.view.InstanceID)
+				}
 				p.view.State, p.view.Code = "complete", ""
 				h.mu.Unlock()
 				return
 			default:
-				h.mu.Unlock()
+				h.mu.unlockQuiet()
 				h.pairFailed(p)
 				return
 			}
@@ -383,7 +436,14 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 
 func (h *Node) pairFailed(p *pendingPair) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	if p.view.State != "pending" && p.view.State != "approved" {
 		return
 	}
@@ -399,14 +459,21 @@ func (h *Node) pairFailed(p *pendingPair) {
 		p.view.Error = &message
 	}
 	p.view.Code = ""
+	changed = true
 }
 
 // decidePair records a decision on an active request. Approval needs the
 // host's role for this request; confirm and reject take none.
 func (h *Node) decidePair(requestID, decision, role string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.expireLocked()
+	changed := h.expireLocked()
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	p := h.pairs[requestID]
 	if p == nil || (p.view.State != "pending" && p.view.State != "approved") {
 		return ErrPairingNotActive
@@ -418,6 +485,7 @@ func (h *Node) decidePair(requestID, decision, role string) error {
 	case "reject":
 		p.view.State, p.view.Code = "rejected", ""
 		p.conn.Close()
+		changed = true
 		return nil
 	case "approve":
 		if h.controller {
@@ -430,6 +498,7 @@ func (h *Node) decidePair(requestID, decision, role string) error {
 			return ErrInvalidRole
 		}
 		p.view.State, p.role = "approved", role
+		changed = true
 	case "confirm":
 		if p.view.Direction != "outgoing" || p.view.State != "approved" || p.confirmed {
 			return errors.New("target must approve before controller confirmation")

@@ -1,9 +1,13 @@
 package mesh
 
 import (
+	"cmp"
+	"crypto/sha256"
+	"encoding/binary"
 	"errors"
 	"net"
 	"net/netip"
+	"slices"
 	"sync"
 	"unicode"
 
@@ -89,6 +93,8 @@ var reported struct {
 	mu         sync.Mutex
 	known      bool
 	interfaces []netmon.Interface
+	digest     [sha256.Size]byte
+	gen        uint64
 }
 
 var errInterfacesUnknown = errors.New("the app has not reported network interfaces")
@@ -204,39 +210,152 @@ func (p networkPlatform) convert(n Network) ([]netmon.Interface, error) {
 // published, to force interleavings with run start-up and other reports.
 var testHookBeforePublish func()
 
+// networkDigest hashes all Android-reported fields in canonical order without
+// mutating caller-owned slices.
+func networkDigest(n Network) [sha256.Size]byte {
+	h := sha256.New()
+	var buf [8]byte
+	putUint64 := func(v uint64) {
+		binary.LittleEndian.PutUint64(buf[:], v)
+		h.Write(buf[:])
+	}
+	putBytes := func(b []byte) {
+		putUint64(uint64(len(b)))
+		h.Write(b)
+	}
+	putString := func(s string) {
+		putUint64(uint64(len(s)))
+		h.Write([]byte(s))
+	}
+
+	putString(n.DefaultInterface)
+	putString(n.Gateway)
+
+	ifaces := slices.Clone(n.Interfaces)
+	slices.SortFunc(ifaces, func(a, b NetworkInterface) int {
+		return cmp.Compare(a.Index, b.Index)
+	})
+	putUint64(uint64(len(ifaces)))
+	for _, in := range ifaces {
+		putUint64(uint64(in.Index))
+		putString(in.Name)
+		putUint64(uint64(in.MTU))
+		var flags byte
+		if in.Up {
+			flags |= 1 << 0
+		}
+		if in.Broadcast {
+			flags |= 1 << 1
+		}
+		if in.Loopback {
+			flags |= 1 << 2
+		}
+		if in.PointToPoint {
+			flags |= 1 << 3
+		}
+		if in.Multicast {
+			flags |= 1 << 4
+		}
+		h.Write([]byte{flags})
+		addrs := slices.Clone(in.Addrs)
+		slices.SortFunc(addrs, func(a, b netip.Prefix) int {
+			if c := a.Addr().Compare(b.Addr()); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Bits(), b.Bits())
+		})
+		putUint64(uint64(len(addrs)))
+		for _, prefix := range addrs {
+			putBytes(prefix.Addr().AsSlice())
+			putUint64(uint64(prefix.Bits()))
+		}
+	}
+	var sum [sha256.Size]byte
+	h.Sum(sum[:0])
+	return sum
+}
+
 // setNetwork publishes the report (process-wide, like netmon itself) and
 // makes a running node re-read the network now. Publication and the choice
 // of run to kick happen under h.mu, which every run start takes to install
 // itself: a run that starts later reads the new report in Start, and a run
 // that already exists is kicked (a kick during Start is replayed). The
 // interface list and default route of one report are published together
-// under reported.mu, so concurrent reports never mix. Lock order: h.mu, then
-// reported.mu.
+// under reported.mu, so concurrent reports never mix. Lock order:
+// r.networkMu (Android only), then h.mu, then reported.mu.
 func (h *Node) setNetwork(n Network) error {
 	list, err := platform.convert(n)
 	if err != nil {
 		return err
 	}
+	var digest [sha256.Size]byte
+	if platform.hostInterfaces {
+		digest = networkDigest(n)
+	}
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	if testHookBeforePublish != nil {
 		testHookBeforePublish()
 	}
 	reported.mu.Lock()
-	if platform.hostInterfaces {
-		reported.known, reported.interfaces = true, list
-	}
-	if platform.defaultRoute != nil {
-		platform.defaultRoute(n.DefaultInterface, n.Gateway)
-	}
-	reported.mu.Unlock()
 	r := h.run
-	h.mu.Unlock()
-	if r == nil {
+	var gen, epoch uint64
+	if r != nil {
+		epoch = r.networkEpoch
+	}
+	if platform.hostInterfaces && reported.known && reported.digest == digest {
+		gen = reported.gen
+		if r == nil || r.notifiedGen == gen {
+			reported.mu.Unlock()
+			h.mu.unlockQuiet()
+			return nil
+		}
+		reported.mu.Unlock()
+		h.mu.unlockQuiet()
+	} else {
+		if platform.hostInterfaces {
+			reported.known, reported.interfaces = true, list
+			reported.digest = digest
+			reported.gen++
+			gen = reported.gen
+		}
+		if platform.defaultRoute != nil {
+			platform.defaultRoute(n.DefaultInterface, n.Gateway)
+		}
+		reported.mu.Unlock()
+		h.mu.unlockQuiet()
+		if r == nil {
+			return nil
+		}
+	}
+	if !platform.hostInterfaces {
+		// On iOS/desktop, callers pass an empty Network{} as a bare link-change
+		// nudge; never deduplicate or suppress it.
+		return r.backend.networkChanged()
+	}
+	r.networkMu.Lock()
+	defer r.networkMu.Unlock()
+	h.mu.Lock()
+	reported.mu.Lock()
+	if r.notifiedGen >= gen && r.networkEpoch == epoch {
+		reported.mu.Unlock()
+		h.mu.unlockQuiet()
 		return nil
 	}
-	return r.backend.networkChanged()
+	curGen := reported.gen
+	curEpoch := r.networkEpoch
+	reported.mu.Unlock()
+	h.mu.unlockQuiet()
+	if err := r.backend.networkChanged(); err != nil {
+		return err
+	}
+	h.mu.Lock()
+	if r.networkEpoch == curEpoch && curGen > r.notifiedGen {
+		r.notifiedGen = curGen
+	}
+	h.mu.unlockQuiet()
+	return nil
 }

@@ -1,3 +1,5 @@
+//go:build !ios && !android && !ts_omit_serve && !ts_omit_acme
+
 package mesh
 
 import (
@@ -244,5 +246,328 @@ func TestFriendsOffCancelsEvenWhenClearingTheNameFails(t *testing.T) {
 	}
 	if got := h.Status().Friends; got.State != "off" || got.PublicName != "" {
 		t.Fatal(got)
+	}
+}
+
+// friendsLifecycleBackend is a portable (Unix + Windows) mock backend for
+// testing SetFriends MTU lifecycle transitions without starting tsnet.
+type friendsLifecycleBackend struct {
+	initialState string
+}
+
+func (b *friendsLifecycleBackend) start(_ context.Context, _ bool, update func(string, string)) error {
+	state := b.initialState
+	if state == "" {
+		state = "online"
+	}
+	update(state, "")
+	return nil
+}
+func (*friendsLifecycleBackend) listen() (net.Listener, error) {
+	return net.Listen("tcp", "127.0.0.1:0")
+}
+func (*friendsLifecycleBackend) dial(context.Context, string) (net.Conn, error) {
+	return nil, net.ErrClosed
+}
+func (*friendsLifecycleBackend) peers(context.Context) ([]networkPeer, error) { return nil, nil }
+func (*friendsLifecycleBackend) sameTailnetPeer(context.Context, string) (networkPeer, bool, error) {
+	return networkPeer{}, false, nil
+}
+func (*friendsLifecycleBackend) peerID(context.Context, string, bool) (string, error) {
+	return "", errors.New("unused")
+}
+func (*friendsLifecycleBackend) logout(context.Context) error { return nil }
+func (*friendsLifecycleBackend) networkChanged() error        { return nil }
+func (*friendsLifecycleBackend) close()                       {}
+
+func TestSetFriendsMTULifecycle(t *testing.T) {
+	if !allowRuntimeTunnelMTUMutation {
+		t.Skip("runtime tunnel MTU switching is disabled on mobile")
+	}
+	setOperatorOverride := func(t *testing.T, set bool, value string) {
+		t.Helper()
+		tsnetEnvMu.Lock()
+		prevSet, prevVal, prevActive := tunnelMTUOperatorSet, tunnelMTUOperatorValue, activeTsnetMTU
+		tunnelMTUOperatorSet = set
+		tunnelMTUOperatorValue = value
+		if set {
+			activeTsnetMTU = value
+		} else {
+			activeTsnetMTU = vpnTunnelSafeMTU
+		}
+		tsnetEnvMu.Unlock()
+		t.Cleanup(func() {
+			tsnetEnvMu.Lock()
+			tunnelMTUOperatorSet = prevSet
+			tunnelMTUOperatorValue = prevVal
+			activeTsnetMTU = prevActive
+			tsnetEnvMu.Unlock()
+		})
+	}
+	waitState := func(t *testing.T, h *Node, want string) {
+		t.Helper()
+		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if h.Status().State == want {
+				return
+			}
+		}
+		t.Fatalf("node state = %q, want %q", h.Status().State, want)
+	}
+
+	t.Run("restart_on_post_restart_opt_in_and_no_restart_on_off", func(t *testing.T) {
+		setOperatorOverride(t, false, "")
+		dir := privateTemp(t)
+		// Persist a public-name in a prior session and close cleanly.
+		first, err := Open(dir, "desktop", &friendsHost{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		savedName := "share"
+		if err := first.SetFriends(true, &savedName); err != nil {
+			first.Close()
+			t.Fatal(err)
+		}
+		first.Close()
+
+		// Reopen: public-name is loaded, but friendsEnabled starts false.
+		h, err := Open(dir, "desktop", &friendsHost{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+		builds := 0
+		nextState := "online"
+		h.newBackend = func() networkBackend {
+			builds++
+			return &friendsLifecycleBackend{initialState: nextState}
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "online")
+		h.mu.Lock()
+		run1 := h.run
+		mtu1 := run1.mtu
+		h.mu.Unlock()
+		if builds != 1 || mtu1 != vpnTunnelSafeMTU {
+			t.Fatalf("initial run builds=%d mtu=%q, want 1 and %q", builds, mtu1, vpnTunnelSafeMTU)
+		}
+
+		// Opt in with the already-saved name (rename == false): MUST restart from 1200 -> 1280.
+		if err := h.SetFriends(true, &savedName); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "online")
+		h.mu.Lock()
+		run2 := h.run
+		mtu2 := run2.mtu
+		h.mu.Unlock()
+		if builds != 2 || run2 == run1 || run1.ctx.Err() == nil || mtu2 != friendsGatewayMTU {
+			t.Fatalf("post-restart opt-in did not switch 1200->1280: builds=%d sameRun=%v oldErr=%v mtu=%q", builds, run2 == run1, run1.ctx.Err(), mtu2)
+		}
+
+		// Repeated SetFriends(true) at 1280 without rename MUST NOT restart.
+		for range 2 {
+			if err := h.SetFriends(true, &savedName); err != nil {
+				t.Fatal(err)
+			}
+		}
+		h.mu.Lock()
+		afterRepeat := h.run
+		h.mu.Unlock()
+		if builds != 2 || afterRepeat != run2 {
+			t.Fatalf("repeated SetFriends(true) needlessly restarted: builds=%d", builds)
+		}
+
+		// SetFriends(false, nil) and clearing the public name MUST NOT restart run2.
+		if err := h.SetFriends(false, nil); err != nil {
+			t.Fatal(err)
+		}
+		empty := ""
+		if err := h.SetFriends(false, &empty); err != nil {
+			t.Fatal(err)
+		}
+		h.mu.Lock()
+		afterOff := h.run
+		mtuAfterOff := afterOff.mtu
+		h.mu.Unlock()
+		if builds != 2 || afterOff != run2 || run2.ctx.Err() != nil || mtuAfterOff != friendsGatewayMTU {
+			t.Fatalf("SetFriends(false) interrupted active run: builds=%d same=%v err=%v mtu=%q", builds, afterOff == run2, run2.ctx.Err(), mtuAfterOff)
+		}
+
+		// Next natural run start via Disconnect + Enable reverts to 1200.
+		if err := h.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "online")
+		h.mu.Lock()
+		run3 := h.run
+		mtu3 := run3.mtu
+		h.mu.Unlock()
+		if builds != 3 || mtu3 != vpnTunnelSafeMTU {
+			t.Fatalf("Disconnect+Enable after Friends off did not revert to 1200: builds=%d mtu=%q", builds, mtu3)
+		}
+
+		// Opt in again (1280), turn Friends off (no restart), then Suspend + Resume -> reverts to 1200.
+		if err := h.SetFriends(true, &savedName); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "online")
+		if err := h.SetFriends(false, nil); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Suspend(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Resume(); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "online")
+		h.mu.Lock()
+		mtuAfterResume := h.run.mtu
+		h.mu.Unlock()
+		if mtuAfterResume != vpnTunnelSafeMTU {
+			t.Fatalf("Suspend+Resume after Friends off did not revert to 1200: mtu=%q", mtuAfterResume)
+		}
+
+		// Opt in while in needs_login at 1200 restarts to 1280 even when rename == false.
+		nextState = "needs_login"
+		if err := h.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "needs_login")
+		h.mu.Lock()
+		loginRun := h.run
+		loginMTU := loginRun.mtu
+		h.mu.Unlock()
+		if loginMTU != vpnTunnelSafeMTU {
+			t.Fatalf("needs_login run mtu=%q, want %q", loginMTU, vpnTunnelSafeMTU)
+		}
+		if err := h.SetFriends(true, &savedName); err != nil {
+			t.Fatal(err)
+		}
+		waitState(t, h, "needs_login")
+		h.mu.Lock()
+		afterLoginOptIn := h.run
+		afterLoginMTU := afterLoginOptIn.mtu
+		h.mu.Unlock()
+		if afterLoginOptIn == loginRun || loginRun.ctx.Err() == nil || afterLoginMTU != friendsGatewayMTU {
+			t.Fatalf("SetFriends(true) from needs_login did not restart to 1280: same=%v err=%v mtu=%q", afterLoginOptIn == loginRun, loginRun.ctx.Err(), afterLoginMTU)
+		}
+	})
+
+	t.Run("off_clears_funnel_without_restarting_1280_run", func(t *testing.T) {
+		setOperatorOverride(t, false, "")
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			r := &networkRun{
+				mtu:            friendsGatewayMTU,
+				ctx:            ctx,
+				started:        make(chan struct{}),
+				friendsChanged: make(chan struct{}, 1),
+				friendsDone:    make(chan struct{}),
+			}
+			close(r.started)
+			h := &Node{
+				run:            r,
+				state:          "online",
+				friendsEnabled: true,
+				friends:        FriendsStatus{State: "on", PublicName: "share"},
+			}
+			allowFunnel := true
+			client := &local.Client{OmitAuth: true, Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
+				body := "{}"
+				if req.Method == "GET" && allowFunnel {
+					body = `{"AllowFunnel":{"share.example.ts.net:443":true}}`
+				} else if req.Method == "POST" {
+					allowFunnel = false
+				}
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})}
+			go h.watchFriends(r, &tailscaleBackend{client: client})
+			if err := h.SetFriends(false, nil); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			if h.run != r || r.ctx.Err() != nil || r.mtu != friendsGatewayMTU {
+				t.Fatalf("SetFriends(false) restarted run: same=%v err=%v mtu=%q", h.run == r, r.ctx.Err(), r.mtu)
+			}
+			if allowFunnel || h.friends.State != "off" {
+				t.Fatalf("SetFriends(false) did not finish clearFunnel: allowFunnel=%v state=%q", allowFunnel, h.friends.State)
+			}
+			cancel()
+			<-r.friendsDone
+		})
+	})
+
+	for _, override := range []string{"1200", "1400"} {
+		t.Run("operator_override_"+override, func(t *testing.T) {
+			setOperatorOverride(t, true, override)
+			h, err := Open(privateTemp(t), "desktop", &friendsHost{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer h.Close()
+			builds := 0
+			h.newBackend = func() networkBackend {
+				builds++
+				return &friendsLifecycleBackend{initialState: "online"}
+			}
+			saved := "share"
+			if err := h.SetFriends(true, &saved); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.SetFriends(false, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := h.Enable(false); err != nil {
+				t.Fatal(err)
+			}
+			waitState(t, h, "online")
+			h.mu.Lock()
+			run1 := h.run
+			mtu1 := run1.mtu
+			h.mu.Unlock()
+			if builds != 1 || mtu1 != override {
+				t.Fatalf("initial run builds=%d mtu=%q, want 1 and %q", builds, mtu1, override)
+			}
+			for range 2 {
+				if err := h.SetFriends(true, &saved); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.mu.Lock()
+			afterRepeat := h.run
+			h.mu.Unlock()
+			if builds != 1 || afterRepeat != run1 {
+				t.Fatalf("SetFriends(true) restarted under operator override %q: builds=%d", override, builds)
+			}
+			renamed := "share-renamed"
+			if err := h.SetFriends(true, &renamed); err != nil {
+				t.Fatal(err)
+			}
+			waitState(t, h, "online")
+			h.mu.Lock()
+			run2 := h.run
+			mtu2 := run2.mtu
+			h.mu.Unlock()
+			if builds != 2 || run2 == run1 || mtu2 != override {
+				t.Fatalf("rename under operator override %q failed: builds=%d mtu=%q", override, builds, mtu2)
+			}
+		})
+	}
+
+	tsnetEnvMu.Lock()
+	pending := len(pendingTsnetRes)
+	tsnetEnvMu.Unlock()
+	if pending != 0 {
+		t.Fatalf("leaked %d pending MTU reservations", pending)
 	}
 }

@@ -42,7 +42,7 @@ func (h *Node) acceptSSHInfo(r *networkRun, w http.ResponseWriter, req *http.Req
 	spki := req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
 	h.mu.Lock()
 	refusal := h.sshRefusal(r, spki)
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if refuseSSH(w, refusal) {
 		return
 	}
@@ -83,7 +83,7 @@ func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	}
 	h.mu.Lock()
 	grant, exists := h.disk.Outgoing[instanceID]
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !exists {
 		return info, errors.New("outgoing paired server required")
 	}
@@ -125,7 +125,7 @@ func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[instanceID]
 	valid := exists && bytes.Equal(current.SPKI, grant.SPKI) && current.PeerID == grant.PeerID && h.run == r && h.state == "online"
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !valid {
 		return SSHInfo{}, errors.New("outgoing paired server required")
 	}

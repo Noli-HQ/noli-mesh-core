@@ -7,6 +7,11 @@ import (
 	"context"
 	"errors"
 	"net"
+	"os"
+	"runtime"
+	"runtime/debug"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -543,4 +548,193 @@ func TestForegroundTransitionsNeverOverlapACompletingSignin(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSuspendReclaimRunsAfterStopAndDone(t *testing.T) {
+	t.Run("runs_after_stop_and_close_done_without_blocking_suspend_deadline", func(t *testing.T) {
+		network := newNetwork()
+		c := startController(t, network, "phone")
+		slow := &blockingBackend{testBackend: &testBackend{network: network, id: "phone"}, release: make(chan struct{})}
+		close(slow.release) // stops promptly, sets slow.closed = true
+		c.Node.mu.Lock()
+		old := c.Node.run
+		c.Node.mu.unlockQuiet()
+		c.Node.stopRun(old)
+		c.Node.startRun(slow, false)
+		await(t, func() bool { return c.Node.Status().State == "online" })
+
+		reclaimStarted := make(chan struct{})
+		releaseReclaim := make(chan struct{})
+		reclaimDone := make(chan struct{})
+		var (
+			sawBackendClosed atomic.Bool
+			sawDoneClosed    atomic.Bool
+			reclaimCalls     atomic.Int32
+		)
+		var releaseOnce sync.Once
+		unblockReclaim := func() { releaseOnce.Do(func() { close(releaseReclaim) }) }
+		t.Cleanup(func() {
+			unblockReclaim()
+			if reclaimCalls.Load() > 0 {
+				<-reclaimDone
+			}
+		})
+
+		c.Node.mu.Lock()
+		c.Node.onSuspendReclaim = func() {
+			defer close(reclaimDone)
+			reclaimCalls.Add(1)
+			sawBackendClosed.Store(slow.closed.Load())
+			// Inspect h.stopping directly at reclaim entry to prove done was
+			// already closed before reclaim began executing.
+			c.Node.mu.Lock()
+			stopping := c.Node.stopping
+			c.Node.mu.unlockQuiet()
+			if stopping != nil {
+				select {
+				case <-stopping:
+					sawDoneClosed.Store(true)
+				default:
+				}
+			}
+			close(reclaimStarted)
+			<-releaseReclaim
+		}
+		c.Node.mu.unlockQuiet()
+
+		// Wrap Suspend with a 100ms deadline while reclaim blocks until released:
+		// Suspend MUST still return nil because done closes before reclaim runs.
+		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- c.Node.Suspend(ctx) }()
+
+		select {
+		case err := <-errCh:
+			if err != nil {
+				t.Fatalf("Suspend failed despite stop finishing before deadline: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Suspend blocked on reclaim")
+		}
+		select {
+		case <-reclaimStarted:
+		case <-time.After(2 * time.Second):
+			t.Fatal("onSuspendReclaim was not invoked after Suspend")
+		}
+		unblockReclaim()
+		<-reclaimDone
+		if !sawBackendClosed.Load() {
+			t.Fatal("reclaim ran before backend.close() completed")
+		}
+		if !sawDoneClosed.Load() {
+			t.Fatal("reclaim ran before done was closed")
+		}
+		if reclaimCalls.Load() != 1 {
+			t.Fatalf("reclaim calls=%d, want 1", reclaimCalls.Load())
+		}
+	})
+
+	t.Run("not_called_when_signin_kept_or_node_disabled", func(t *testing.T) {
+		network := newNetwork()
+		c := startController(t, network, "phone")
+		var calls atomic.Int32
+		c.Node.mu.Lock()
+		c.Node.onSuspendReclaim = func() { calls.Add(1) }
+		old := c.Node.run
+		c.Node.mu.unlockQuiet()
+		c.Node.stopRun(old)
+
+		// Retained needs_login run must not trigger reclaim on Suspend.
+		signin := &signinBackend{testBackend: &testBackend{network: network, id: "phone"}}
+		c.Node.startRun(signin, true)
+		await(t, func() bool { return c.Node.Status().State == "needs_login" })
+		if err := c.Node.Suspend(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("reclaim called %d times on kept needs_login run", calls.Load())
+		}
+
+		// Disabled node must not trigger reclaim on Suspend.
+		if err := c.Node.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.Node.Suspend(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("reclaim called %d times on disabled node", calls.Load())
+		}
+	})
+}
+
+func readLinuxRSSBytes() uint64 {
+	data, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return 0
+	}
+	pages, err := strconv.ParseUint(fields[1], 10, 64)
+	if err != nil {
+		return 0
+	}
+	return pages * uint64(os.Getpagesize())
+}
+
+// BenchmarkSuspendMemoryReclaim compares baseline (no explicit reclaim),
+// debug.FreeOSMemory() alone, and runtime.GC()+debug.FreeOSMemory() on a
+// realistic workload containing heap slices, sync.Pool buffers, and finalizers.
+func BenchmarkSuspendMemoryReclaim(b *testing.B) {
+	runCase := func(b *testing.B, reclaim func()) {
+		var pool sync.Pool
+		var msBefore, msAfter runtime.MemStats
+		var totalReleased int64
+		var totalRSSDelta int64
+		for range b.N {
+			b.StopTimer()
+			// Allocate ~16 MiB of heap buffers + pooled buffers + finalizer objects,
+			// then drop all references to simulate stopping a tsnet backend.
+			garbage := make([][]byte, 64)
+			for i := range garbage {
+				buf := make([]byte, 256<<10)
+				buf[0] = byte(i)
+				buf[len(buf)-1] = byte(i)
+				garbage[i] = buf
+				pool.Put(make([]byte, 64<<10))
+				obj := new([1024]byte)
+				runtime.SetFinalizer(obj, func(*[1024]byte) {})
+			}
+			garbage = nil
+			runtime.ReadMemStats(&msBefore)
+			rssBefore := readLinuxRSSBytes()
+			b.StartTimer()
+			reclaim()
+			b.StopTimer()
+			runtime.ReadMemStats(&msAfter)
+			rssAfter := readLinuxRSSBytes()
+			totalReleased += int64(msAfter.HeapReleased) - int64(msBefore.HeapReleased)
+			totalRSSDelta += int64(rssAfter) - int64(rssBefore)
+		}
+		b.ReportMetric(float64(totalReleased)/float64(b.N)/(1024*1024), "MB_HeapRel_delta/op")
+		if readLinuxRSSBytes() > 0 {
+			b.ReportMetric(float64(totalRSSDelta)/float64(b.N)/(1024*1024), "MB_RSS_delta/op")
+		}
+	}
+
+	b.Run("baseline_none", func(b *testing.B) {
+		runCase(b, func() {})
+	})
+	b.Run("free_os_memory_only", func(b *testing.B) {
+		runCase(b, debug.FreeOSMemory)
+	})
+	b.Run("gc_then_free_os_memory", func(b *testing.B) {
+		runCase(b, func() {
+			runtime.GC()
+			debug.FreeOSMemory()
+		})
+	})
 }

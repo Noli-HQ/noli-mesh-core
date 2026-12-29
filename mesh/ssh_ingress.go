@@ -55,7 +55,7 @@ func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request
 	id := fingerprint(spki)
 	h.mu.Lock()
 	refusal := h.sshRefusal(r, spki)
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if refuseSSH(w, refusal) {
 		return
 	}
@@ -81,18 +81,18 @@ func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request
 	defer h.untrack(conn)
 	h.mu.Lock()
 	if !h.incomingSSHAllowed(r, spki) {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return
 	}
 	if h.inbound[id] == nil {
 		h.inbound[id] = map[net.Conn]struct{}{}
 	}
 	h.inbound[id][conn] = struct{}{}
-	h.mu.Unlock()
-	defer func() { h.mu.Lock(); delete(h.inbound[id], conn); h.mu.Unlock() }()
+	h.mu.unlockQuiet()
+	defer func() { h.mu.Lock(); delete(h.inbound[id], conn); h.mu.unlockQuiet() }()
 	conn.SetDeadline(time.Now().Add(15 * time.Second))
 	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || rw.Flush() != nil {
 		return
 	}
-	h.host.ServeSSH(r.ctx, &bufferedConn{Conn: conn, reader: rw.Reader}, r.identity.PrivateKey)
+	h.host.ServeSSH(r.ctx, unwrapBufferedConn(conn, rw.Reader), r.identity.PrivateKey)
 }

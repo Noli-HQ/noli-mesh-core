@@ -74,10 +74,13 @@ func Open(dir, name string, host Host, options ...Option) (*Node, error) {
 
 // OpenController opens a controller-only node. It never listens on the mesh
 // port, so it accepts no pairing, discovery, RPC, context or SSH connections; it
-// runs no background discovery; it refuses approval, revocation, context reads
-// and SSH. It can discover on request, pair outward with explicit approval on
-// the server and confirmation here, and dial already-paired servers. State that
-// holds incoming controller grants is refused.
+// runs no unsolicited background discovery; it refuses approval, revocation,
+// context reads and SSH. It can discover on request (probing online and known
+// peers first within an 8 s foreground budget, followed by a bounded background
+// check for offline-flagged peers that updates WaitStatus), pair outward with
+// explicit approval on the server and confirmation here, and dial
+// already-paired servers. State that holds incoming controller grants is
+// refused.
 func OpenController(dir, name string, options ...Option) (*Node, error) {
 	return openNode(dir, name, nil, true, options)
 }
@@ -90,8 +93,12 @@ func (h *Node) Logout() error                 { return h.logout() }
 // AcknowledgeStateReset clears Status.StateReset once the user has seen it.
 func (h *Node) AcknowledgeStateReset() error { return h.acknowledgeStateReset() }
 
-// Discover probes tailnet peers once, bounded by an 8 s deadline. Paired
-// servers are probed first.
+// Discover probes tailnet peers on demand, bounded by an 8 s foreground
+// deadline (covering admission and network probing). Paired servers and
+// currently known peers are probed first; offline-flagged peers that were not
+// probed in the foreground are checked by a bounded asynchronous fallback
+// (up to 32 concurrent probes, 60 s wave limit) that updates Status and wakes
+// WaitStatus.
 func (h *Node) Discover() error {
 	r, err := h.currentRun()
 	if err != nil {
@@ -126,19 +133,28 @@ func (h *Node) Revoke(id string) error                   { return h.revoke(id) }
 func (h *Node) Forget(id string) error                   { return h.forget(id) }
 func (h *Node) Dial(instanceID string) (net.Conn, error) { return h.dialTunnel(instanceID) }
 
+// DialBulk opens a paired RPC tunnel on an isolated HTTP/1.1 connection off the
+// persistent control mux lane, for large or long-lived transfers that must not
+// share a TCP connection with interactive RPCs.
+func (h *Node) DialBulk(instanceID string) (net.Conn, error) {
+	return h.dialTunnelHTTP(instanceID, "/v1/rpc", false)
+}
+
 // DialForwarded is Dial for a tunnel the caller bridges to something other
 // than itself, such as a loopback port any local program can open. The server
 // learns it in the ingress preface (`"forwarded": true`), so it can refuse to
-// grant anything on this device's identity alone over that tunnel.
+// grant anything on this device's identity alone over that tunnel. Forwarded
+// streams always use an isolated HTTP/1.1 connection off the control mux lane.
 func (h *Node) DialForwarded(instanceID string) (net.Conn, error) {
-	return h.dialTunnelPath(instanceID, "/v1/rpc", true)
+	return h.dialTunnelHTTP(instanceID, "/v1/rpc", true)
 }
 
 // WaitServer returns nil once the paired server's tailnet node is in this
 // node's network map and reported online by control. A node reports "online"
 // as soon as it reaches control, which can precede the peer's arrival after a
 // cold start. It is a readiness signal, not a reachability proof: Dial still
-// performs the pinned handshake.
+// performs the pinned handshake. Closing the node while waiting returns
+// ErrClosed.
 func (h *Node) WaitServer(ctx context.Context, instanceID string) error {
 	return h.waitServer(ctx, instanceID)
 }
@@ -147,9 +163,11 @@ func (h *Node) Close() { h.close() }
 // SetNetwork reports the device network from the platform's connectivity
 // callbacks and, while the node runs, makes its network monitor re-read it
 // now (rebinding when the default path changed). Call it before the first
-// Enable on Android (otherwise ErrNetworkUnknown) and on every change. The
-// report is process-wide. Invalid reports return ErrInvalidNetwork and change
-// nothing.
+// Enable on Android (otherwise ErrNetworkUnknown) and on every change. On
+// Android, duplicate reports identical to the currently published report already
+// notified to the active run are suppressed without re-publishing or kicking
+// the network monitor; iOS and desktop never deduplicate. The report is
+// process-wide. Invalid reports return ErrInvalidNetwork and change nothing.
 func (h *Node) SetNetwork(n Network) error { return h.setNetwork(n) }
 
 // Suspend is for an app moving to the background. It closes every stream and
@@ -169,7 +187,8 @@ func (h *Node) Suspend(ctx context.Context) error { return h.suspend(ctx) }
 
 // Resume is for an app returning to the foreground: an enabled node that
 // Suspend stopped starts again from the same state without interactive
-// sign-in, re-reads its IPN state, and every new stream re-verifies the
+// sign-in, re-reads its IPN state, and carries over no prior mux sessions, so
+// the first new control session and every isolated stream re-verify the
 // server's pinned key. A node left running is asked to re-read the network.
 func (h *Node) Resume() error { return h.resume() }
 

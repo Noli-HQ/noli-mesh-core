@@ -33,7 +33,7 @@ MIN_SDK = mobile.MINIMUM["android"]
 NDK_VERSION = "30.0.16248370"
 BUILD_TOOLS_VERSION = "36.0.0"
 GO_FLAGS = "-mod=readonly -buildvcs=false"
-SETTINGS = ("-buildmode", "-compiler", "-trimpath", "CGO_ENABLED", "GOOS", "GOARCH", "GOARM64", "GOAMD64")
+SETTINGS = ("-buildmode", "-compiler", "-tags", "-trimpath", "CGO_ENABLED", "GOOS", "GOARCH", "GOARM64", "GOAMD64")
 
 
 def identity(mode):
@@ -50,7 +50,8 @@ def identity(mode):
 
 def pin_test(environment):
     """Runs the tailscale.com pin-and-test check on this host: must pass."""
-    result = subprocess.run(["go", "test", "-json", "-count=1", "-run", "^" + mobile.PIN_TEST + "$", "./mesh"],
+    result = subprocess.run(["go", "test", "-json", "-count=1", "-tags", mobile.MOBILE_TAG_ARG,
+                             "-run", "^" + mobile.PIN_TEST + "$", "./mesh"],
                             cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=environment, check=False)
     actions = set()
     for event in objects(result.stdout.decode("utf-8", "replace")):
@@ -156,6 +157,9 @@ def main():
             goos, goarches = "android", ["arm64", "amd64"]
 
         evidence = [library_modules(libraries[name], toolchain_go) for name in spec["targets"]]
+        for _, settings in evidence:
+            if settings.get("-tags") != mobile.MOBILE_TAG_ARG:
+                raise ReleaseError("Mobile library build tags differ from requested release tags")
         dependencies = [m for m in evidence[0][0] if m["kind"] == "dep"]
         if any([m for m in modules if m["kind"] == "dep"] != dependencies for modules, _ in evidence):
             raise ReleaseError("Mobile slices link different Go modules")
@@ -163,7 +167,7 @@ def main():
         if len(tailscale) != 1 or "replacement" in tailscale[0]:
             raise ReleaseError("Mobile library must link exactly one unreplaced tailscale.com")
         list_env = dict(os.environ, GOOS=goos, GOARCH="arm64", CGO_ENABLED="1")
-        packages = list(objects(run(["go", "list", "-mod=readonly", "-deps", "-json", "./bindings/c"], list_env)))
+        packages = list(objects(run(["go", "list", "-mod=readonly", "-tags", mobile.MOBILE_TAG_ARG, "-deps", "-json", "./bindings/c"], list_env)))
         notices, module_files = module_notices(packages, dependencies, "Noli Mesh Core mobile library")
         files.update(notices)
         files.update(build.license_files(environment["GOROOT"]))

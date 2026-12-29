@@ -9,25 +9,29 @@ import (
 )
 
 // stateMutex is Node.mu. Every status-visible field is written under it, so
-// waking status waiters on each Unlock observes every change without a
-// notification call at each mutation site. Waiters compare snapshots, so a
-// wake without a visible change costs one encoding and nothing else. The
-// wake channel exists only while someone waits.
+// waking status waiters on each loud Unlock observes every change without a
+// notification call at each mutation site. Pure reads and internal bookkeeping
+// release with unlockQuiet. The wake channel exists only while someone waits.
 type stateMutex struct {
 	sync.Mutex
 	wake chan struct{}
 }
 
-func (m *stateMutex) Unlock() {
+func (m *stateMutex) notifyLocked() {
 	if m.wake != nil {
 		close(m.wake)
 		m.wake = nil
 	}
+}
+
+func (m *stateMutex) Unlock() {
+	m.notifyLocked()
 	m.Mutex.Unlock()
 }
 
-// changedLocked returns a channel closed by the next Unlock. The caller then
-// releases with unlockQuiet so that its own unlock does not wake it.
+// changedLocked returns a channel closed by the next notification (Unlock or
+// notifyLocked). The caller then releases with unlockQuiet so that its own
+// unlock does not wake it.
 func (m *stateMutex) changedLocked() <-chan struct{} {
 	if m.wake == nil {
 		m.wake = make(chan struct{})
@@ -69,20 +73,34 @@ func (h *Node) waitStatus(ctx context.Context, after uint64) (Status, uint64, er
 			h.mu.unlockQuiet()
 			return Status{}, 0, ErrClosed
 		}
-		s := h.statusLocked()
+		s, expired := h.statusLocked()
 		key, err := json.Marshal(s)
 		if err != nil {
-			h.mu.unlockQuiet()
+			if expired {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
 			return Status{}, 0, err
 		}
-		if !bytes.Equal(key, h.eventKey) {
+		bumped := !bytes.Equal(key, h.eventKey)
+		if bumped {
 			h.eventSeq++
 			h.eventKey = key
 		}
 		if seq := h.eventSeq; seq != after {
-			// A plain Unlock: other waiters behind this number must wake.
-			h.mu.Unlock()
+			// Only wake other waiters when this call advanced the snapshot or
+			// expired a pairing; returning an already-numbered snapshot for a
+			// stale sequence must not wake parked waiters.
+			if bumped || expired {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
 			return s, seq, nil
+		}
+		if bumped || expired {
+			h.mu.notifyLocked()
 		}
 		deadline := h.nextPairDeadlineLocked()
 		changed := h.mu.changedLocked()
