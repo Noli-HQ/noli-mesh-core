@@ -77,7 +77,7 @@ func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	h.mu.Lock()
 	if !h.incomingSSHAllowed(r, spki) {

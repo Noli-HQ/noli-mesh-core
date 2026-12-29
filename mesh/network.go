@@ -29,25 +29,32 @@ const (
 	bridgeBufferSize      = 128 << 10
 )
 
+type bufPool struct {
+	p atomic.Pointer[sync.Pool]
+}
+
+func newBufPool(newFn func() any) *bufPool {
+	bp := new(bufPool)
+	bp.p.Store(&sync.Pool{New: newFn})
+	return bp
+}
+
+func (b *bufPool) Get() any  { return b.p.Load().Get() }
+func (b *bufPool) Put(x any) { b.p.Load().Put(x) }
+
 var (
-	meshLinePool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, maxWireLine)
-			return &buf
-		},
-	}
-	meshRequestPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, maxWireLine)
-			return &buf
-		},
-	}
-	bridgeBufPool = sync.Pool{
-		New: func() any {
-			buf := make([]byte, bridgeBufferSize)
-			return &buf
-		},
-	}
+	meshLinePool = newBufPool(func() any {
+		buf := make([]byte, 0, maxWireLine)
+		return &buf
+	})
+	meshRequestPool = newBufPool(func() any {
+		buf := make([]byte, 0, maxWireLine)
+		return &buf
+	})
+	bridgeBufPool = newBufPool(func() any {
+		buf := make([]byte, bridgeBufferSize)
+		return &buf
+	})
 )
 
 type prefixConn struct {
@@ -75,6 +82,130 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 		c.mu.Unlock()
 	}
 	return c.Conn.Read(p)
+}
+
+func (c *prefixConn) clearPrefix() {
+	c.mu.Lock()
+	clear(c.prefix)
+	c.prefix = nil
+	c.drained.Store(true)
+	c.mu.Unlock()
+}
+
+func (c *prefixConn) Close() error {
+	c.clearPrefix()
+	return forceCloseConn(c.Conn)
+}
+
+// rawUnderlyingConn peels any *prefixConn wrappers and, if the wrapped
+// connection is a *tls.Conn with a non-nil underlying transport, returns that
+// NetConn. Callers use it when teardown must not block on (*tls.Conn).Close()'s
+// synchronous close_notify write. It leaves buffered prefix slices untouched
+// (allocMuxSession calls it while the connection is live) and intentionally
+// does not unwrap *tunnelConn.
+func rawUnderlyingConn(c net.Conn) net.Conn {
+	for {
+		pc, ok := c.(*prefixConn)
+		if !ok || pc == nil || pc.Conn == nil {
+			break
+		}
+		c = pc.Conn
+	}
+	if tc, ok := c.(*tls.Conn); ok {
+		if tc == nil {
+			return nil
+		}
+		if raw := tc.NetConn(); raw != nil {
+			return raw
+		}
+	}
+	return c
+}
+
+// forceCloseConn tears down c without blocking on (*tls.Conn).Close()'s
+// synchronous close_notify alert write.
+//
+// In Go 1.27 (crypto/tls/conn.go:1470-1483), when no Write is actively in
+// flight and the TCP send buffer is full, (*tls.Conn).Close() sets a 5 s write
+// deadline and blocks trying to send alertCloseNotify before closing the
+// underlying transport. Under handleKeyUpdate (crypto/tls/conn.go:1344-1353),
+// c.out is locked without incrementing activeCall or setting a write deadline,
+// so closeNotify can wait indefinitely on c.out.Lock() before the 5 s deadline
+// is even applied. Forced teardown paths that close tracked connections
+// serially while holding Node.mu (and Node.lifecycle) — closeConnectionsLocked,
+// expireLocked, revoke, setRole, forget, and re-pair evictions — would
+// otherwise stall for up to 5 s per connection (or indefinitely on key update).
+//
+// Any *prefixConn wrappers are cleared and peeled before unwrapping *tls.Conn
+// via NetConn(). *tunnelConn intentionally falls through to
+// (*tunnelConn).Close() instead of being unwrapped here, so bridge(tunnel, ...)
+// still untracks c.raw from Node.connections and Node.outbound after closing
+// the underlying transport (maps closed under Node.mu never store *tunnelConn).
+func forceCloseConn(c net.Conn) error {
+	for {
+		if c == nil {
+			return nil
+		}
+		pc, ok := c.(*prefixConn)
+		if !ok {
+			break
+		}
+		if pc == nil {
+			return nil
+		}
+		pc.clearPrefix()
+		c = pc.Conn
+	}
+	raw := rawUnderlyingConn(c)
+	if raw == nil {
+		return nil
+	}
+	return raw.Close()
+}
+
+// closeTLSGracefully attempts a bounded graceful TLS shutdown (sending
+// alertCloseNotify before closing the underlying transport) for external TLS
+// clients such as Friends Funnel callers completing a normal response.
+//
+// If ctx is already canceled, or if (*tls.Conn).Close() does not finish within
+// timeout (for example under TCP send-buffer backpressure or internal c.out
+// mutex contention during handleKeyUpdate), it closes the underlying NetConn
+// directly so teardown and caller-limit release stay bounded without leaking
+// the helper goroutine.
+func closeTLSGracefully(ctx context.Context, c *tls.Conn, timeout time.Duration) error {
+	if c == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return forceCloseConn(c)
+	}
+	raw := c.NetConn()
+	if raw == nil {
+		return c.Close()
+	}
+	if timeout <= 0 {
+		return raw.Close()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Close()
+	}()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctxDone:
+		_ = raw.Close()
+		return <-done
+	case <-timer.C:
+		_ = raw.Close()
+		return <-done
+	}
 }
 
 func unwrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
@@ -172,7 +303,7 @@ func (h *Node) track(r *networkRun, conn net.Conn) error {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
-		conn.Close()
+		_ = forceCloseConn(conn)
 		return errors.New("Tailscale is offline")
 	}
 	h.connections[conn] = struct{}{}
@@ -204,7 +335,7 @@ func (h *Node) dialAddresses(ctx context.Context, r *networkRun, addresses []str
 			return nil, err
 		}
 		if err := conn.HandshakeContext(ctx); err != nil {
-			conn.Close()
+			_ = forceCloseConn(conn)
 			h.untrack(conn)
 			continue
 		}
@@ -1627,7 +1758,11 @@ func (h *Node) discoverWithAdmission(r *networkRun, admissionLimit time.Duration
 
 	r.passMu.Lock()
 	if flight := r.manualActive; flight != nil {
+		onJoin := r.onManualJoin
 		r.passMu.Unlock()
+		if onJoin != nil {
+			onJoin()
+		}
 		wait := time.Until(entryStart.Add(admissionLimit + manualJoinGrace))
 		if wait < 0 {
 			wait = 0
@@ -2709,11 +2844,15 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 	}
 
 	var err error
-	if diskChanged {
-		h.disk.Peers = newPeers
+	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
+		if diskChanged {
+			h.disk.Peers = newPeers
+		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
-			h.disk.Peers = oldPeers
+			if diskChanged {
+				h.disk.Peers = oldPeers
+			}
 			h.discoveryWarning = newWarning
 			message := err.Error()
 			h.lastError = &message
@@ -2801,22 +2940,26 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 	}
 
 	var err error
-	if diskChanged {
-		if h.disk.Peers == nil {
-			h.disk.Peers = make(map[string]Peer)
-		}
-		if deleteEntry {
-			delete(h.disk.Peers, peerID)
-		} else {
-			h.disk.Peers[peerID] = prospective
+	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
+		if diskChanged {
+			if h.disk.Peers == nil {
+				h.disk.Peers = make(map[string]Peer)
+			}
+			if deleteEntry {
+				delete(h.disk.Peers, peerID)
+			} else {
+				h.disk.Peers[peerID] = prospective
+			}
 		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
 			// Roll back h.disk.Peers and leave ALL discovery metadata untouched.
-			if hadOld {
-				h.disk.Peers[peerID] = oldPeer
-			} else {
-				delete(h.disk.Peers, peerID)
+			if diskChanged {
+				if hadOld {
+					h.disk.Peers[peerID] = oldPeer
+				} else {
+					delete(h.disk.Peers, peerID)
+				}
 			}
 			message := err.Error()
 			h.lastError = &message
@@ -3445,10 +3588,10 @@ func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin [
 	if err != nil {
 		return discoveredPeer{}, false
 	}
-	stopClose := context.AfterFunc(probeCtx, func() { conn.Close() })
+	stopClose := context.AfterFunc(probeCtx, func() { _ = forceCloseConn(conn) })
 	defer func() {
 		stopClose()
-		conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 	}()
 	if deadline, ok := probeCtx.Deadline(); ok {
@@ -3584,9 +3727,14 @@ func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
 
 func bridge(left net.Conn, right net.Conn) {
 	done := make(chan struct{}, 1)
-	go func() { copyPooled(left, right); left.Close(); right.Close(); done <- struct{}{} }()
+	go func() {
+		copyPooled(left, right)
+		_ = forceCloseConn(left)
+		_ = forceCloseConn(right)
+		done <- struct{}{}
+	}()
 	copyPooled(right, left)
-	left.Close()
-	right.Close()
+	_ = forceCloseConn(left)
+	_ = forceCloseConn(right)
 	<-done
 }

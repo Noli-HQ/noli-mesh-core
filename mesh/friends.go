@@ -6,12 +6,14 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -425,8 +427,14 @@ func (l *friendLimits) release(ip netip.Addr) {
 }
 
 func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
+	connCtx, cancelConns := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelConns()
+		wg.Wait()
+	}()
 	limits := friendLimits{callers: make(map[netip.Addr]int), rate: rate.NewLimiter(20, 20)}
-	for ctx.Err() == nil {
+	for connCtx.Err() == nil {
 		raw, err := ln.Accept()
 		if err != nil {
 			return
@@ -445,17 +453,19 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			c.NetConn().Close()
 			continue
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer limits.release(ip)
-			defer c.Close()
-			cancel := context.AfterFunc(ctx, func() { c.NetConn().Close() })
+			defer forceCloseConn(c)
+			cancel := context.AfterFunc(connCtx, func() { c.NetConn().Close() })
 			defer cancel()
 			deadline := time.Now().Add(10 * time.Second)
 			c.SetDeadline(deadline)
-			if c.HandshakeContext(ctx) != nil {
+			if c.HandshakeContext(connCtx) != nil {
 				return
 			}
-			dial, finish := context.WithDeadline(ctx, deadline)
+			dial, finish := context.WithDeadline(connCtx, deadline)
 			local, err := host.DialFriendsIngress(dial)
 			finish()
 			if err != nil {
@@ -470,8 +480,125 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			}
 			local.SetWriteDeadline(time.Time{})
 			c.SetDeadline(time.Time{})
-			bridge(c, local)
+			bridgeFriends(connCtx, c, local, friendsGracefulCloseTimeout)
 		}()
+	}
+}
+
+const friendsGracefulCloseTimeout = 500 * time.Millisecond
+
+func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracefulTimeout time.Duration) {
+	done := make(chan struct{}, 1)
+	_, isUnixIngress := local.(*net.UnixConn)
+
+	go func() {
+		bufp := bridgeBufPool.Get().(*[]byte)
+		buf := *bufp
+		var (
+			respBytes      int64
+			localReadErr   error
+			clientWriteErr error
+		)
+		for {
+			n, rerr := local.Read(buf)
+			if n > 0 {
+				respBytes += int64(n)
+				if _, werr := client.Write(buf[:n]); werr != nil {
+					clientWriteErr = werr
+					break
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					localReadErr = rerr
+				}
+				break
+			}
+		}
+		clear(buf)
+		bridgeBufPool.Put(bufp)
+
+		graceful := false
+		if clientWriteErr == nil && (ctx == nil || ctx.Err() == nil) {
+			if localReadErr == nil {
+				graceful = true
+			} else if isUnixIngress && respBytes > 0 && errors.Is(localReadErr, syscall.ECONNRESET) {
+				// On Linux AF_UNIX, SO_LINGER(0) does not exist; unix_release_sock
+				// converts close() into ECONNRESET after draining queued response
+				// bytes whenever any unread request body remains in ingress's
+				// receive queue (for example an early HTTP 400/403/413 rejection,
+				// even for small bodies where local.Write already succeeded).
+				// Tradeoff: an ingress crash mid-response with unread request bytes
+				// on a close-delimited body also delivers close_notify (same as an
+				// empty-queue crash delivering io.EOF); Content-Length/chunked
+				// framing still detects truncation, and non-Unix resets stay on
+				// forceCloseConn.
+				graceful = true
+			}
+		}
+		if graceful {
+			_ = closeTLSGracefully(ctx, client, gracefulTimeout)
+		} else {
+			_ = forceCloseConn(client)
+		}
+		_ = forceCloseConn(local)
+		done <- struct{}{}
+	}()
+
+	bufp := bridgeBufPool.Get().(*[]byte)
+	buf := *bufp
+	var readErr, writeErr error
+	for {
+		n, rerr := client.Read(buf)
+		if n > 0 {
+			if _, werr := local.Write(buf[:n]); werr != nil {
+				writeErr = werr
+				break
+			}
+		}
+		if rerr != nil {
+			if !errors.Is(rerr, io.EOF) {
+				readErr = rerr
+			}
+			break
+		}
+	}
+	clear(buf)
+	bridgeBufPool.Put(bufp)
+
+	switch {
+	case writeErr != nil:
+		// Ingress closed local early (for example an HTTP 400/403/413 response
+		// while the client is still uploading): let the response goroutine
+		// finish draining local -> client and run bounded closeTLSGracefully.
+	case readErr == nil:
+		// Clean client EOF (e.g., TLS CloseWrite() after submitting an HTTP
+		// request): propagate half-close to ingress when supported so any
+		// pending response can finish and send close_notify cleanly. Only fall
+		// back to forceCloseConn when local does not implement CloseWrite()
+		// (not when CloseWrite() returns ENOTCONN on macOS after ingress
+		// already closed with a buffered response).
+		if cw, ok := local.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = forceCloseConn(client)
+			_ = forceCloseConn(local)
+		}
+	default:
+		_ = forceCloseConn(client)
+		_ = forceCloseConn(local)
+	}
+
+	if ctx != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			_ = forceCloseConn(client)
+			_ = forceCloseConn(local)
+			<-done
+		}
+	} else {
+		<-done
 	}
 }
 

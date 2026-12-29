@@ -602,6 +602,8 @@ func TestForwardSharesMaxControlTunnelsCap(t *testing.T) {
 	buf := make([]byte, 1)
 	if _, err := extra.Read(buf); err == nil {
 		t.Fatal("65th connection was not closed at tunnel cap")
+	} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Fatalf("65th connection timed out instead of being closed immediately at tunnel cap: %v", err)
 	}
 	extra.Close()
 	if got := active.Load(); got != maxControlTunnels {

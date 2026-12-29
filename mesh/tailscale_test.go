@@ -369,20 +369,30 @@ func TestPersistedUDPPortFastRestart(t *testing.T) {
 	first.await("online")
 	control.SetNodeCapMap(first.nodeKey(), tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
 
-	// Establish a direct path and wait for both peer visibility and disk cache write.
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	// Establish a direct path first, then wait for the netmap disk cache flush
+	// without spamming PingDisco while polling the filesystem.
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 	firstClient, err := first.backend.localClient()
 	if err != nil {
 		t.Fatal(err)
 	}
-	for {
-		pong, pingErr := firstClient.Ping(ctx, peerV4, tailcfg.PingDisco)
-		if pingErr == nil && pong.Endpoint != "" && hasNetmapCacheFile(first.backend.server.Dir) {
-			break
-		}
-		if ctx.Err() != nil {
-			t.Fatalf("timed out waiting for direct path and netmap disk cache: ping=%v", pingErr)
+	peerClient, err := peer.backend.localClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	awaitDirectDisco(t, ctx, directDiscoOpts{
+		client:     firstClient,
+		peerClient: peerClient,
+		server:     first.backend.server,
+		peerServer: peer.backend.server,
+		control:    control,
+		peerIP:     peerV4,
+	})
+	cacheDeadline := time.Now().Add(30 * time.Second)
+	for !hasNetmapCacheFile(first.backend.server.Dir) {
+		if time.Now().After(cacheDeadline) {
+			t.Fatal("timed out waiting for netmap disk cache write")
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
