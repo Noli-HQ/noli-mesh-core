@@ -121,6 +121,7 @@ type networkRun struct {
 	passMu         sync.Mutex
 	manualWaiting  int
 	manualActive   *manualDiscoveryFlight
+	onManualJoin   func() // test hook invoked when a manual caller joins an active flight
 	autoPassCancel context.CancelFunc
 	autoPreempted  *atomic.Bool
 	passDone       chan struct{}

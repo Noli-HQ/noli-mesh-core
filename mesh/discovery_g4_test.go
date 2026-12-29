@@ -470,29 +470,66 @@ func TestDiscoveryManualDeadlinePreemptionAndRecovery(t *testing.T) {
 		server := startNode(t, network, "fast-srv", "", "")
 		fastAddr := peerAddrFor(network, "fast-srv")
 
+		leaderEntered := make(chan struct{})
+		releaseLeader := make(chan struct{})
+		var leaderOnce, releaseOnce sync.Once
+
 		b := newG4Backend(network, "client-overlap")
 		b.setPeer(networkPeer{ID: "fast-srv", Online: true, sameTailnet: true, Addresses: []string{fastAddr}})
 		b.setPeer(networkPeer{ID: "hang-srv", Online: true, sameTailnet: true, Addresses: []string{"hang:7443"}})
 		b.dialFn = func(ctx context.Context, addr string) (net.Conn, error) {
 			if addr == "hang:7443" {
-				<-ctx.Done()
-				return nil, ctx.Err()
+				leaderOnce.Do(func() { close(leaderEntered) })
+				select {
+				case <-releaseLeader:
+					return nil, errors.New("released")
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
 			}
 			var d net.Dialer
 			return d.DialContext(ctx, "tcp", addr)
 		}
 
 		h := openG4Node(t, "client-overlap", true, b, func(n *Node) {
-			n.discoveryDeadline = 140 * time.Millisecond
-			n.discoveryProbeTimeout = 120 * time.Millisecond
+			n.discoveryDeadline = 2 * time.Second
+			n.discoveryProbeTimeout = 2 * time.Second
+		})
+		r, err := h.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		joined := make(chan struct{})
+		r.passMu.Lock()
+		r.onManualJoin = func() {
+			releaseOnce.Do(func() {
+				close(joined)
+				close(releaseLeader)
+			})
+		}
+		r.passMu.Unlock()
+		t.Cleanup(func() {
+			r.passMu.Lock()
+			r.onManualJoin = nil
+			r.passMu.Unlock()
+			releaseOnce.Do(func() { close(releaseLeader) })
 		})
 
 		peersCallsBefore := b.peersCalls.Load()
 		errA := make(chan error, 1)
 		errB := make(chan error, 1)
 		go func() { errA <- h.Discover() }()
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-leaderEntered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader Discover() did not enter probe")
+		}
 		go func() { errB <- h.Discover() }()
+		select {
+		case <-joined:
+		case <-time.After(2 * time.Second):
+			t.Fatal("second Discover() did not enter join path while leader held flight")
+		}
 
 		if err := <-errA; err != nil {
 			t.Fatalf("leader Discover() failed: %v", err)
@@ -611,6 +648,14 @@ func TestDiscoveryManualDeadlinePreemptionAndRecovery(t *testing.T) {
 		go func() {
 			spentDone <- h.discoverWithAdmission(r, 500*time.Millisecond)
 		}()
+		// Synchronize on r.manualActive becoming non-nil before waiting past the
+		// 30 ms discoveryDeadline so scheduling delay cannot let the pass succeed.
+		await(t, func() bool {
+			r.passMu.Lock()
+			ok := r.manualActive != nil
+			r.passMu.Unlock()
+			return ok
+		})
 		time.Sleep(55 * time.Millisecond)
 		h.discovery.Unlock()
 		if err := <-spentDone; err == nil {
@@ -1661,9 +1706,31 @@ func TestDiscoveryDurabilityRollbackFullAndTargeted(t *testing.T) {
 					t.Fatalf("after_rename committed write rolled back state/metadata: hasPeer=%v hasSeq=%v", hasPeer, hasSeq)
 				}
 			}
-			// Retry succeeds cleanly in both cases.
+			// Retry succeeds cleanly in both cases and restores durability on disk.
+			var retryDirSyncs atomic.Int64
+			h.mu.Lock()
+			h.store.syncFile = func(f *os.File) error {
+				if err := f.Sync(); err != nil {
+					return err
+				}
+				if info, statErr := f.Stat(); statErr == nil && info.IsDir() {
+					retryDirSyncs.Add(1)
+				}
+				return nil
+			}
+			h.mu.Unlock()
 			if err := h.Discover(); err != nil {
 				t.Fatalf("retry Discover() failed: %v", err)
+			}
+			h.mu.Lock()
+			h.store.syncFile = nil
+			durableAfter := h.store.hasDurableDigest
+			h.mu.Unlock()
+			if !durableAfter {
+				t.Fatal("retry Discover() left hasDurableDigest=false")
+			}
+			if got := retryDirSyncs.Load(); got < 1 {
+				t.Fatalf("retry Discover() dir syncs = %d, want >= 1 to restore durability", got)
 			}
 			if p, ok := findStatusPeer(h.Status(), "dur-full-srv"); !ok || !p.Online {
 				t.Fatalf("dur-full-srv missing after retry: %+v", h.Status().Peers)
@@ -1711,6 +1778,81 @@ func TestDiscoveryDurabilityRollbackFullAndTargeted(t *testing.T) {
 			} else {
 				if !hasPeer || !hasSeq || !inStale {
 					t.Fatalf("targeted after_rename rolled back committed metadata: hasPeer=%v hasSeq=%v inStale=%v", hasPeer, hasSeq, inStale)
+				}
+				// Identical targeted retry must still call saveIfChanged to restore
+				// uncertain durability (hasDurableDigest == false) even though diskChanged is false.
+				var retryDirSyncs atomic.Int64
+				h.mu.Lock()
+				if h.store.hasDurableDigest {
+					h.mu.Unlock()
+					t.Fatal("expected hasDurableDigest=false after post-rename dir sync failure")
+				}
+				h.store.syncFile = func(f *os.File) error {
+					if err := f.Sync(); err != nil {
+						return err
+					}
+					if info, statErr := f.Stat(); statErr == nil && info.IsDir() {
+						retryDirSyncs.Add(1)
+					}
+					return nil
+				}
+				h.mu.Unlock()
+				retrySeq := r.nextProbeSeq()
+				if err := h.applyTargetedProbeResult(r, "dur-tgt-srv", false, []string{srvAddr}, discoveredPeer{
+					Peer: Peer{PeerID: "dur-tgt-srv", InstanceID: srv.Node.id, Name: "dur-tgt-srv", Online: true},
+				}, true, retrySeq, retrySeq, false, false); err != nil {
+					t.Fatalf("identical targeted retry after_rename failed: %v", err)
+				}
+				h.mu.Lock()
+				h.store.syncFile = nil
+				durableAfter := h.store.hasDurableDigest
+				h.mu.Unlock()
+				if !durableAfter {
+					t.Fatal("identical targeted retry left hasDurableDigest=false")
+				}
+				if got := retryDirSyncs.Load(); got < 1 {
+					t.Fatalf("identical targeted retry dir syncs = %d, want >= 1", got)
+				}
+
+				// Also cover applyTargetDropsAndWarning post-rename retry with identical empty drop.
+				h.mu.Lock()
+				h.store.syncFile = persistenceSyncFault(true)
+				h.mu.Unlock()
+				dropSeq := r.nextProbeSeq()
+				dropErr := h.applyTargetDropsAndWarning(r, []string{"dur-tgt-srv"}, 0, dropSeq, map[string]networkPeer{})
+				h.mu.Lock()
+				h.store.syncFile = nil
+				durableAfterDropErr := h.store.hasDurableDigest
+				h.mu.Unlock()
+				assertPersistenceError(t, dropErr, true)
+				if durableAfterDropErr {
+					t.Fatal("expected hasDurableDigest=false after post-rename drop dir sync failure")
+				}
+				var dropRetryDirSyncs atomic.Int64
+				h.mu.Lock()
+				h.store.syncFile = func(f *os.File) error {
+					if err := f.Sync(); err != nil {
+						return err
+					}
+					if info, statErr := f.Stat(); statErr == nil && info.IsDir() {
+						dropRetryDirSyncs.Add(1)
+					}
+					return nil
+				}
+				h.mu.Unlock()
+				dropRetrySeq := r.nextProbeSeq()
+				if err := h.applyTargetDropsAndWarning(r, []string{"dur-tgt-srv"}, 0, dropRetrySeq, map[string]networkPeer{}); err != nil {
+					t.Fatalf("identical drop retry after_rename failed: %v", err)
+				}
+				h.mu.Lock()
+				h.store.syncFile = nil
+				durableAfterDropRetry := h.store.hasDurableDigest
+				h.mu.Unlock()
+				if !durableAfterDropRetry {
+					t.Fatal("identical drop retry left hasDurableDigest=false")
+				}
+				if got := dropRetryDirSyncs.Load(); got < 1 {
+					t.Fatalf("identical drop retry dir syncs = %d, want >= 1", got)
 				}
 			}
 		})
