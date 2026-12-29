@@ -242,19 +242,21 @@ type Node struct {
 	onSuspendReclaim func()
 	// Test overrides for noli-mux/1 timers and hooks (0/nil uses production defaults).
 	// Guarded by mu.
-	muxKeepaliveInterval time.Duration
-	muxKeepaliveTimeout  time.Duration
-	muxClientIdleTimeout time.Duration
-	muxServerIdleTimeout time.Duration
-	muxWriteTimeout      time.Duration
-	muxFlushInactivity   time.Duration
-	muxFlushMaxDuration  time.Duration
-	muxFinDrainTimeout   time.Duration
-	muxLivenessWindow    time.Duration
-	muxLivenessStaleAge  time.Duration
-	muxUnsupportedTTL    time.Duration
-	muxForceLegacyDial   bool
-	muxOnAcceptDelay     func()
+	muxKeepaliveInterval   time.Duration
+	muxKeepaliveTimeout    time.Duration
+	muxClientIdleTimeout   time.Duration
+	muxServerIdleTimeout   time.Duration
+	muxWriteTimeout        time.Duration
+	muxFlushInactivity     time.Duration
+	muxFlushMaxDuration    time.Duration
+	muxFinDrainTimeout     time.Duration
+	muxLivenessWindow      time.Duration
+	muxLivenessStaleAge    time.Duration
+	muxUnsupportedTTL      time.Duration
+	muxMaxInboundSessions  int
+	muxMaxOutboundSessions int
+	muxForceLegacyDial     bool
+	muxOnAcceptDelay       func()
 }
 
 // Option configures Open and OpenController.

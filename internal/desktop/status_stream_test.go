@@ -538,10 +538,10 @@ func TestStatusStreamOverflowDeltaFallbackAndSnapshotClose(t *testing.T) {
 		if ok || errMsg != "control response exceeds size limit" {
 			t.Fatalf("expected size-limit error, got ok=%v err=%q", ok, errMsg)
 		}
-		// Stream MUST close immediately after the terminal error frame.
+		// Stream MUST close immediately after the terminal error frame (EOF, not deadline timeout).
 		_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
-		if _, err := reader.ReadByte(); err == nil {
-			t.Fatal("stream remained open after snapshot overflow")
+		if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+			t.Fatalf("expected io.EOF after snapshot overflow, got %v", err)
 		}
 	})
 }
@@ -661,6 +661,9 @@ func TestStatusStreamPermitsNonStarvationAndCleanTeardown(t *testing.T) {
 	deadline = time.Now().Add(2 * time.Second)
 	for runtime.NumGoroutine() > beforeG+2 && time.Now().Before(deadline) {
 		time.Sleep(15 * time.Millisecond)
+	}
+	if afterG := runtime.NumGoroutine(); afterG > beforeG+2 {
+		t.Fatalf("status_stream goroutines did not clean up after node close: before=%d after=%d", beforeG, afterG)
 	}
 }
 

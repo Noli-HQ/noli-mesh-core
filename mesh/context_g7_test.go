@@ -434,15 +434,18 @@ func TestContextGzipZipBombAndEarlyTransportClose(t *testing.T) {
 	})
 
 	t.Run("multistream_gzip_on_reused_reader_rejected", func(t *testing.T) {
+		// Use an empty second gzip member so total decompressed output stays tiny
+		// (21 B << maxContextResponse), proving rejection comes specifically from
+		// gz.Multistream(false) + trailing-byte check rather than the size limit.
 		m1 := gzipBytes(t, []byte(`{"ok":true,"value":1}`))
-		m2 := gzipBytes(t, []byte(strings.Repeat("B", maxContextResponse)))
+		m2 := gzipBytes(t, nil)
 		multi := append(append([]byte{}, m1...), m2...)
 		runFakeServer(t, func(c net.Conn) {
 			fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", len(multi))
 			_, _ = c.Write(multi)
 		})
-		if _, err := a.Node.ContextRequest(context.Background(), b.Node.id, json.RawMessage(`{"op":"check","reference_id":"r"}`)); err == nil {
-			t.Fatal("multistream gzip accepted on reused reader")
+		if _, err := a.Node.ContextRequest(context.Background(), b.Node.id, json.RawMessage(`{"op":"check","reference_id":"r"}`)); err == nil || err.Error() != "invalid context response" {
+			t.Fatalf("multistream gzip got %v, want %q", err, "invalid context response")
 		}
 	})
 

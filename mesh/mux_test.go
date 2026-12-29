@@ -805,16 +805,14 @@ func TestMuxBridgeForwardDrainOnCleanFINWhileIngressWrites(t *testing.T) {
 func TestMuxRemoteFINFailsWriteOnlyCallerAndWriteTimeout(t *testing.T) {
 	t.Run("remote_fin_fails_blocked_write", func(t *testing.T) {
 		cRaw, sRaw := net.Pipe()
+		srvCh := make(chan *muxStream, 1)
 		serverSess := newMuxSession(sRaw, false, muxConfig{
 			onAccept: func(s *muxStream) (bool, bool) {
-				go func() {
-					if !s.acceptStream() {
-						return
-					}
-					time.Sleep(50 * time.Millisecond)
-					_ = s.Close() // sends clean FIN
-				}()
-				return false, true
+				if s.acceptStream() {
+					srvCh <- s
+					return false, true
+				}
+				return false, false
 			},
 		})
 		defer serverSess.Close()
@@ -826,9 +824,54 @@ func TestMuxRemoteFINFailsWriteOnlyCallerAndWriteTimeout(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer st.Close()
-		_, werr := st.Write(bytes.Repeat([]byte("W"), muxInitialWindow+1024))
-		if !errors.Is(werr, net.ErrClosed) {
-			t.Fatalf("expected net.ErrClosed after remote FIN, got %v", werr)
+		srvStream := <-srvCh
+
+		// Exhaust client sendWindow locally so Write blocks WITHOUT sending any
+		// unread bytes into srvStream.recvBuf; that way srvStream.Close() is
+		// guaranteed to take the clean-FIN path instead of abort/RST.
+		st.mu.Lock()
+		st.sendWindow = 0
+		st.mu.Unlock()
+
+		writeErrCh := make(chan error, 1)
+		go func() {
+			_, werr := st.Write([]byte("blocked-on-zero-window"))
+			writeErrCh <- werr
+		}()
+
+		// Wait until the writer goroutine is actually inside st.Write (inWrite == 1).
+		await(t, func() bool {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			return st.inWrite == 1
+		})
+
+		// Verify server stream has zero unread bytes so Close() emits clean FIN.
+		srvStream.mu.Lock()
+		unread := len(srvStream.recvBuf) - srvStream.recvHead
+		srvStream.mu.Unlock()
+		if unread != 0 {
+			t.Fatalf("expected 0 unread bytes on server stream before clean Close, got %d", unread)
+		}
+		if err := srvStream.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		var werr error
+		select {
+		case werr = <-writeErrCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("blocked Write did not wake on remote FIN")
+		}
+		if !errors.Is(werr, errMuxRemoteFIN) {
+			t.Fatalf("expected errMuxRemoteFIN after clean remote FIN, got %v", werr)
+		}
+		st.mu.Lock()
+		gotFIN := st.remoteFIN
+		gotRST := st.remoteRST
+		st.mu.Unlock()
+		if !gotFIN || gotRST {
+			t.Fatalf("expected remoteFIN=true remoteRST=false, got remoteFIN=%v remoteRST=%v", gotFIN, gotRST)
 		}
 	})
 
@@ -2511,6 +2554,342 @@ func TestMuxStage3CouncilRegressions(t *testing.T) {
 		}
 		if !bytes.Equal(got, bytes.Repeat([]byte("N"), numFrames*frameSize)) {
 			t.Fatal("payload mismatch after clamped recvBuf growth")
+		}
+	})
+}
+
+// pairAdditionalController pairs c with server when either node already holds
+// another pairing (unlike pairController, which asserts empty lists first).
+func pairAdditionalController(t *testing.T, c *controllerNode, server *testNode) {
+	t.Helper()
+	discoverPeer(t, c.Node, server.backend.id)
+	p, err := c.Node.StartPair(server.backend.id)
+	if err != nil {
+		t.Fatalf("StartPair: %v", err)
+	}
+	await(t, func() bool { return findPair(server.Node, p.RequestID).State == "pending" })
+	mustControl(t, server, controlRequest{Op: "pair_approve", RequestID: p.RequestID}, nil)
+	await(t, func() bool { return findPair(c.Node, p.RequestID).State == "approved" })
+	if err := c.Node.DecidePair(p.RequestID, "confirm"); err != nil {
+		t.Fatalf("DecidePair: %v", err)
+	}
+	await(t, func() bool {
+		return findPair(c.Node, p.RequestID).State == "complete" && findPair(server.Node, p.RequestID).State == "complete"
+	})
+}
+
+// TestMuxCapacityFallbackAndAtomicEviction verifies:
+//  1. When the server hits its inbound mux session limit, a newly dialing paired
+//     controller receives GoAway(Busy) and transparently falls back to an
+//     isolated HTTP/1.1 CONNECT /v1/rpc tunnel, while revoked/denied and
+//     shutting-down (muxClosed -> GoAway(Unavailable)) paths fail closed with
+//     no HTTP/1.1 fallback.
+//  2. Outbound idle session eviction uses atomic TryReserveEvict so racing
+//     OpenStream against idle eviction never returns a stream on an evicted
+//     session and never drops a live sibling, and decoded peer GoAway still
+//     takes precedence over local eviction.
+func TestMuxCapacityFallbackAndAtomicEviction(t *testing.T) {
+	t.Run("inbound_session_cap_falls_back_to_http_while_shutdown_and_denied_fail_closed", func(t *testing.T) {
+		network := newNetwork()
+		ingress, _ := echoIngress(t)
+		server := startNode(t, network, "server", "", ingress)
+		server.Node.mu.Lock()
+		server.Node.muxMaxInboundSessions = 1
+		server.Node.mu.Unlock()
+
+		c1 := startController(t, network, "ctrl-1")
+		c2 := startController(t, network, "ctrl-2")
+		c3 := startController(t, network, "ctrl-3")
+		pairController(t, c1, server)
+		pairAdditionalController(t, c2, server)
+		pairAdditionalController(t, c3, server)
+
+		// c1 fills the 1 allowed inbound mux session and keeps a live stream open.
+		conn1, err := c1.Node.Dial(server.Node.id)
+		if err != nil {
+			t.Fatalf("c1 dial failed: %v", err)
+		}
+		defer conn1.Close()
+		assertEcho(t, conn1)
+
+		// Verify server has 1 active inbound mux session.
+		srvRun, err := server.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		srvRun.muxMu.Lock()
+		inTotal := srvRun.inboundMuxTotal
+		srvRun.muxMu.Unlock()
+		if inTotal != 1 {
+			t.Fatalf("expected 1 inbound mux session on server, got %d", inTotal)
+		}
+
+		// c2 hits server's inbound mux session cap -> GoAway(Busy) -> seamless
+		// fallback to isolated HTTP/1.1 CONNECT /v1/rpc tunnel!
+		conn2, err := c2.Node.Dial(server.Node.id)
+		if err != nil {
+			t.Fatalf("c2 dial failed to fall back to HTTP/1.1 on inbound session cap: %v", err)
+		}
+		defer conn2.Close()
+		assertEcho(t, conn2)
+
+		// c1's live mux stream must remain completely unaffected.
+		assertEcho(t, conn1)
+
+		// c2's refused mux session must be cleaned out of c2's outbound mux registry.
+		c2Run, err := c2.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			c2Run.muxMu.Lock()
+			defer c2Run.muxMu.Unlock()
+			return c2Run.outboundMuxTotal == 0 && len(c2Run.outboundMux) == 0
+		})
+
+		// Revoke c3 -> GoAway(Denied) MUST fail closed with ErrDenied and ZERO
+		// extra HTTP/1.1 fallback dials (exactly 1 TCP dial for the refused mux).
+		if err := server.Node.Revoke(c3.Node.id); err != nil {
+			t.Fatal(err)
+		}
+		c3DialsBefore := c3.backend.dials.Load()
+		if _, err := c3.Node.Dial(server.Node.id); !errors.Is(err, ErrDenied) {
+			t.Fatalf("revoked c3 dial got %v, want ErrDenied", err)
+		}
+		if got := c3.backend.dials.Load() - c3DialsBefore; got != 1 {
+			t.Fatalf("revoked c3 performed %d TCP dials (expected 1, no HTTP fallback)", got)
+		}
+
+		// Mark server run muxClosed (shutdown) while HTTP acceptTunnel is still
+		// reachable: GoAway(Unavailable) MUST fail closed WITHOUT falling back to HTTP/1.1!
+		c4 := startController(t, network, "ctrl-4")
+		pairAdditionalController(t, c4, server)
+		srvRun.muxMu.Lock()
+		srvRun.muxClosed = true
+		srvRun.muxMu.Unlock()
+		c4DialsBefore := c4.backend.dials.Load()
+		if conn4, err := c4.Node.Dial(server.Node.id); err == nil {
+			_ = conn4.Close()
+			t.Fatal("c4 dial erroneously fell back to HTTP/1.1 on GoAway(Unavailable) during shutdown")
+		}
+		if got := c4.backend.dials.Load() - c4DialsBefore; got != 1 {
+			t.Fatalf("shutdown c4 performed %d TCP dials (expected 1, no HTTP fallback)", got)
+		}
+		srvRun.muxMu.Lock()
+		srvRun.muxClosed = false
+		srvRun.muxMu.Unlock()
+	})
+
+	t.Run("concurrent_open_stream_vs_outbound_idle_eviction_atomic", func(t *testing.T) {
+		network := newNetwork()
+		ingA, ctrlA := echoIngress(t)
+		ingB, ctrlB := echoIngress(t)
+		stopDrain := make(chan struct{})
+		defer close(stopDrain)
+		go func() {
+			for {
+				select {
+				case <-ctrlA:
+				case <-ctrlB:
+				case <-stopDrain:
+					return
+				}
+			}
+		}()
+		srvA := startNode(t, network, "srv-a", "", ingA)
+		srvB := startNode(t, network, "srv-b", "", ingB)
+		c := startController(t, network, "phone")
+		c.Node.mu.Lock()
+		c.Node.muxMaxOutboundSessions = 1
+		c.Node.mu.Unlock()
+
+		pairController(t, c, srvA)
+		pairAdditionalController(t, c, srvB)
+
+		cRun, err := c.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Race OpenStream on an idle pooled session (srvA) against eviction
+		// triggered by dialing srvB with maxOutboundMux == 1 across 20 rounds.
+		for round := range 20 {
+			// Ensure any session from the prior round finished flushing to idle so
+			// warm reliably establishes a pooled mux session to srvA.
+			await(t, func() bool {
+				cRun.muxMu.Lock()
+				defer cRun.muxMu.Unlock()
+				for _, s := range cRun.outboundMux {
+					if s != nil && !s.IsIdle() {
+						return false
+					}
+				}
+				return len(cRun.outboundMuxDraining) == 0
+			})
+			// Establish idle pooled session to srvA.
+			warm, err := c.Node.Dial(srvA.Node.id)
+			if err != nil {
+				t.Fatalf("round %d warm dial srvA: %v", round, err)
+			}
+			assertEcho(t, warm)
+			_ = warm.Close()
+			// Wait until srvA's stream finishes flushing so sessA is truly idle.
+			await(t, func() bool {
+				cRun.muxMu.Lock()
+				s := cRun.outboundMux[srvA.Node.id]
+				cRun.muxMu.Unlock()
+				return s != nil && s.IsIdle()
+			})
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			errA := make(chan error, 1)
+			errB := make(chan error, 1)
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				connA, err := c.Node.Dial(srvA.Node.id)
+				if err != nil {
+					errA <- err
+					return
+				}
+				defer connA.Close()
+				if _, err := connA.Write([]byte("pingA")); err != nil {
+					errA <- err
+					return
+				}
+				buf := make([]byte, 5)
+				if _, err := io.ReadFull(connA, buf); err != nil || string(buf) != "pingA" {
+					errA <- fmt.Errorf("srvA echo=%q err=%v", buf, err)
+					return
+				}
+				errA <- nil
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				connB, err := c.Node.Dial(srvB.Node.id)
+				if err != nil {
+					errB <- err
+					return
+				}
+				defer connB.Close()
+				if _, err := connB.Write([]byte("pingB")); err != nil {
+					errB <- err
+					return
+				}
+				buf := make([]byte, 5)
+				if _, err := io.ReadFull(connB, buf); err != nil || string(buf) != "pingB" {
+					errB <- fmt.Errorf("srvB echo=%q err=%v", buf, err)
+					return
+				}
+				errB <- nil
+			}()
+
+			close(start)
+			wg.Wait()
+
+			if e := <-errA; e != nil {
+				t.Fatalf("round %d concurrent srvA dial failed: %v", round, e)
+			}
+			if e := <-errB; e != nil {
+				t.Fatalf("round %d concurrent srvB dial failed: %v", round, e)
+			}
+			cRun.muxMu.Lock()
+			total := cRun.outboundMuxTotal
+			cRun.muxMu.Unlock()
+			if total > 1 {
+				t.Fatalf("round %d outboundMuxTotal=%d exceeded cap 1", round, total)
+			}
+		}
+
+		// Direct unit-level race: TryReserveEvict vs OpenStream on the same session
+		// must be strictly mutually exclusive (either OpenStream gets a live stream
+		// and TryReserveEvict returns false, OR TryReserveEvict returns true and
+		// OpenStream returns errMuxEvicted).
+		for range 50 {
+			cP, sP := net.Pipe()
+			srvP := newMuxSession(sP, false, muxConfig{
+				onAccept: func(st *muxStream) (bool, bool) {
+					if st.acceptStream() {
+						go func() {
+							defer st.Close()
+							_, _ = io.Copy(st, st)
+						}()
+						return false, true
+					}
+					return false, false
+				},
+			})
+			cliP := newMuxSession(cP, true, muxConfig{})
+
+			goCh := make(chan struct{})
+			reservedCh := make(chan bool, 1)
+			openResCh := make(chan struct {
+				st  *muxStream
+				err error
+			}, 1)
+
+			go func() {
+				<-goCh
+				reservedCh <- cliP.TryReserveEvict()
+			}()
+			go func() {
+				<-goCh
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				st, err := cliP.OpenStream(ctx, 0, 0)
+				openResCh <- struct {
+					st  *muxStream
+					err error
+				}{st, err}
+			}()
+			close(goCh)
+
+			reserved := <-reservedCh
+			openRes := <-openResCh
+			if reserved && openRes.err == nil {
+				t.Fatal("TryReserveEvict succeeded AND OpenStream succeeded concurrently")
+			}
+			if reserved && !errors.Is(openRes.err, errMuxEvicted) {
+				t.Fatalf("TryReserveEvict succeeded, expected errMuxEvicted from OpenStream, got %v", openRes.err)
+			}
+			if !reserved && openRes.err != nil {
+				t.Fatalf("TryReserveEvict failed yet OpenStream also failed: %v", openRes.err)
+			}
+			if openRes.st != nil {
+				assertEcho(t, openRes.st)
+				_ = openRes.st.Close()
+			}
+			_ = cliP.Close()
+			_ = srvP.Close()
+		}
+
+		// Peer GoAway(Unavailable) arriving after TryReserveEvict() (before local
+		// Close()) MUST take precedence over local eviction so OpenStream returns
+		// errMuxTransportClosed rather than errMuxEvicted.
+		cG, sG := net.Pipe()
+		cliG := newMuxSession(cG, true, muxConfig{})
+		if !cliG.TryReserveEvict() {
+			t.Fatal("TryReserveEvict failed on fresh idle session")
+		}
+		var hdr [muxHeaderSize]byte
+		encodeMuxHeader(hdr[:], muxFrameGoAway, 0, 0, muxGoAwayUnavailable)
+		if _, err := sG.Write(hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		_ = sG.Close()
+		select {
+		case <-cliG.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("cliG did not close on GoAway(Unavailable)")
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if _, err := cliG.OpenStream(ctx, 0, 0); !errors.Is(err, errMuxTransportClosed) {
+			t.Fatalf("OpenStream after TryReserveEvict + GoAway(Unavailable) got %v, want errMuxTransportClosed", err)
 		}
 	})
 }

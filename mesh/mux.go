@@ -38,6 +38,7 @@ const (
 	muxGoAwayProtocolError uint32 = 1
 	muxGoAwayDenied        uint32 = 2
 	muxGoAwayUnavailable   uint32 = 3
+	muxGoAwayBusy          uint32 = 4
 
 	muxInitialWindow        = 128 << 10
 	muxWindowUpdateMin      = muxInitialWindow / 2
@@ -69,9 +70,11 @@ const (
 var (
 	errMuxRemoteFIN       = &muxRemoteFINError{}
 	errMuxStreamBusy      = errors.New("mux stream capacity reached")
+	errMuxSessionBusy     = errors.New("mux session capacity reached")
 	errMuxStreamUnavail   = errors.New("mux stream unavailable")
 	errMuxStreamRollover  = errors.New("mux stream id rollover")
 	errMuxDraining        = errors.New("mux session draining")
+	errMuxEvicted         = errors.New("mux session evicted")
 	errMuxStreamReset     = errors.New("mux stream reset")
 	errMuxTransportClosed = errors.New("mux transport closed")
 	errMuxLivenessTimeout = errors.New("mux liveness ping timed out")
@@ -261,6 +264,7 @@ type muxSession struct {
 	closed          bool
 	readExited      bool
 	draining        bool
+	evicted         bool
 	streams         map[uint32]*muxStream
 	flushingStreams map[uint32]*muxStream
 	nextStreamID    uint32
@@ -447,6 +451,23 @@ func (sess *muxSession) IsIdle() bool {
 	return idle
 }
 
+// TryReserveEvict atomically checks whether the session is idle (not closed,
+// not already draining, and zero active/opening/flushing streams) and marks it
+// draining inside the same sess.mu critical section so no concurrent OpenStream
+// can attach a new stream before the evictor closes it. Safe to call while
+// holding networkRun.muxMu (preserves r.muxMu -> sess.mu lock order).
+func (sess *muxSession) TryReserveEvict() bool {
+	sess.mu.Lock()
+	if sess.closed || sess.draining || len(sess.streams) != 0 || sess.pendingOpens != 0 || len(sess.flushingStreams) != 0 {
+		sess.mu.Unlock()
+		return false
+	}
+	sess.draining = true
+	sess.evicted = true
+	sess.mu.Unlock()
+	return true
+}
+
 // MarkDraining prevents new streams from attaching. If the session is already
 // empty (no active, opening, or flushing streams), it closes immediately.
 func (sess *muxSession) MarkDraining() {
@@ -545,8 +566,18 @@ func (sess *muxSession) sendGoAwayAndClose(reason uint32) {
 }
 
 func (sess *muxSession) goAwayErrorLocked() error {
-	if sess.goAwayReceived && sess.goAwayReason == muxGoAwayDenied {
-		return ErrDenied
+	if sess.goAwayReceived {
+		switch sess.goAwayReason {
+		case muxGoAwayDenied:
+			return ErrDenied
+		case muxGoAwayBusy:
+			return errMuxSessionBusy
+		default:
+			return errMuxTransportClosed
+		}
+	}
+	if sess.evicted {
+		return errMuxEvicted
 	}
 	return errMuxTransportClosed
 }
@@ -786,7 +817,11 @@ func (sess *muxSession) OpenStream(ctx context.Context, livenessWindow, liveness
 		return nil, err
 	}
 	if sess.draining {
+		evicted := sess.evicted
 		sess.mu.Unlock()
+		if evicted {
+			return nil, errMuxEvicted
+		}
 		return nil, errMuxDraining
 	}
 	if len(sess.streams)+len(sess.flushingStreams) >= sess.cfg.maxStreams {
@@ -961,7 +996,7 @@ func (sess *muxSession) readLoop() {
 
 		switch frameType {
 		case muxFrameGoAway:
-			if streamID != 0 || flags != 0 || length > muxGoAwayUnavailable {
+			if streamID != 0 || flags != 0 || length > muxGoAwayBusy {
 				protocolError()
 				return
 			}

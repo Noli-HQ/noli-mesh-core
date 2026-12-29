@@ -101,6 +101,27 @@ func (h *Node) muxSessionConfig(isClient bool, onAccept func(*muxStream) (bool, 
 	return cfg.withDefaults(isClient)
 }
 
+func (h *Node) maxInboundMuxLimitLocked() int {
+	if h.muxMaxInboundSessions > 0 {
+		return h.muxMaxInboundSessions
+	}
+	return maxInboundMuxTotal
+}
+
+func (h *Node) maxOutboundMuxLimitLocked() int {
+	if h.muxMaxOutboundSessions > 0 {
+		return h.muxMaxOutboundSessions
+	}
+	return maxOutboundMuxTotal
+}
+
+func (h *Node) maxOutboundMuxLimit() int {
+	h.mu.Lock()
+	limit := h.maxOutboundMuxLimitLocked()
+	h.mu.unlockQuiet()
+	return limit
+}
+
 func (h *Node) getMuxLivenessParams() (window, staleAge, unsupportedTTL time.Duration) {
 	h.mu.Lock()
 	window = h.muxLivenessWindow
@@ -206,30 +227,48 @@ func (r *networkRun) moveOutboundToDrainingLocked(id string, sess *muxSession) {
 	r.outboundMuxDraining[id][sess] = struct{}{}
 }
 
-// evictIdleOutboundLocked evicts one truly idle active outbound session to free
-// a slot when outboundMuxTotal >= maxOutboundMuxTotal. Caller holds r.muxMu.
+// evictIdleOutboundLocked atomically reserves and evicts one truly idle active
+// outbound session to free a slot when outboundMuxTotal reaches the cap. It
+// skips any session whose atomic TryReserveEvict fails (e.g., a concurrent
+// OpenStream attached first), preferring the least-recently-active idle victim.
+// Caller holds r.muxMu (strictly preserves r.muxMu -> sess.mu lock order).
 func (r *networkRun) evictIdleOutboundLocked(skipID string) *muxSession {
-	var victimID string
-	var victim *muxSession
-	for id, s := range r.outboundMux {
-		if id == skipID || s == nil {
-			continue
+	var tried map[*muxSession]struct{}
+	for {
+		var victimID string
+		var victim *muxSession
+		for id, s := range r.outboundMux {
+			if id == skipID || s == nil {
+				continue
+			}
+			if tried != nil {
+				if _, skip := tried[s]; skip {
+					continue
+				}
+			}
+			if !s.IsIdle() {
+				continue
+			}
+			if victim == nil || s.lastStreamActivityNano.Load() < victim.lastStreamActivityNano.Load() {
+				victimID = id
+				victim = s
+			}
 		}
-		if !s.IsIdle() {
-			continue
+		if victim == nil {
+			return nil
 		}
-		if victim == nil || s.lastStreamActivityNano.Load() < victim.lastStreamActivityNano.Load() {
-			victimID = id
-			victim = s
+		if victim.TryReserveEvict() {
+			delete(r.outboundMux, victimID)
+			if r.outboundMuxTotal > 0 {
+				r.outboundMuxTotal--
+			}
+			return victim
 		}
+		if tried == nil {
+			tried = make(map[*muxSession]struct{}, 4)
+		}
+		tried[victim] = struct{}{}
 	}
-	if victim != nil {
-		delete(r.outboundMux, victimID)
-		if r.outboundMuxTotal > 0 {
-			r.outboundMuxTotal--
-		}
-	}
-	return victim
 }
 
 // closeInboundMux synchronously removes and closes every inbound mux session
@@ -421,11 +460,18 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 		refuseMuxConn(conn, muxGoAwayUnavailable)
 		return
 	}
+	maxInbound := h.maxInboundMuxLimitLocked()
 	r.muxMu.Lock()
-	if r.muxClosed || r.inboundMuxTotal >= maxInboundMuxTotal {
+	if r.muxClosed {
 		r.muxMu.Unlock()
 		h.mu.unlockQuiet()
 		refuseMuxConn(conn, muxGoAwayUnavailable)
+		return
+	}
+	if r.inboundMuxTotal >= maxInbound {
+		r.muxMu.Unlock()
+		h.mu.unlockQuiet()
+		refuseMuxConn(conn, muxGoAwayBusy)
 		return
 	}
 	// Admitted: atomically hand off from h.connections to r.inboundMux[id].
@@ -736,6 +782,7 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 // peer negotiated HTTP/1.1 (with legacyConn non-nil for the first live waiter).
 func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID string, grant outgoingGrant, globalEpoch, peerEpoch uint64, unsupportedTTL time.Duration) (sess *muxSession, legacyConn *tls.Conn, canRedial bool, err error) {
 	now := time.Now()
+	maxOutbound := h.maxOutboundMuxLimit()
 	var staleToClose *muxSession
 	var drainingToMark *muxSession
 	var flight *muxDialFlight
@@ -778,12 +825,15 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 		flight.waiters++
 	} else {
 		// Enforce aggregate outbound session bound before launching a new dial.
-		if r.outboundMuxTotal >= maxOutboundMuxTotal {
+		if r.outboundMuxTotal >= maxOutbound {
 			evicted := r.evictIdleOutboundLocked(instanceID)
 			if evicted == nil {
-				// All 128 outbound sessions have live streams: do not drop any
+				// All outbound sessions have live streams: do not drop any
 				// live session; fall back to an isolated HTTP/1.1 dial instead.
 				r.muxMu.Unlock()
+				if drainingToMark != nil {
+					drainingToMark.MarkDraining()
+				}
 				if staleToClose != nil {
 					_ = staleToClose.Close()
 				}
@@ -936,6 +986,7 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[flight.id]
 	valid := exists && bytes.Equal(current.SPKI, flight.spki) && current.PeerID == flight.peerID && h.run == r && h.state == "online"
+	maxOutbound := h.maxOutboundMuxLimitLocked()
 	r.muxMu.Lock()
 	valid = valid && !r.muxClosed && r.muxEpoch == flight.globalEpoch && r.muxPeerEpoch[flight.id] == flight.peerEpoch && r.outboundMuxDialing[flight.id] == flight
 	if !valid {
@@ -945,7 +996,7 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 		resErr = ErrOffline
 		return
 	}
-	if r.outboundMuxTotal >= maxOutboundMuxTotal {
+	if r.outboundMuxTotal >= maxOutbound {
 		evictedSess = r.evictIdleOutboundLocked(flight.id)
 		if evictedSess == nil {
 			r.muxMu.Unlock()
@@ -1080,9 +1131,32 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
 		}
 
+		// Server inbound mux session cap (GoAway(Busy)): remove/close the refused
+		// mux session and fall back once to isolated HTTP/1.1 CONNECT /v1/rpc.
+		if errors.Is(openErr, errMuxSessionBusy) {
+			r.removeOutboundMux(instanceID, sess)
+			_ = sess.Close()
+			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+		}
+
 		// Explicit server ingress/host unavailable or stream-level RST(0) on a live
 		// healthy session: fail ONLY this stream without destroying live siblings.
 		if errors.Is(openErr, errMuxStreamUnavail) || errors.Is(openErr, errMuxStreamReset) {
+			return nil, errors.New("peer did not open the RPC connection or is offline")
+		}
+
+		// Local idle-capacity eviction raced with OpenStream: retry mux once, and
+		// if evicted again under local capacity pressure, fall back to HTTP/1.1.
+		if errors.Is(openErr, errMuxEvicted) {
+			r.removeOutboundMux(instanceID, sess)
+			_ = sess.Close()
+			if !redialed && ctx.Err() == nil {
+				redialed = true
+				continue
+			}
+			if ctx.Err() == nil {
+				return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+			}
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
 
@@ -1109,7 +1183,7 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			closeNow := false
 			r.muxMu.Lock()
 			if r.outboundMux[instanceID] == sess {
-				if sess.IsIdle() {
+				if sess.TryReserveEvict() {
 					delete(r.outboundMux, instanceID)
 					if r.outboundMuxTotal > 0 {
 						r.outboundMuxTotal--
