@@ -9,6 +9,7 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 OUT=${OUT:-$ROOT/build/mobile/ios}
 IOS_MIN=$(python3 "$ROOT/scripts/release/mobile.py" minimum ios) # the one declared minimum
+MOBILE_TAGS=$(python3 "$ROOT/scripts/release/mobile.py" tags)
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
@@ -18,9 +19,10 @@ archive() { # sdk clang-target slice
   cc=$(xcrun --sdk "$sdk" -f clang)
   mkdir -p "$OUT/$slice"
   echo "== Go c-archive $slice ($target)"
+  # Omit -s so Mach-O static .a symbol tables remain linkable; -w strips DWARF.
   (cd "$ROOT" && GOOS=ios GOARCH=arm64 CGO_ENABLED=1 CC="$cc" \
     CGO_CFLAGS="-isysroot $sysroot -target $target -O2" CGO_LDFLAGS="-isysroot $sysroot -target $target" \
-    go build -buildmode=c-archive -trimpath -o "$OUT/$slice/libnolimesh.a" ./bindings/c)
+    go build -buildmode=c-archive -trimpath -tags "$MOBILE_TAGS" -ldflags="-w" -o "$OUT/$slice/libnolimesh.a" ./bindings/c)
   # cgo's generated header is not the contract; the published header is.
   rm -f "$OUT/$slice/libnolimesh.h"
 }

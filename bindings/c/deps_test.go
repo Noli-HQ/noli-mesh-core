@@ -66,6 +66,97 @@ func TestMobileDependencyGraphExcludesSSHAndDesktop(t *testing.T) {
 	}
 }
 
+func mobileReleaseTags(t *testing.T) string {
+	t.Helper()
+	candidates := []string{"python3", "python"}
+	if runtime.GOOS == "windows" {
+		candidates = []string{"python", "python3"}
+	}
+	var python string
+	for _, name := range candidates {
+		if path, err := exec.LookPath(name); err == nil {
+			python = path
+			break
+		}
+	}
+	if python == "" {
+		if os.Getenv("CI") != "" {
+			t.Fatal("python interpreter unavailable in CI")
+		}
+		t.Skip("python interpreter unavailable")
+	}
+	cmd := exec.Command(python, filepath.Join("..", "..", "scripts", "release", "mobile.py"), "tags")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("mobile.py tags failed: %v\n%s", err, out)
+	}
+	tags := strings.TrimSpace(string(out))
+	if tags == "" {
+		t.Fatal("mobile.py tags returned empty output")
+	}
+	return tags
+}
+
+// TestMobileTaggedDependencyGraphExcludesSlimmedFeatures verifies that the
+// single-source MOBILE_TAGS list drops ACME, portmapper, web client, proxyproto,
+// logtail/netlog, oauthkey and syspolicy while keeping tsnet and mesh building.
+func TestMobileTaggedDependencyGraphExcludesSlimmedFeatures(t *testing.T) {
+	tags := mobileReleaseTags(t)
+	// Exact-match exclusions (magicsock/netcheck still import portmappertype).
+	forbiddenExact := []string{
+		"tailscale.com/net/portmapper",
+	}
+	forbiddenSubtrees := []string{
+		"tailscale.com/feature/acme",
+		"tailscale.com/tempfork/acme",
+		"tailscale.com/feature/portmapper",
+		"github.com/huin/goupnp",
+		"tailscale.com/client/web",
+		"github.com/tailscale/web-client-prebuilt",
+		"github.com/pires/go-proxyproto",
+		"github.com/creachadair/msync/trigger",
+		"tailscale.com/feature/netlog",
+		"tailscale.com/feature/oauthkey",
+		"tailscale.com/feature/syspolicy",
+	}
+	for _, goos := range []string{"ios", "android"} {
+		t.Run(goos, func(t *testing.T) {
+			list := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "list", "-tags", tags, "-deps", ".")
+			list.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=arm64", "CGO_ENABLED=1")
+			output, err := list.Output()
+			if err != nil {
+				t.Fatalf("go list -tags %s failed: %v", tags, err)
+			}
+			deps := strings.Fields(string(output))
+			present := map[string]bool{}
+			for _, dep := range deps {
+				present[dep] = true
+			}
+			for _, dep := range forbiddenExact {
+				if present[dep] {
+					t.Errorf("%s tagged mobile ABI depends on %s", goos, dep)
+				}
+			}
+			for _, dep := range forbiddenSubtrees {
+				if present[dep] || hasPrefixIn(deps, dep+"/") {
+					t.Errorf("%s tagged mobile ABI depends on %s", goos, dep)
+				}
+			}
+			for _, dep := range []string{"github.com/Noli-HQ/noli-mesh-core/mesh", "tailscale.com/tsnet"} {
+				if !present[dep] {
+					t.Fatalf("%s tagged graph lacks %s", goos, dep)
+				}
+			}
+			t.Logf("%s/arm64 (MOBILE_TAGS): %d packages", goos, len(deps))
+			build := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), "build", "-tags", tags, "../../mesh", "../../internal/fdbridge")
+			build.Env = append(os.Environ(), "GOOS="+goos, "GOARCH=arm64", "CGO_ENABLED=0")
+			if output, err := build.CombinedOutput(); err != nil {
+				t.Fatalf("mesh does not build for %s with MOBILE_TAGS: %v\n%s", goos, err, output)
+			}
+		})
+	}
+}
+
 func hasPrefixIn(values []string, prefix string) bool {
 	for _, value := range values {
 		if strings.HasPrefix(value, prefix) {

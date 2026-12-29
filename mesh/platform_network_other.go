@@ -8,7 +8,7 @@ package mesh
 // network now (iOS calls it from NWPathMonitor).
 //
 // The pinned Darwin override netmon.UpdateLastKnownDefaultRouteInterface
-// (defaultroute_darwin.go) is deliberately not used: in v1.102.5 it ignores
+// (defaultroute_darwin.go) is deliberately not used: in v1.106.8 it ignores
 // "", so a lost default route can never clear an earlier override, and
 // OSDefaultRoute keeps reporting that interface while it is still up with an
 // address. It exists for Network Extensions, whose routing table shows the

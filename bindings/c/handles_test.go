@@ -9,7 +9,58 @@ import (
 	"time"
 
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
+	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 )
+
+func TestInitDisablesCachedNetmap(t *testing.T) {
+	if envknob.BoolDefaultTrue("TS_USE_CACHED_NETMAP") {
+		t.Fatal("bindings/c init did not disable TS_USE_CACHED_NETMAP")
+	}
+}
+
+func TestOpenLogsDirEnvFollowsLogTailFeature(t *testing.T) {
+	prevLogs, hadPrevLogs := os.LookupEnv("TS_LOGS_DIR")
+	prevTmp, hadPrevTmp := os.LookupEnv("TMPDIR")
+	handles.mu.Lock()
+	prevTmpConfigured := handles.tmpDirConfigured
+	handles.mu.Unlock()
+	t.Cleanup(func() {
+		if hadPrevLogs {
+			_ = os.Setenv("TS_LOGS_DIR", prevLogs)
+		} else {
+			_ = os.Unsetenv("TS_LOGS_DIR")
+		}
+		if hadPrevTmp {
+			_ = os.Setenv("TMPDIR", prevTmp)
+		} else {
+			_ = os.Unsetenv("TMPDIR")
+		}
+		handles.mu.Lock()
+		handles.tmpDirConfigured = prevTmpConfigured
+		handles.mu.Unlock()
+	})
+	if err := os.Unsetenv("TS_LOGS_DIR"); err != nil {
+		t.Fatal(err)
+	}
+
+	dir := filepath.Join(scratchDir(t), "state")
+	handle, err := handles.open(dir, "Phone", newMemoryProtector())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handles.close(handle)
+
+	got, set := os.LookupEnv("TS_LOGS_DIR")
+	if buildfeatures.HasLogTail {
+		want := logsDir(dir)
+		if !set || got != want {
+			t.Fatalf("TS_LOGS_DIR = %q (set=%v), want %q when HasLogTail is true", got, set, want)
+		}
+	} else if set {
+		t.Fatalf("TS_LOGS_DIR unexpectedly set to %q when ts_omit_logtail is active", got)
+	}
+}
 
 func scratchDir(t *testing.T) string {
 	t.Helper()

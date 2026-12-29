@@ -15,6 +15,7 @@ OUT=${OUT:-$ROOT/build/mobile/android}
 : "${NDK_VERSION:=30.0.16248370}"
 : "${ANDROID_NDK:=$ANDROID_HOME/ndk/$NDK_VERSION}"
 ANDROID_API=$(python3 "$ROOT/scripts/release/mobile.py" minimum android) # the one declared minimum
+MOBILE_TAGS=$(python3 "$ROOT/scripts/release/mobile.py" tags)
 host=$(uname -s | tr '[:upper:]' '[:lower:]')-x86_64 # the NDK ships universal binaries here on Apple silicon
 NDK_BIN="$ANDROID_NDK/toolchains/llvm/prebuilt/$host/bin"
 [ -x "$NDK_BIN/llvm-readelf" ] || { echo "Android NDK not found at $ANDROID_NDK"; exit 2; }
@@ -30,7 +31,7 @@ for spec in arm64-v8a:arm64:aarch64 x86_64:amd64:x86_64; do
   mkdir -p "$OUT/jniLibs/$abi"
   echo "== Go c-shared $abi"
   (cd "$ROOT" && GOOS=android GOARCH="$goarch" CGO_ENABLED=1 CC="$NDK_BIN/${triple}-linux-android${ANDROID_API}-clang" \
-    go build -buildmode=c-shared -trimpath \
+    go build -buildmode=c-shared -trimpath -tags "$MOBILE_TAGS" \
     -ldflags="-s -w '-extldflags=-Wl,-z,max-page-size=16384 -Wl,--version-script=$OUT/exports.map'" \
     -o "$OUT/jniLibs/$abi/libnolimesh.so" ./bindings/c)
   rm -f "$OUT/jniLibs/$abi/libnolimesh.h"

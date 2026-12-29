@@ -29,18 +29,14 @@ TARGETS = {"darwin-arm64": ("darwin", "arm64"), "darwin-amd64": ("darwin", "amd6
 # The build can't run them; it checks the embedded version and the PE header
 # instead, and the registry smoke runs each published helper on its own Windows runner.
 CROSS_HOSTS = {"windows-amd64": ("linux", "amd64"), "windows-arm64": ("linux", "amd64")}
-# Minimum macOS of each darwin helper: the oldest release its Go toolchain supports.
+# Minimum macOS of each darwin helper: the oldest release Go 1.27 supports.
 # cgo links with clang, whose default is the build host's own macOS,
 # so the build sets MACOSX_DEPLOYMENT_TARGET and the build,
 # publisher and smoke all re-read LC_BUILD_VERSION. Go 1.27 requires macOS 13
-# (go.dev/doc/go1.27#darwin). Intel Macs such as the 2015 MacBook Pro stop at
-# macOS 12, and Go 1.26 is the last release line that supports it, so
-# darwin-amd64 builds with exactly GO_FLOOR's toolchain. Go 1.26 receives security
-# fixes until Go 1.28 ships (February 2027); raising this minimum then is a
-# deliberate release decision.
-MACOS_MINIMUM = {"darwin-arm64": "13.0", "darwin-amd64": "12.0"}
-GO_FLOOR = {"darwin-amd64": "go1.26.9"}
-FLOOR_MODFILE = "build/go-floor/go.mod"
+# (go.dev/doc/go1.27#darwin) on both Apple Silicon and Intel Macs.
+MACOS_MINIMUM = {"darwin-arm64": "13.0", "darwin-amd64": "13.0"}
+DESKTOP_TAGS = mobile.COMMON_OMIT_TAGS
+DESKTOP_TAG_ARG = ",".join(DESKTOP_TAGS)
 MACHO_CPU = {"arm64": 0x0100000C, "amd64": 0x01000007}
 MACHO_EXECUTE = 2
 PLATFORM_MACOS = 1
@@ -356,22 +352,6 @@ def write_outputs(destination, outputs):
             staged_path.unlink(missing_ok=True)
 
 
-def floor_modfile(target):
-    """Writes FLOOR_MODFILE for a GO_FLOOR target and returns its absolute path.
-    It is go.mod with only the go directive lowered to the floor toolchain, plus
-    go.sum unchanged: the same requirements and checksums, so the toolchain that
-    predates go.mod's directive builds the identical dependency graph."""
-    language = GO_FLOOR[target][2:]
-    lowered, count = re.subn(r"^go [0-9]+\.[0-9]+(?:\.[0-9]+)?$", "go " + language,
-                             (ROOT / "go.mod").read_text(encoding="utf-8"), flags=re.M)
-    if count != 1:
-        raise ReleaseError("go.mod must declare exactly one go directive")
-    path = ROOT / FLOOR_MODFILE
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_outputs(path.parent, [("go.mod", lowered.encode("utf-8")), ("go.sum", (ROOT / "go.sum").read_bytes())])
-    return path
-
-
 def macos_executable_minimum(data, goarch):
     """LC_BUILD_VERSION's minimum macOS ("major.minor") of a 64-bit macOS
     executable for goarch, or None for any other bytes."""
@@ -416,13 +396,11 @@ def windows_executable_minimum(data, goarch):
 
 
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "modfile" and sys.argv[2] in GO_FLOOR:
-        # Verification jobs pass it as GOFLAGS=-modfile=<absolute path>, which
-        # test subprocesses running go from other directories inherit.
-        print(floor_modfile(sys.argv[2]))
+    if len(sys.argv) == 2 and sys.argv[1] == "tags":
+        print(DESKTOP_TAG_ARG)
         return
     if len(sys.argv) != 2 or sys.argv[1] not in TARGETS:
-        raise ReleaseError("Usage: build.py {" + "|".join(TARGETS) + "} | build.py modfile {" + "|".join(GO_FLOOR) + "}")
+        raise ReleaseError("Usage: build.py {" + "|".join(TARGETS) + "} | build.py tags")
     target = sys.argv[1]
     goos, goarch = TARGETS[target]
     host = CROSS_HOSTS.get(target, (goos, goarch))
@@ -437,10 +415,7 @@ def main():
     if target in MACOS_MINIMUM:
         go_environment["MACOSX_DEPLOYMENT_TARGET"] = MACOS_MINIMUM[target]
     module_flags = ["-mod=readonly"]
-    if target in GO_FLOOR:
-        go_environment["GOTOOLCHAIN"] = "local"
-        floor_modfile(target)
-        module_flags.append("-modfile=" + FLOOR_MODFILE)
+    tag_flags = ["-tags", DESKTOP_TAG_ARG]
     keys = ["GOOS", "GOARCH", "GOHOSTOS", "GOHOSTARCH", "GOVERSION", "GOROOT", "CGO_ENABLED", "CC",
             "CGO_CFLAGS", "CGO_CPPFLAGS", "CGO_CXXFLAGS", "CGO_LDFLAGS", "GOFLAGS", "GOEXPERIMENT", "GOAMD64", "GOARM64"]
     environment = json.loads(run(["go", "env", "-json"] + keys, env=go_environment))
@@ -449,12 +424,10 @@ def main():
         raise ReleaseError("Go target and host must match the release target and runner")
     if target in CROSS_HOSTS and environment["CGO_ENABLED"] != "0":
         raise ReleaseError("Cross-compiled helpers must build without cgo")
-    if target in GO_FLOOR and environment["GOVERSION"] != GO_FLOOR[target]:
-        raise ReleaseError("Target requires exactly the " + GO_FLOOR[target] + " toolchain")
     if environment["CGO_ENABLED"] not in ("0", "1"):
         raise ReleaseError("Invalid cgo build setting")
     version = tag[1:]
-    flags = module_flags + ["-trimpath", "-buildvcs=false", "-ldflags", "-X main.version=" + version]
+    flags = module_flags + tag_flags + ["-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version=" + version]
     with tempfile.TemporaryDirectory(prefix="noli-mesh-release-") as temporary:
         executable = Path(temporary) / executable_name(target)
         run(["go", "build"] + flags + ["-o", str(executable), "./cmd/noli-mesh"], env=go_environment)
@@ -471,9 +444,10 @@ def main():
         if toolchain != environment["GOVERSION"]:
             raise ReleaseError("Binary toolchain differs from selected Go toolchain")
         if any(settings.get(key) != value for key, value in
-               [("GOOS", goos), ("GOARCH", goarch), ("CGO_ENABLED", environment["CGO_ENABLED"]), ("-trimpath", "true")]):
+               [("GOOS", goos), ("GOARCH", goarch), ("CGO_ENABLED", environment["CGO_ENABLED"]),
+                ("-trimpath", "true"), ("-tags", DESKTOP_TAG_ARG)]):
             raise ReleaseError("Binary build settings differ from requested release build")
-        packages = list(objects(run(["go", "list"] + module_flags + ["-deps", "-json", "./cmd/noli-mesh"], env=go_environment)))
+        packages = list(objects(run(["go", "list"] + module_flags + tag_flags + ["-deps", "-json", "./cmd/noli-mesh"], env=go_environment)))
         main_modules = [m for m in binary_modules if m["kind"] == "mod"]
         main_paths = {p["Module"]["Path"] for p in packages if p.get("Module", {}).get("Main")}
         if len(main_modules) != 1 or main_paths != {main_modules[0]["path"]}:
