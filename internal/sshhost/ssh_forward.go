@@ -11,6 +11,18 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// copyForwardOutbound copies forwarded bytes into an SSH channel in
+// sshChannelDataChunkSize (32,720 B) chunks. Wrapping src in struct{ io.Reader }
+// hides *net.TCPConn's io.WriterTo so io.CopyBuffer uses our 32,720 B buffer
+// instead of genericWriteTo's 32,768 B buffer (which would emit 48 B runts).
+func copyForwardOutbound(dst io.Writer, src io.Reader) (int64, error) {
+	return io.CopyBuffer(
+		chunkedWriter{w: dst, maxChunk: sshChannelDataChunkSize},
+		struct{ io.Reader }{src},
+		make([]byte, sshChannelDataChunkSize),
+	)
+}
+
 func serveSSHForward(ctx context.Context, incoming ssh.NewChannel) {
 	var network, address string
 	switch incoming.ChannelType() {
@@ -89,7 +101,7 @@ func serveSSHForward(ctx context.Context, incoming ssh.NewChannel) {
 	}()
 	copied := make(chan struct{}, 1)
 	go func() {
-		io.Copy(channel, conn)
+		copyForwardOutbound(channel, conn)
 		channel.CloseWrite()
 		copied <- struct{}{}
 	}()

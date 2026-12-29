@@ -147,7 +147,11 @@ func serveSSHSession(ctx context.Context, incoming ssh.NewChannel) {
 				if !started && terminal == nil && ssh.Unmarshal(request.Payload, &value) == nil && value.Name == "sftp" {
 					home, homeErr := sshHome()
 					if homeErr == nil {
-						subsystem, err = sftp.NewServer(sftpStream(channel), sftp.WithServerWorkingDirectory(home))
+						subsystem, err = sftp.NewServer(
+							sftpStream(channel),
+							sftp.WithServerWorkingDirectory(home),
+							sftp.WithMaxTxPacket(sftpMaxTxPacket),
+						)
 						if err == nil {
 							finished := make(chan error, 1)
 							done = finished
