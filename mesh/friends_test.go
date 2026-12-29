@@ -3,7 +3,11 @@
 package mesh
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -570,4 +574,166 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 	if pending != 0 {
 		t.Fatalf("leaked %d pending MTU reservations", pending)
 	}
+}
+
+type funcFriendsHost struct {
+	testHost
+	dial func(context.Context) (net.Conn, error)
+}
+
+func (h *funcFriendsHost) DialFriendsIngress(ctx context.Context) (net.Conn, error) {
+	return h.dial(ctx)
+}
+
+func TestAcceptFriendsGracefulCloseNotifyAndStalledFallback(t *testing.T) {
+	cert := testSelfSignedTLSCert(t)
+
+	t.Run("close_delimited_http_response_sends_close_notify", func(t *testing.T) {
+		body := bytes.Repeat([]byte("friends-close-delimited-payload\n"), 256)
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		})
+
+		ingressErr := make(chan error, 1)
+		host := &funcFriendsHost{
+			dial: func(context.Context) (net.Conn, error) {
+				a, b := net.Pipe()
+				go func() {
+					defer b.Close()
+					br := bufio.NewReader(b)
+					line, err := br.ReadBytes('\n')
+					if err != nil {
+						ingressErr <- err
+						return
+					}
+					var preface struct {
+						Address string `json:"address"`
+					}
+					if err := json.Unmarshal(line, &preface); err != nil {
+						ingressErr <- err
+						return
+					}
+					if preface.Address == "" {
+						ingressErr <- errors.New("missing friends preface address")
+						return
+					}
+					req, err := http.ReadRequest(br)
+					if err != nil {
+						ingressErr <- err
+						return
+					}
+					_ = req.Body.Close()
+					// Write a close-delimited HTTP/1.1 response (no Content-Length,
+					// no Transfer-Encoding) and close the ingress conn.
+					resp := append([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"), body...)
+					_, err = b.Write(resp)
+					ingressErr <- err
+				}()
+				return a, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			acceptFriends(ctx, tlsLn, host)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = tlsLn.Close()
+			select {
+			case <-acceptDone:
+			case <-time.After(5 * time.Second):
+				t.Error("acceptFriends did not exit on cleanup")
+			}
+		})
+
+		rawCli, err := net.Dial("tcp", rawLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
+		cliTLS := tls.Client(strictCli, &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		defer cliTLS.Close()
+		if err := cliTLS.Handshake(); err != nil {
+			t.Fatalf("strict client TLS handshake: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://friends.invalid/join", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := req.Write(cliTLS); err != nil {
+			t.Fatalf("write HTTP request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(cliTLS), req)
+		if err != nil {
+			t.Fatalf("http.ReadResponse: %v", err)
+		}
+		got, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatalf("strict TLS client failed reading close-delimited Friends response: %v", err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("Friends response length = %d, want %d", len(got), len(body))
+		}
+		select {
+		case err := <-ingressErr:
+			if err != nil {
+				t.Fatalf("friends ingress error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for friends ingress completion")
+		}
+	})
+
+	t.Run("stalled_friends_client_falls_back_within_grace_timeout", func(t *testing.T) {
+		cliTLS, _, wrapped := handshakedLoopbackTLS(t, cert)
+		wrapped.arm()
+
+		localA, localB := net.Pipe()
+		_ = localB.Close()
+
+		start := time.Now()
+		bridgeFriends(context.Background(), cliTLS, localA, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("bridgeFriends stalled on close_notify: %v", elapsed)
+		}
+		if !wrapped.closed.Load() {
+			t.Fatal("stalled friends TLS transport was not closed")
+		}
+	})
+
+	t.Run("canceled_context_forces_close_without_close_notify", func(t *testing.T) {
+		cliTLS, _, wrapped := handshakedLoopbackTLS(t, cert)
+		wrapped.arm()
+
+		localA, localB := net.Pipe()
+		_ = localB.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		start := time.Now()
+		bridgeFriends(ctx, cliTLS, localA, time.Second)
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("bridgeFriends with canceled ctx stalled: %v", elapsed)
+		}
+		if !wrapped.closed.Load() {
+			t.Fatal("friends TLS transport was not closed on cancel")
+		}
+		if got := wrapped.writeCallsAfterArm.Load(); got != 0 {
+			t.Fatalf("canceled bridgeFriends attempted %d close_notify writes, want 0", got)
+		}
+	})
 }

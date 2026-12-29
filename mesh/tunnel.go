@@ -48,7 +48,7 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	h.mu.Lock()
 	current, exists := h.disk.Incoming[id]
@@ -311,7 +311,7 @@ type tunnelConn struct {
 }
 
 func (c *tunnelConn) Close() error {
-	err := c.Conn.Close()
+	err := forceCloseConn(c.Conn)
 	c.Node.mu.Lock()
 	delete(c.Node.connections, c.raw)
 	delete(c.Node.outbound[c.id], c.raw)
@@ -347,7 +347,7 @@ func (h *Node) revoke(id string) error {
 	}
 	changed = true
 	for conn := range h.inbound[id] {
-		conn.Close()
+		_ = forceCloseConn(conn)
 	}
 	if h.run != nil {
 		h.run.closeInboundMux(id)
@@ -355,7 +355,7 @@ func (h *Node) revoke(id string) error {
 	for _, p := range h.pairs {
 		if p.view.Direction == "incoming" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
-			p.conn.Close()
+			_ = forceCloseConn(p.conn)
 		}
 	}
 	return err
@@ -403,7 +403,7 @@ func (h *Node) setRole(id, role string) error {
 	}
 	changed = true
 	for conn := range h.inbound[id] {
-		conn.Close()
+		_ = forceCloseConn(conn)
 	}
 	if h.run != nil {
 		h.run.closeInboundMux(id)
@@ -433,7 +433,7 @@ func (h *Node) forget(id string) error {
 	}
 	changed = true
 	for conn := range h.outbound[id] {
-		conn.Close()
+		_ = forceCloseConn(conn)
 	}
 	delete(h.outbound, id)
 	if h.run != nil {
@@ -442,7 +442,7 @@ func (h *Node) forget(id string) error {
 	for _, p := range h.pairs {
 		if p.view.Direction == "outgoing" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
-			p.conn.Close()
+			_ = forceCloseConn(p.conn)
 		}
 	}
 	return err

@@ -2,7 +2,6 @@ package mesh
 
 import (
 	"context"
-	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -338,15 +337,6 @@ type muxStream struct {
 	sendQueue          []*[]byte
 	finPending         bool
 	writeCancelled     bool
-}
-
-func rawUnderlyingConn(c net.Conn) net.Conn {
-	if tc, ok := c.(*tls.Conn); ok {
-		if raw := tc.NetConn(); raw != nil {
-			return raw
-		}
-	}
-	return c
 }
 
 func newMuxSession(conn net.Conn, isClient bool, cfg muxConfig) *muxSession {
