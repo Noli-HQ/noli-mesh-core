@@ -87,15 +87,17 @@ type diskState struct {
 // the same document and tsnet's private state are sealed under a platform-
 // wrapped data key, and no plaintext copy is written.
 type stateStore struct {
-	dir          string
-	lock         *os.File
-	syncFile     func(*os.File) error // nil uses File.Sync; overridden only by persistence tests.
-	protector    KeyProtector         // nil: desktop plaintext files.
-	key          *dataKey             // current generation when protector is set.
-	loadedDigest [sha256.Size]byte    // SHA-256 of raw pre-decodeState JSON loaded or initialized on open.
-	hasDigest    bool
-	syncedOnLoad bool
-	migrated     bool
+	dir              string
+	lock             *os.File
+	syncFile         func(*os.File) error // nil uses File.Sync; overridden only by persistence tests.
+	protector        KeyProtector         // nil: desktop plaintext files.
+	key              *dataKey             // current generation when protector is set.
+	loadedDigest     [sha256.Size]byte    // SHA-256 of raw pre-decodeState JSON loaded or initialized on open.
+	hasDigest        bool
+	durableDigest    [sha256.Size]byte // SHA-256 of the last durably persisted and dir-synced state JSON.
+	hasDurableDigest bool
+	syncedOnLoad     bool
+	migrated         bool
 }
 
 // A successful rename commits the visible state even if directory sync fails.
@@ -358,6 +360,28 @@ func (s *stateStore) clearTailscale() error {
 
 func (s *stateStore) save(state diskState) error { return s.commit(state, s.key) }
 
+// saveIfChanged persists state only when its serialized JSON differs from the
+// last durably committed document (or when prior durability is uncertain).
+// Key rotation always uses rotate(), never saveIfChanged().
+func (s *stateStore) saveIfChanged(state diskState) (bool, error) {
+	if s.lock == nil {
+		return false, ErrClosed
+	}
+	plain, err := marshalState(state)
+	if err != nil {
+		return false, err
+	}
+	defer clear(plain)
+	digest := sha256.Sum256(plain)
+	if s.hasDurableDigest && digest == s.durableDigest {
+		return false, nil
+	}
+	if err := s.commitMarshaled(plain, s.key); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // newKey prepares the next key generation for a reset. Desktop stores have
 // none. The platform key exists from here on, but nothing uses it until
 // rotate commits; Open prunes it if the reset never commits.
@@ -426,8 +450,13 @@ func (s *stateStore) finalizeOpen(state diskState, forceSave bool) error {
 	hasStray := s.protector != nil && strayKeys > 0
 	if !changed && !hasStray {
 		if !s.syncedOnLoad {
-			return s.syncDirDurable()
+			if err := s.syncDirDurable(); err != nil {
+				return err
+			}
+			s.syncedOnLoad = true
 		}
+		s.durableDigest = s.loadedDigest
+		s.hasDurableDigest = true
 		return nil
 	}
 	// Durability-before-prune barrier: even when state is unchanged, stray
@@ -470,6 +499,7 @@ func (s *stateStore) commitMarshaled(plain []byte, key *dataKey) error {
 	if s.lock == nil {
 		return ErrClosed
 	}
+	digest := sha256.Sum256(plain)
 	name := "state.json"
 	data := plain
 	if s.protector != nil {
@@ -477,10 +507,17 @@ func (s *stateStore) commitMarshaled(plain []byte, key *dataKey) error {
 		var err error
 		data, err = key.seal(purposeState, plain)
 		if err != nil {
+			s.hasDurableDigest = false
 			return &stateSaveError{cause: err}
 		}
 	}
-	return writePrivateFile(s.dir, name, data, s.sync)
+	if err := writePrivateFile(s.dir, name, data, s.sync); err != nil {
+		s.hasDurableDigest = false
+		return err
+	}
+	s.durableDigest = digest
+	s.hasDurableDigest = true
+	return nil
 }
 
 // writePrivateFile atomically replaces dir/name with a mode 0600 file.

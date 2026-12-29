@@ -112,7 +112,10 @@ func TestDiscoveryIPv4WarningLifecycle(t *testing.T) {
 	}
 
 	// A real failed save takes priority, and a later clean discovery must not
-	// clear that error along with the IPv4 warning.
+	// clear that error along with the IPv4 warning. Because unchanged discovery
+	// passes skip redundant state writes, add a peer so the pass has a genuine
+	// state delta to persist.
+	extra := startNode(t, network, "real-server-2", "", "")
 	backend.withoutIPv4 = missing
 	h.mu.Lock()
 	h.store.syncFile = persistenceSyncFault(false)
@@ -121,6 +124,7 @@ func TestDiscoveryIPv4WarningLifecycle(t *testing.T) {
 	h.mu.Lock()
 	h.store.syncFile = nil
 	h.mu.Unlock()
+	extra.close()
 	assertPersistenceError(t, err, false)
 	assertPersistenceStatus := func() {
 		t.Helper()

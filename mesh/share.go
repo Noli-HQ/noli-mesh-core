@@ -120,31 +120,25 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
-	peers, err := r.backend.peers(ctx)
-	if err != nil {
+	peer, ok, err := r.backend.sameTailnetPeer(ctx, target.PeerID)
+	if err != nil || !ok {
 		return nil, ErrOffline
 	}
-	for _, peer := range peers {
-		if peer.ID != target.PeerID {
-			continue
-		}
-		if !peer.sameTailnet {
-			return nil, errors.New("different or unknown tailnet")
-		}
-		conn, err := h.dialAddresses(ctx, r, peer.Addresses, nil)
-		if err != nil {
-			return nil, err
-		}
-		if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
-			response, stream, err := request(conn, "CONNECT", "/v1/share", nil)
-			if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
-				conn.SetDeadline(time.Time{})
-				return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
-			}
-		}
-		conn.Close()
-		h.untrack(conn)
-		break
+	if !peer.sameTailnet {
+		return nil, errors.New("different or unknown tailnet")
 	}
+	conn, err := h.dialAddresses(ctx, r, peer.Addresses, nil)
+	if err != nil {
+		return nil, err
+	}
+	if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
+		response, stream, err := request(conn, "CONNECT", "/v1/share", nil)
+		if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
+			conn.SetDeadline(time.Time{})
+			return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
+		}
+	}
+	conn.Close()
+	h.untrack(conn)
 	return nil, ErrOffline
 }

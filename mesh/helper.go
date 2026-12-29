@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -82,12 +83,65 @@ type networkRun struct {
 	// Set under Node.mu once protected tsnet state failed to persist; the run
 	// stays unavailable until replaced.
 	storageFailed bool
-	// Under Node.mu: a count of listPairedOnline listings, and the count at each
-	// paired server's latest one, so a pass that began earlier keeps them.
-	listings     uint64
-	listedOnline map[string]uint64
 	// Under Node.mu: peer ID to the instance that advertised sharing this run.
 	sharePeers map[string]string
+	// Under Node.mu: remote peer-arrival wakeup channels for WaitServer.
+	peerWaiters  map[string]chan struct{}
+	peerNotifies bool
+	// Monotonic sequence generator for snapshots, probe dials, and removals.
+	probeSeq atomic.Uint64
+	// Under Node.mu: per-peer monotonic sequence tracking, removal tombstones,
+	// discovery caches, arrival retries, and paired recovery tracking.
+	peerSeq             map[string]uint64
+	seqEvictionFloor    uint64
+	peerRemovedSeq      map[string]uint64
+	tombstoneFloor      uint64
+	peerChangedSeq      map[string]uint64
+	changedSeqFloor     uint64
+	staleReachable      map[string]struct{}
+	negCache            map[string]negCacheEntry
+	offlineBackoff      map[string]time.Time
+	targetRetries       map[string]targetRetryEntry
+	restartFollowUps    bool
+	controlOnlinePaired map[string]bool
+	// Ordered coalescing peer-event mailbox and bounded continuation backlog for
+	// discoveryLoop (both guarded by peerEvMu).
+	peerEvMu          sync.Mutex
+	peerEvReconcile   bool
+	peerEvPending     map[string]peerEvKind
+	continuationQueue []string
+	continuationSet   map[string]struct{}
+	peerEvWake        chan struct{}
+	// Rotating cursors for targeted and full Tier-2 fairness across large tailnets (guarded by Node.discovery).
+	targetCursor    string
+	fullTier2Cursor string
+	// Count of auto-pass lock attempts (diagnostics & backoff regression tests).
+	autoPassAttempts atomic.Int64
+	// Foreground pass coordination & manual preemption (guarded by passMu).
+	passMu         sync.Mutex
+	manualWaiting  int
+	manualActive   *manualDiscoveryFlight
+	autoPassCancel context.CancelFunc
+	autoPreempted  *atomic.Bool
+	passDone       chan struct{}
+	// Coordinated bounded background fallback for !peer.Online peers (guarded by bgMu).
+	bgMu                sync.Mutex
+	bgRunning           bool
+	bgStopped           bool
+	bgPendingFull       bool
+	bgPendingManual     bool
+	bgManualWake        bool
+	bgManualSeq         uint64
+	bgProbeStaleOnFull  bool
+	bgOverflowSweep     bool
+	bgOverflowWavesLeft int
+	bgPendingTargets    map[string]struct{}
+	bgRetryTargets      map[string]struct{}
+	bgActiveCancel      context.CancelFunc
+	bgCursor            string
+	bgRetryCursor       string
+	bgPendingCursor     string
+	bgWg                sync.WaitGroup
 	// Android SetNetwork deduplication: networkMu serializes backend
 	// networkChanged() kicks outside Node.mu; notifiedGen and networkEpoch are
 	// guarded by Node.mu.
@@ -124,16 +178,30 @@ type Node struct {
 	// carried holds the peers the last discovery pass kept without finishing
 	// their probes; each is kept that way for one pass at most. Guarded by discovery.
 	carried map[string]bool
+	// undispatched tracks consecutive passes where an eligible foreground peer
+	// was not dispatched (bounded by maxUndispatchedGrace). Guarded by discovery.
+	undispatched map[string]int
 	// discoveryDeadline replaces the 8 s pass bound when set (tests). Guarded by discovery.
 	discoveryDeadline time.Duration
-	run               *networkRun
-	pairs             map[string]*pendingPair
-	connections       map[net.Conn]struct{}
-	inbound           map[string]map[net.Conn]struct{}
-	outbound          map[string]map[net.Conn]struct{}
-	contextActive     int
-	closed            bool
-	controller        bool
+	// Test overrides for discovery intervals/timeouts (0 uses production defaults).
+	discoverySweep          time.Duration
+	discoveryNegTTL         time.Duration
+	discoveryOfflineBackoff time.Duration
+	discoveryFallbackBudget time.Duration
+	discoveryProbeTimeout   time.Duration
+	discoveryRetryDelays    []time.Duration
+	discoveryLoopRetryMin   time.Duration
+	discoveryLoopRetryMax   time.Duration
+	discoveryPairedMin      time.Duration
+	discoveryPairedMax      time.Duration
+	run                     *networkRun
+	pairs                   map[string]*pendingPair
+	connections             map[net.Conn]struct{}
+	inbound                 map[string]map[net.Conn]struct{}
+	outbound                map[string]map[net.Conn]struct{}
+	contextActive           int
+	closed                  bool
+	controller              bool
 	// udpPort caches the last locally bound Tailscale UDP port in memory across
 	// Suspend/Resume (cleared on Logout). Guarded by mu.
 	udpPort uint16
@@ -385,8 +453,14 @@ func (h *Node) startRunWithReservation(backend networkBackend, interactive bool,
 	ctx, cancel := context.WithCancel(context.Background())
 	h.mu.Lock()
 	mtu := desiredTunnelMTU(h.friendsEnabled)
-	r := &networkRun{backend: backend, mtu: mtu, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1)}
+	r := &networkRun{backend: backend, mtu: mtu, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1), peerEvWake: make(chan struct{}, 1)}
 	controller := h.controller
+	if notifier, ok := backend.(peerNotifierBackend); ok {
+		r.peerNotifies = true
+		notifier.setOnPeerChange(func(ev peerChangeEvent) {
+			h.handlePeerChange(r, ev)
+		})
+	}
 	if b, ok := backend.(*tailscaleBackend); ok {
 		b.mtu = mtu
 		b.setReservation(reservation)
@@ -599,6 +673,7 @@ func offlinePeers(peers map[string]Peer, remember func(Peer) bool) map[string]Pe
 }
 func (h *Node) stopRun(r *networkRun) {
 	r.cancel()
+	r.stopBgFallback()
 	h.mu.Lock()
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
@@ -612,6 +687,7 @@ func (h *Node) stopRun(r *networkRun) {
 	if r.friendsDone != nil {
 		<-r.friendsDone
 	}
+	r.bgWg.Wait()
 }
 func (h *Node) disconnect() error {
 	h.lifecycle.Lock()
