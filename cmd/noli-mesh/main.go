@@ -13,6 +13,7 @@ var version = "0.1.0"
 
 func main() {
 	log.SetOutput(io.Discard)
+	configureRuntime()
 	if len(os.Args) == 2 && (os.Args[1] == "--version" || os.Args[1] == "version") {
 		fmt.Println("noli-mesh " + version)
 		return
