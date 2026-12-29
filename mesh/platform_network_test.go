@@ -4,6 +4,7 @@ package mesh
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"net"
 	"net/netip"
@@ -78,7 +79,8 @@ func useAppInterfaces(t *testing.T) *[]routeReport {
 
 func resetReported() {
 	reported.mu.Lock()
-	reported.known, reported.interfaces = false, nil
+	reported.known, reported.interfaces, reported.digest = false, nil, [sha256.Size]byte{}
+	reported.gen++
 	reported.mu.Unlock()
 }
 
@@ -539,4 +541,505 @@ func TestAndroidReportKeepsRealInterfaceMTUs(t *testing.T) {
 			t.Fatalf("MTU %d accepted: %v", mtu, err)
 		}
 	}
+}
+
+type hookKickBackend struct {
+	*testBackend
+	onKick func() error
+}
+
+func (b *hookKickBackend) networkChanged() error {
+	b.kicks.Add(1)
+	if b.onKick != nil {
+		return b.onKick()
+	}
+	return nil
+}
+
+func TestAndroidSetNetworkDedupAndEdgeCases(t *testing.T) {
+	t.Run("dedup_reordered_does_not_mutate_and_detects_single_field_changes", func(t *testing.T) {
+		routes := useAppInterfaces(t)
+		network := newNetwork()
+		h, err := OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+		backend := &testBackend{network: network, id: "phone"}
+		h.newBackend = func() networkBackend { return backend }
+
+		base := Network{
+			Interfaces: []NetworkInterface{
+				{Name: "rmnet0", Index: 31, MTU: 1400, Up: true, PointToPoint: true, Addrs: []netip.Prefix{
+					netip.MustParsePrefix("2001:db8::2/64"),
+					netip.MustParsePrefix("10.0.0.2/24"),
+				}},
+				{Name: "wlan0", Index: 30, MTU: 1500, Up: true, Broadcast: true, Multicast: true, Addrs: []netip.Prefix{
+					netip.MustParsePrefix("192.168.50.7/24"),
+				}},
+			},
+			DefaultInterface: "wlan0",
+			Gateway:          "192.168.50.1",
+		}
+		if err := h.SetNetwork(base); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+
+		// First report on the new run kicks once (global digest matches, run has not been kicked yet).
+		if err := h.SetNetwork(base); err != nil {
+			t.Fatal(err)
+		}
+		if backend.kicks.Load() != 1 || len(*routes) != 1 {
+			t.Fatalf("after first active report: kicks=%d routes=%d", backend.kicks.Load(), len(*routes))
+		}
+		if base.Interfaces[0].Name != "rmnet0" || base.Interfaces[0].Addrs[0].String() != "2001:db8::2/64" {
+			t.Fatal("SetNetwork mutated caller-owned non-canonical base slices")
+		}
+
+		// Permute both interface order (wlan0 before rmnet0) and rmnet0's address
+		// order (IPv4 before IPv6) relative to base: canonical digesting must
+		// deduplicate without mutating caller slices.
+		reordered := Network{
+			Interfaces: []NetworkInterface{
+				{Name: "wlan0", Index: 30, MTU: 1500, Up: true, Broadcast: true, Multicast: true, Addrs: []netip.Prefix{
+					netip.MustParsePrefix("192.168.50.7/24"),
+				}},
+				{Name: "rmnet0", Index: 31, MTU: 1400, Up: true, PointToPoint: true, Addrs: []netip.Prefix{
+					netip.MustParsePrefix("10.0.0.2/24"),
+					netip.MustParsePrefix("2001:db8::2/64"),
+				}},
+			},
+			DefaultInterface: "wlan0",
+			Gateway:          "192.168.50.1",
+		}
+		if err := h.SetNetwork(reordered); err != nil {
+			t.Fatal(err)
+		}
+		if backend.kicks.Load() != 1 || len(*routes) != 1 {
+			t.Fatalf("duplicate reordered snapshot was not deduplicated: kicks=%d routes=%d", backend.kicks.Load(), len(*routes))
+		}
+		if reordered.Interfaces[0].Name != "wlan0" || reordered.Interfaces[1].Addrs[0].String() != "10.0.0.2/24" {
+			t.Fatal("SetNetwork mutated caller-owned reordered Interfaces/Addrs slices")
+		}
+
+		// Every single-field change must NOT be deduplicated.
+		cloneBase := func() Network {
+			out := base
+			out.Interfaces = append([]NetworkInterface(nil), base.Interfaces...)
+			for i := range out.Interfaces {
+				out.Interfaces[i].Addrs = append([]netip.Prefix(nil), base.Interfaces[i].Addrs...)
+			}
+			return out
+		}
+		mutations := []struct {
+			name   string
+			mutate func(*Network)
+		}{
+			{"up_flag", func(n *Network) { n.Interfaces[1].Up = false }},
+			{"broadcast_flag", func(n *Network) { n.Interfaces[1].Broadcast = false }},
+			{"loopback_flag", func(n *Network) { n.Interfaces[1].Loopback = true }},
+			{"p2p_flag", func(n *Network) { n.Interfaces[1].PointToPoint = true }},
+			{"multicast_flag", func(n *Network) { n.Interfaces[1].Multicast = false }},
+			{"mtu", func(n *Network) { n.Interfaces[1].MTU = 1420 }},
+			{"name", func(n *Network) { n.Interfaces[0].Name = "rmnet1" }},
+			{"index", func(n *Network) { n.Interfaces[0].Index = 32 }},
+			{"gateway", func(n *Network) { n.Gateway = "192.168.50.254" }},
+			{"default_iface", func(n *Network) { n.DefaultInterface = "rmnet0" }},
+			{"host_ip_same_subnet", func(n *Network) { n.Interfaces[1].Addrs[0] = netip.MustParsePrefix("192.168.50.8/24") }},
+			{"prefix_length", func(n *Network) { n.Interfaces[1].Addrs[0] = netip.MustParsePrefix("192.168.50.7/16") }},
+			{"ipv4_mapped_ipv6", func(n *Network) {
+				n.Interfaces[1].Addrs[0] = netip.PrefixFrom(netip.AddrFrom16([16]byte{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 50, 7}), 120)
+			}},
+		}
+		expectedKicks := int32(1)
+		for _, tc := range mutations {
+			mut := cloneBase()
+			tc.mutate(&mut)
+			if err := h.SetNetwork(mut); err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			expectedKicks++
+			if got := backend.kicks.Load(); got != expectedKicks {
+				t.Fatalf("%s was falsely deduplicated: kicks=%d want=%d", tc.name, got, expectedKicks)
+			}
+			// Reset back to base for next isolated single-field test.
+			if err := h.SetNetwork(base); err != nil {
+				t.Fatal(err)
+			}
+			expectedKicks++
+		}
+	})
+
+	t.Run("overlapping_identical_reports_with_failed_first_kick", func(t *testing.T) {
+		useAppInterfaces(t)
+		network := newNetwork()
+		h, err := OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+
+		firstEntered := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var attempt atomic.Int32
+		kickErr := errors.New("injected networkChanged failure")
+		backend := &hookKickBackend{
+			testBackend: &testBackend{network: network, id: "phone"},
+			onKick: func() error {
+				if attempt.Add(1) == 1 {
+					close(firstEntered)
+					<-releaseFirst
+					return kickErr
+				}
+				return nil
+			},
+		}
+		h.newBackend = func() networkBackend { return backend }
+		snap := Network{Interfaces: []NetworkInterface{wlan("wlan0", 30, "192.168.50.7/24")}, DefaultInterface: "wlan0"}
+		if err := h.SetNetwork(snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+
+		err1 := make(chan error, 1)
+		go func() { err1 <- h.SetNetwork(snap) }()
+		<-firstEntered
+
+		err2 := make(chan error, 1)
+		go func() { err2 <- h.SetNetwork(snap) }()
+		// Ensure second call does not falsely return nil while first is in flight and about to fail.
+		select {
+		case e := <-err2:
+			t.Fatalf("overlapping call returned prematurely while first kick was in flight: %v", e)
+		case <-time.After(40 * time.Millisecond):
+		}
+		close(releaseFirst)
+		if e := <-err1; !errors.Is(e, kickErr) {
+			t.Fatalf("first call err=%v, want %v", e, kickErr)
+		}
+		if e := <-err2; e != nil {
+			t.Fatalf("second call should have retried and succeeded, got %v", e)
+		}
+		if backend.kicks.Load() != 2 {
+			t.Fatalf("kicks=%d, want 2", backend.kicks.Load())
+		}
+		// Now that second succeeded, a third identical call deduplicates.
+		if err := h.SetNetwork(snap); err != nil || backend.kicks.Load() != 2 {
+			t.Fatalf("third identical call was not deduplicated: err=%v kicks=%d", err, backend.kicks.Load())
+		}
+	})
+
+	t.Run("overlapping_A_B_A_delivers_final_A", func(t *testing.T) {
+		useAppInterfaces(t)
+		network := newNetwork()
+		h, err := OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+
+		var mu sync.Mutex
+		var seen [][]string
+		firstStarted := make(chan struct{})
+		releaseFirst := make(chan struct{})
+		var kicks atomic.Int32
+		backend := &hookKickBackend{
+			testBackend: &testBackend{network: network, id: "phone"},
+			onKick: func() error {
+				if kicks.Add(1) == 1 {
+					close(firstStarted)
+					<-releaseFirst
+				}
+				list, _ := reportedInterfaces()
+				var names []string
+				for _, in := range list {
+					names = append(names, in.Name)
+				}
+				mu.Lock()
+				seen = append(seen, names)
+				mu.Unlock()
+				return nil
+			},
+		}
+		h.newBackend = func() networkBackend { return backend }
+		snapA := Network{Interfaces: []NetworkInterface{wlan("wlan0", 30, "192.168.50.7/24")}, DefaultInterface: "wlan0"}
+		snapB := Network{Interfaces: []NetworkInterface{wlan("rmnet0", 31, "10.0.0.2/24")}, DefaultInterface: "rmnet0"}
+		if err := h.SetNetwork(snapA); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+
+		done1 := make(chan error, 1)
+		go func() { done1 <- h.SetNetwork(snapA) }()
+		<-firstStarted
+		// While first A kick is running, publish B then publish A again.
+		doneB := make(chan error, 1)
+		go func() { doneB <- h.SetNetwork(snapB) }()
+		await(t, func() bool {
+			list, _ := reportedInterfaces()
+			return len(list) == 1 && list[0].Name == "rmnet0"
+		})
+		doneA2 := make(chan error, 1)
+		go func() { doneA2 <- h.SetNetwork(snapA) }()
+		await(t, func() bool {
+			list, _ := reportedInterfaces()
+			return len(list) == 1 && list[0].Name == "wlan0"
+		})
+		close(releaseFirst)
+		if err := <-done1; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-doneB; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-doneA2; err != nil {
+			t.Fatal(err)
+		}
+		mu.Lock()
+		last := seen[len(seen)-1]
+		mu.Unlock()
+		if len(last) != 1 || last[0] != "wlan0" {
+			t.Fatalf("final observed interface after A->B->A=%v, want [wlan0]", last)
+		}
+	})
+
+	t.Run("two_node_process_wide_A_D1_B_D2_A_D1", func(t *testing.T) {
+		useAppInterfaces(t)
+		network := newNetwork()
+		nodeA, err := OpenController(filepath.Join(privateTemp(t), "a"), "node-a")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nodeA.Close)
+		nodeB, err := OpenController(filepath.Join(privateTemp(t), "b"), "node-b")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(nodeB.Close)
+		backendA := &testBackend{network: network, id: "a"}
+		backendB := &testBackend{network: network, id: "b"}
+		nodeA.newBackend = func() networkBackend { return backendA }
+		nodeB.newBackend = func() networkBackend { return backendB }
+
+		d1 := Network{Interfaces: []NetworkInterface{wlan("wlan0", 30, "192.168.50.7/24")}, DefaultInterface: "wlan0"}
+		d2 := Network{Interfaces: []NetworkInterface{wlan("rmnet0", 31, "10.0.0.2/24")}, DefaultInterface: "rmnet0"}
+		if err := nodeA.SetNetwork(d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeA.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeB.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return nodeA.Status().State == "online" && nodeB.Status().State == "online" })
+
+		if err := nodeA.SetNetwork(d1); err != nil {
+			t.Fatal(err)
+		}
+		if err := nodeB.SetNetwork(d2); err != nil {
+			t.Fatal(err)
+		}
+		// Now process-wide state is d2. Node A reporting d1 again MUST NOT be suppressed.
+		if err := nodeA.SetNetwork(d1); err != nil {
+			t.Fatal(err)
+		}
+		list, err := reportedInterfaces()
+		if err != nil || len(list) != 1 || list[0].Name != "wlan0" {
+			t.Fatalf("process-wide state stuck on d2: %v %v", list, err)
+		}
+		if backendA.kicks.Load() != 2 {
+			t.Fatalf("nodeA second d1 kick was suppressed: kicks=%d want=2", backendA.kicks.Load())
+		}
+	})
+
+	t.Run("new_run_and_resume_reset_dedup", func(t *testing.T) {
+		useAppInterfaces(t)
+		network := newNetwork()
+		h, err := OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+
+		var latest atomic.Pointer[testBackend]
+		h.newBackend = func() networkBackend {
+			b := &testBackend{network: network, id: "phone"}
+			latest.Store(b)
+			return b
+		}
+		snap := Network{Interfaces: []NetworkInterface{wlan("wlan0", 30, "192.168.50.7/24")}, DefaultInterface: "wlan0"}
+		if err := h.SetNetwork(snap); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+		if err := h.SetNetwork(snap); err != nil || latest.Load().kicks.Load() != 1 {
+			t.Fatalf("first run kick failed: err=%v kicks=%d", err, latest.Load().kicks.Load())
+		}
+		if err := h.SetNetwork(snap); err != nil || latest.Load().kicks.Load() != 1 {
+			t.Fatalf("duplicate kick not suppressed: err=%v kicks=%d", err, latest.Load().kicks.Load())
+		}
+
+		// Disconnect + Enable starts a new run: dedup resets.
+		if err := h.Disconnect(); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Enable(false); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+		if err := h.SetNetwork(snap); err != nil || latest.Load().kicks.Load() != 1 {
+			t.Fatalf("new run after Disconnect+Enable suppressed first kick: err=%v kicks=%d", err, latest.Load().kicks.Load())
+		}
+
+		// Suspend + Resume starts a new run: dedup resets.
+		if err := h.Suspend(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Resume(); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool { return h.Status().State == "online" })
+		if err := h.SetNetwork(snap); err != nil || latest.Load().kicks.Load() != 1 {
+			t.Fatalf("new run after Suspend+Resume suppressed first kick: err=%v kicks=%d", err, latest.Load().kicks.Load())
+		}
+
+		// Retained needs_login run: Resume() ALWAYS calls networkChanged() AND resets dedup.
+		h.mu.Lock()
+		old := h.run
+		h.mu.unlockQuiet()
+		h.stopRun(old)
+		signin := &signinBackend{testBackend: &testBackend{network: network, id: "phone"}}
+		h.startRun(signin, true)
+		await(t, func() bool { return h.Status().State == "needs_login" })
+		if err := h.SetNetwork(snap); err != nil || signin.kicks.Load() != 1 {
+			t.Fatalf("needs_login kick: err=%v kicks=%d", err, signin.kicks.Load())
+		}
+		if err := h.Suspend(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Resume(); err != nil || signin.kicks.Load() != 2 {
+			t.Fatalf("Resume on retained needs_login run did not force networkChanged: err=%v kicks=%d", err, signin.kicks.Load())
+		}
+		// Next SetNetwork(snap) after Resume must NOT be deduplicated because Resume reset dedup.
+		if err := h.SetNetwork(snap); err != nil || signin.kicks.Load() != 3 {
+			t.Fatalf("post-Resume SetNetwork was falsely suppressed: err=%v kicks=%d", err, signin.kicks.Load())
+		}
+	})
+}
+
+func TestIOSSetNetworkNeverDeduplicates(t *testing.T) {
+	if platform.hostInterfaces {
+		t.Skip("hostInterfaces platform")
+	}
+	network := newNetwork()
+	h, err := OpenController(filepath.Join(privateTemp(t), "state"), "iphone")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(h.Close)
+	backend := &testBackend{network: network, id: "iphone"}
+	h.newBackend = func() networkBackend { return backend }
+	if err := h.Enable(false); err != nil {
+		t.Fatal(err)
+	}
+	await(t, func() bool { return h.Status().State == "online" })
+
+	for i := int32(1); i <= 3; i++ {
+		if err := h.SetNetwork(Network{}); err != nil {
+			t.Fatal(err)
+		}
+		if got := backend.kicks.Load(); got != i {
+			t.Fatalf("iOS empty Network{} nudge %d suppressed: kicks=%d", i, got)
+		}
+	}
+}
+
+func BenchmarkAndroidSetNetworkDedup(b *testing.B) {
+	saved := platform
+	platform = networkPlatform{hostInterfaces: true, gateway: true, defaultRoute: func(string, string) {}}
+	appInterfaces.Store(true)
+	resetReported()
+	b.Cleanup(func() {
+		platform = saved
+		appInterfaces.Store(false)
+		resetReported()
+	})
+	network := newNetwork()
+	h, err := OpenController(filepath.Join(b.TempDir(), "state"), "bench")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer h.Close()
+	backend := &testBackend{network: network, id: "bench"}
+	h.newBackend = func() networkBackend { return backend }
+	snapA := Network{
+		Interfaces: []NetworkInterface{
+			wlan("wlan0", 30, "192.168.50.7/24"),
+			wlan("rmnet0", 31, "10.0.0.2/24"),
+		},
+		DefaultInterface: "wlan0",
+		Gateway:          "192.168.50.1",
+	}
+	snapB := Network{
+		Interfaces: []NetworkInterface{
+			wlan("wlan0", 30, "192.168.50.8/24"),
+			wlan("rmnet0", 31, "10.0.0.2/24"),
+		},
+		DefaultInterface: "wlan0",
+		Gateway:          "192.168.50.1",
+	}
+	if err := h.SetNetwork(snapA); err != nil {
+		b.Fatal(err)
+	}
+	if err := h.Enable(false); err != nil {
+		b.Fatal(err)
+	}
+	for h.Status().State != "online" {
+		time.Sleep(time.Millisecond)
+	}
+	if err := h.SetNetwork(snapA); err != nil {
+		b.Fatal(err)
+	}
+
+	b.Run("duplicate_snapshot_dedup", func(b *testing.B) {
+		kicksBefore := backend.kicks.Load()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if err := h.SetNetwork(snapA); err != nil {
+				b.Fatal(err)
+			}
+		}
+		b.StopTimer()
+		if backend.kicks.Load() != kicksBefore {
+			b.Fatalf("duplicate snapshot caused %d kicks", backend.kicks.Load()-kicksBefore)
+		}
+	})
+	b.Run("changed_snapshot_kicks", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for i := range b.N {
+			snap := snapA
+			if i%2 == 0 {
+				snap = snapB
+			}
+			if err := h.SetNetwork(snap); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

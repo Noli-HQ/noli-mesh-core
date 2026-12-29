@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"runtime/debug"
 	"sync"
 )
 
@@ -49,7 +50,7 @@ func (h *Node) settle() {
 	h.suspended = false
 	stopping := h.stopping
 	h.stopping = nil
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if stopping != nil {
 		<-stopping
 	}
@@ -67,14 +68,31 @@ func (h *Node) stopSuspendedLocked(r *networkRun) chan struct{} {
 	previous := h.stopping
 	done := make(chan struct{})
 	h.stopping = done
-	go func() {
-		defer close(done)
-		if previous != nil {
-			<-previous
-		}
-		h.stopRun(r)
-	}()
+	reclaim := h.onSuspendReclaim
+	if reclaim == nil {
+		reclaim = debug.FreeOSMemory
+	}
+	go h.finishSuspendedStop(r, previous, done, reclaim)
 	return done
+}
+
+func (h *Node) stopSuspendedRun(r *networkRun, previous, done chan struct{}) {
+	defer close(done)
+	if previous != nil {
+		<-previous
+	}
+	h.stopRun(r)
+}
+
+// finishSuspendedStop reclaims freed memory strictly after the suspended run
+// has stopped and done has closed, so reclamation never blocks Suspend's
+// stop-completion barrier or holds h.lifecycle. On mobile, reclamation is best
+// effort if the OS freezes the process immediately after Suspend returns.
+func (h *Node) finishSuspendedStop(r *networkRun, previous, done chan struct{}, reclaim func()) {
+	h.stopSuspendedRun(r, previous, done)
+	r = nil
+	previous = nil
+	reclaim()
 }
 
 // keepWhileSuspended reports whether a suspended node keeps run in state.
@@ -111,20 +129,26 @@ func (h *Node) suspend(ctx context.Context) error {
 	defer h.lifecycle.Unlock()
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	h.suspended = true
 	r := h.run
 	var done chan struct{}
+	changed := false
 	if r != nil && !keepWhileSuspended(h.state) {
 		done = h.stopSuspendedLocked(r)
+		changed = true
 	} else {
 		// Nothing to stop now, but an earlier Suspend may have overrun its
 		// deadline: success means the old node has stopped.
 		done = h.stopping
 	}
-	h.mu.Unlock()
+	if changed {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	if done == nil {
 		return nil
 	}
@@ -142,28 +166,37 @@ func (h *Node) resume() error {
 	h.settle()
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	h.suspended = false
 	if r := h.run; r != nil {
 		// Left running (sign-in) or never suspended: the OS may have frozen
-		// it across network changes, so have it re-read the network.
-		h.mu.Unlock()
+		// it across network changes, so invalidate any Android dedup state and
+		// have it re-read the network unconditionally.
+		r.networkEpoch++
+		r.notifiedGen = 0
+		h.mu.unlockQuiet()
 		return r.backend.networkChanged()
 	}
 	if !h.disk.Enabled || h.disk.ResetPending {
+		changed := false
 		if h.state == "suspended" {
 			h.state = "disabled"
+			changed = true
 		}
-		h.mu.Unlock()
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 		return nil
 	}
 	if err := networkReady(); err != nil {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return err
 	}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	h.startRun(h.newBackend(), false)
 	return nil
 }

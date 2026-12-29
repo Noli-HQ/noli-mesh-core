@@ -3,13 +3,21 @@
 package mesh
 
 import (
+	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
+	"syscall"
 	"testing"
+	"time"
 )
 
 var errPersistenceFault = errors.New("injected filesystem sync failure")
@@ -396,4 +404,214 @@ func TestDiscoverySaveFailure(t *testing.T) {
 			assertVisibleStatePersisted(t, h)
 		})
 	}
+}
+
+func fileInode(t *testing.T, info os.FileInfo) uint64 {
+	t.Helper()
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		t.Fatal("expected *syscall.Stat_t")
+	}
+	return st.Ino
+}
+
+func TestOpenSkipsUnchangedPlaintextRewrite(t *testing.T) {
+	dir := privateTemp(t)
+	statePath := filepath.Join(dir, "state.json")
+
+	// 1. First open (!found): saves once, no duplicate rewrite in finalizeOpen.
+	var fileSyncs int
+	openSyncFile = func(file *os.File) error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if !info.IsDir() {
+			fileSyncs++
+		}
+		return file.Sync()
+	}
+	t.Cleanup(func() { openSyncFile = nil })
+
+	h, err := openHelper(dir, "desktop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileSyncs != 1 {
+		t.Fatalf("first open synced state file %d times, want 1", fileSyncs)
+	}
+	h.close()
+	openSyncFile = nil
+
+	infoBefore, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawBefore, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inoBefore := fileInode(t, infoBefore)
+
+	// 2. Clean reopen: inode, modtime, and exact bytes must stay unchanged.
+	var reopenFileSyncs, reopenDirSyncs int
+	openSyncFile = func(file *os.File) error {
+		info, err := file.Stat()
+		if err != nil {
+			return err
+		}
+		if info.IsDir() {
+			reopenDirSyncs++
+		} else {
+			reopenFileSyncs++
+		}
+		return file.Sync()
+	}
+	h2, err := openHelper(dir, "desktop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h2.close()
+	openSyncFile = nil
+
+	infoAfter, err := os.Stat(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawAfter, err := os.ReadFile(statePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fileInode(t, infoAfter) != inoBefore || !infoAfter.ModTime().Equal(infoBefore.ModTime()) || !bytes.Equal(rawAfter, rawBefore) {
+		t.Fatal("clean plaintext reopen rewrote unchanged state.json")
+	}
+	if reopenFileSyncs != 0 || reopenDirSyncs != 1 {
+		t.Fatalf("clean reopen syncs: file=%d dir=%d, want file=0 dir=1", reopenFileSyncs, reopenDirSyncs)
+	}
+
+	// 3. Clean reopen with directory sync fault fails closed preserving cause & committed flag.
+	openSyncFile = persistenceSyncFault(true)
+	_, err = openHelper(dir, "desktop", "")
+	openSyncFile = nil
+	if err == nil || !stateSaveCommitted(err) || !errors.Is(err, errPersistenceFault) {
+		t.Fatalf("clean reopen dir sync fault: got %v, want committed errPersistenceFault", err)
+	}
+
+	// 4. Legacy file with unpaired peer must compare unequal and rewrite cleanly.
+	state := readPersistedState(t, dir)
+	state.Peers["unpaired-peer"] = Peer{PeerID: "unpaired-peer", InstanceID: fingerprint([]byte("stranger")), Name: "Stranger", Online: true}
+	rawLegacy, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, rawLegacy, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h3, err := openHelper(dir, "desktop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h3.close()
+	rewritten := readPersistedState(t, dir)
+	if _, ok := rewritten.Peers["unpaired-peer"]; ok {
+		t.Fatal("legacy unpaired peer was not rewritten out of state.json on open")
+	}
+
+	// 5. Legacy file with Online: true paired peer must compare unequal and rewrite cleanly.
+	spki := []byte("paired-server-spki")
+	serverID := fingerprint(spki)
+	state = readPersistedState(t, dir)
+	state.Outgoing[serverID] = outgoingGrant{PairedServer: PairedServer{InstanceID: serverID, PeerID: "srv", Name: "Srv"}, SPKI: spki}
+	state.Peers["srv"] = Peer{PeerID: "srv", InstanceID: serverID, Name: "Srv", Online: true}
+	rawOnline, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, rawOnline, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h4, err := openHelper(dir, "desktop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h4.close()
+	rewritten = readPersistedState(t, dir)
+	if p, ok := rewritten.Peers["srv"]; !ok || p.Online {
+		t.Fatalf("legacy Online: true paired peer was not rewritten offline on open: %+v", p)
+	}
+
+	// 6. Expiring certificate (<30d): loadIdentity renews cert and open rewrites cleanly.
+	state = readPersistedState(t, dir)
+	parsedKey, err := x509.ParsePKCS8PrivateKey(state.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edKey := parsedKey.(ed25519.PrivateKey)
+	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 128))
+	expiringTmpl := &x509.Certificate{
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "Noli application identity"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(7 * 24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+		BasicConstraintsValid: true,
+	}
+	shortCert, err := x509.CreateCertificate(rand.Reader, expiringTmpl, expiringTmpl, edKey.Public(), edKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	state.Certificate = shortCert
+	rawExpiring, err := json.Marshal(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(statePath, rawExpiring, 0600); err != nil {
+		t.Fatal(err)
+	}
+	h5, err := openHelper(dir, "desktop", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	h5.close()
+	rewritten = readPersistedState(t, dir)
+	if bytes.Equal(rewritten.Certificate, shortCert) {
+		t.Fatal("expiring certificate was renewed in memory but not rewritten to disk")
+	}
+}
+
+func BenchmarkOpenCleanReopen(b *testing.B) {
+	b.Run("plaintext", func(b *testing.B) {
+		dir := filepath.Join(b.TempDir(), "state")
+		h, err := OpenController(dir, "bench")
+		if err != nil {
+			b.Fatal(err)
+		}
+		h.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			n, err := OpenController(dir, "bench")
+			if err != nil {
+				b.Fatal(err)
+			}
+			n.Close()
+		}
+	})
+	b.Run("sealed", func(b *testing.B) {
+		keys := newTestProtector()
+		dir := filepath.Join(b.TempDir(), "state")
+		h, err := OpenController(dir, "bench", WithKeyProtector(keys))
+		if err != nil {
+			b.Fatal(err)
+		}
+		h.Close()
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			n, err := OpenController(dir, "bench", WithKeyProtector(keys))
+			if err != nil {
+				b.Fatal(err)
+			}
+			n.Close()
+		}
+	})
 }

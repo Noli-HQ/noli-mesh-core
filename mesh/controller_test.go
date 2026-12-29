@@ -920,3 +920,460 @@ func TestWaitServerStopsAfterDeadlineWithSlowChecks(t *testing.T) {
 		}
 	}
 }
+
+// controlledPeersBackend lets tests drive state transitions, block peers(),
+// and count peers() invocations deterministically.
+type controlledPeersBackend struct {
+	*testBackend
+	mu        sync.Mutex
+	update    func(string, string)
+	peerList  []networkPeer
+	onPeers   func(context.Context) ([]networkPeer, error)
+	onClose   func()
+	peerCalls atomic.Int32
+}
+
+func (b *controlledPeersBackend) start(_ context.Context, _ bool, update func(string, string)) error {
+	b.mu.Lock()
+	b.update = update
+	b.mu.Unlock()
+	return nil
+}
+
+func (b *controlledPeersBackend) report(state, auth string) {
+	b.mu.Lock()
+	update := b.update
+	b.mu.Unlock()
+	update(state, auth)
+}
+
+func (b *controlledPeersBackend) peers(ctx context.Context) ([]networkPeer, error) {
+	b.peerCalls.Add(1)
+	b.mu.Lock()
+	fn := b.onPeers
+	list := slices.Clone(b.peerList)
+	b.mu.Unlock()
+	if fn != nil {
+		return fn(ctx)
+	}
+	return list, nil
+}
+
+func (b *controlledPeersBackend) close() {
+	if b.onClose != nil {
+		b.onClose()
+	}
+	b.testBackend.close()
+}
+
+func TestWaitServerLocalTransitionsReplacementAndRevalidation(t *testing.T) {
+	newPreparedNode := func(t *testing.T, serverPeerID string) (*Node, string, *controlledPeersBackend) {
+		t.Helper()
+		spki := []byte("paired-server-key-" + serverPeerID)
+		serverID := fingerprint(spki)
+		h, err := OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(h.Close)
+		h.mu.Lock()
+		h.disk.Enabled = true
+		h.disk.Outgoing[serverID] = outgoingGrant{
+			PairedServer: PairedServer{InstanceID: serverID, PeerID: serverPeerID, Name: "srv"},
+			SPKI:         spki,
+		}
+		// Long poll interval so every prompt wakeup proves changedLocked() worked.
+		h.waitServerPoll = 5 * time.Second
+		h.mu.unlockQuiet()
+		b := &controlledPeersBackend{testBackend: &testBackend{network: newNetwork(), id: "phone"}}
+		h.startRun(b, false)
+		await(t, func() bool {
+			b.mu.Lock()
+			defer b.mu.Unlock()
+			return b.update != nil
+		})
+		return h, serverID, b
+	}
+
+	t.Run("wakes_immediately_on_starting_to_online", func(t *testing.T) {
+		h, serverID, b := newPreparedNode(t, "srv-peer")
+		b.mu.Lock()
+		b.peerList = []networkPeer{{ID: "srv-peer", Online: true}}
+		b.mu.Unlock()
+
+		done := make(chan error, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		go func() { done <- h.WaitServer(ctx, serverID) }()
+		await(t, func() bool {
+			h.mu.Lock()
+			w := h.mu.wake
+			h.mu.unlockQuiet()
+			return w != nil
+		})
+		b.report("online", "")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("WaitServer: %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("WaitServer did not wake promptly on starting -> online")
+		}
+	})
+
+	t.Run("wakes_immediately_on_local_terminal_transitions", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			trigger func(*Node, string)
+			want    error
+		}{
+			{"disconnect", func(h *Node, _ string) { _ = h.Disconnect() }, ErrOffline},
+			{"suspend", func(h *Node, _ string) { _ = h.Suspend(context.Background()) }, ErrOffline},
+			{"forget", func(h *Node, id string) { _ = h.Forget(id) }, ErrNotPaired},
+			{"close", func(h *Node, _ string) { h.Close() }, ErrClosed},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h, serverID, b := newPreparedNode(t, "srv-peer")
+				b.report("online", "")
+				await(t, func() bool { return h.Status().State == "online" })
+
+				done := make(chan error, 1)
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				go func() { done <- h.WaitServer(ctx, serverID) }()
+				await(t, func() bool { return b.peerCalls.Load() >= 1 })
+				await(t, func() bool {
+					h.mu.Lock()
+					w := h.mu.wake
+					h.mu.unlockQuiet()
+					return w != nil
+				})
+				tc.trigger(h, serverID)
+				select {
+				case err := <-done:
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+					}
+				case <-time.After(1 * time.Second):
+					t.Fatalf("%s: WaitServer did not wake promptly", tc.name)
+				}
+			})
+		}
+	})
+
+	t.Run("wakes_on_outgoing_grant_peer_id_update", func(t *testing.T) {
+		h, serverID, b := newPreparedNode(t, "old-peer")
+		b.mu.Lock()
+		b.peerList = []networkPeer{{ID: "new-peer", Online: true}}
+		b.mu.Unlock()
+		b.report("online", "")
+		await(t, func() bool { return h.Status().State == "online" })
+
+		done := make(chan error, 1)
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		go func() { done <- h.WaitServer(ctx, serverID) }()
+		await(t, func() bool { return b.peerCalls.Load() == 1 })
+		await(t, func() bool {
+			h.mu.Lock()
+			w := h.mu.wake
+			h.mu.unlockQuiet()
+			return w != nil
+		})
+		h.mu.Lock()
+		g := h.disk.Outgoing[serverID]
+		g.PeerID = "new-peer"
+		h.disk.Outgoing[serverID] = g
+		h.mu.Unlock()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("grant PeerID update: %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("WaitServer did not wake on outgoing grant PeerID update")
+		}
+	})
+
+	t.Run("unrelated_loud_unlocks_while_online_do_not_trigger_extra_peers_calls", func(t *testing.T) {
+		h, serverID, b := newPreparedNode(t, "srv-peer")
+		b.report("online", "")
+		await(t, func() bool { return h.Status().State == "online" })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		done := make(chan error, 1)
+		go func() { done <- h.WaitServer(ctx, serverID) }()
+		await(t, func() bool { return b.peerCalls.Load() == 1 })
+		await(t, func() bool {
+			h.mu.Lock()
+			w := h.mu.wake
+			h.mu.unlockQuiet()
+			return w != nil
+		})
+
+		// Trigger 5 unrelated loud unlocks while online.
+		for range 5 {
+			h.mu.Lock()
+			h.mu.Unlock()
+			await(t, func() bool {
+				h.mu.Lock()
+				w := h.mu.wake
+				h.mu.unlockQuiet()
+				return w != nil
+			})
+		}
+		if calls := b.peerCalls.Load(); calls != 1 {
+			cancel()
+			<-done
+			t.Fatalf("unrelated loud unlocks caused %d peers() calls, want 1", calls)
+		}
+		cancel()
+		if err := <-done; !errors.Is(err, ErrServerNotReady) {
+			t.Fatalf("got %v, want ErrServerNotReady", err)
+		}
+	})
+
+	t.Run("transient_online_starting_online_on_same_run_rechecks", func(t *testing.T) {
+		h, serverID, b := newPreparedNode(t, "srv-peer")
+		b.report("online", "")
+		await(t, func() bool { return h.Status().State == "online" })
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		done := make(chan error, 1)
+		go func() { done <- h.WaitServer(ctx, serverID) }()
+		await(t, func() bool { return b.peerCalls.Load() == 1 })
+		await(t, func() bool {
+			h.mu.Lock()
+			w := h.mu.wake
+			h.mu.unlockQuiet()
+			return w != nil
+		})
+
+		// Drop to starting so waitServer clears checkedRun, add peer, return online.
+		b.report("starting", "")
+		await(t, func() bool { return h.Status().State == "starting" })
+		await(t, func() bool {
+			h.mu.Lock()
+			w := h.mu.wake
+			h.mu.unlockQuiet()
+			return w != nil
+		})
+		b.mu.Lock()
+		b.peerList = []networkPeer{{ID: "srv-peer", Online: true}}
+		b.mu.Unlock()
+		b.report("online", "")
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("transient online bounce: %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("WaitServer did not recheck promptly after starting -> online on same run")
+		}
+	})
+
+	t.Run("survives_run_replacement_with_blocking_close", func(t *testing.T) {
+		modes := []struct {
+			name         string
+			initialState string
+			friends      bool
+			trigger      func(*Node) error
+		}{
+			{"interactive_enable_from_needs_login", "needs_login", false, func(h *Node) error { return h.Enable(true) }},
+			{"retry_enable_from_error", "error", false, func(h *Node) error { return h.Enable(false) }},
+			{"friends_rename_restart", "online", true, func(h *Node) error {
+				pub := "new-public-label"
+				return h.SetFriends(true, &pub)
+			}},
+		}
+		for _, tc := range modes {
+			t.Run(tc.name, func(t *testing.T) {
+				spki := []byte("paired-replace-" + tc.name)
+				serverID := fingerprint(spki)
+				var (
+					h   *Node
+					err error
+				)
+				if tc.friends {
+					h, err = Open(filepath.Join(privateTemp(t), "state"), "host", &testFriendsHost{})
+				} else {
+					h, err = OpenController(filepath.Join(privateTemp(t), "state"), "phone")
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(h.Close)
+
+				closeEntered := make(chan struct{})
+				releaseClose := make(chan struct{})
+				var releaseOnce sync.Once
+				unblockClose := func() { releaseOnce.Do(func() { close(releaseClose) }) }
+				t.Cleanup(unblockClose)
+
+				oldBackend := &controlledPeersBackend{
+					testBackend: &testBackend{network: newNetwork(), id: "node"},
+					onClose: func() {
+						close(closeEntered)
+						<-releaseClose
+					},
+				}
+				newBackend := &controlledPeersBackend{
+					testBackend: &testBackend{network: newNetwork(), id: "node"},
+					peerList:    []networkPeer{{ID: "srv-peer", Online: true}},
+				}
+				h.newBackend = func() networkBackend { return newBackend }
+				h.mu.Lock()
+				h.disk.Enabled = true
+				h.disk.Outgoing[serverID] = outgoingGrant{
+					PairedServer: PairedServer{InstanceID: serverID, PeerID: "srv-peer", Name: "srv"},
+					SPKI:         spki,
+				}
+				h.waitServerPoll = 5 * time.Second
+				h.mu.unlockQuiet()
+
+				h.startRun(oldBackend, false)
+				await(t, func() bool {
+					oldBackend.mu.Lock()
+					defer oldBackend.mu.Unlock()
+					return oldBackend.update != nil
+				})
+				if tc.initialState == "needs_login" {
+					oldBackend.report("needs_login", "https://login.tailscale.com/a/abc123")
+				} else {
+					oldBackend.report(tc.initialState, "")
+				}
+				await(t, func() bool { return h.Status().State == tc.initialState })
+
+				waitDone := make(chan error, 1)
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				go func() { waitDone <- h.WaitServer(ctx, serverID) }()
+				await(t, func() bool {
+					h.mu.Lock()
+					w := h.mu.wake
+					h.mu.unlockQuiet()
+					return w != nil
+				})
+
+				replaceDone := make(chan error, 1)
+				go func() { replaceDone <- tc.trigger(h) }()
+				<-closeEntered
+
+				// Old run is stopping while h.run == nil and h.replacing == true.
+				// WaitServer MUST stay parked and NOT return ErrOffline.
+				select {
+				case err := <-waitDone:
+					t.Fatalf("WaitServer returned prematurely during run replacement: %v", err)
+				case <-time.After(80 * time.Millisecond):
+				}
+
+				unblockClose()
+				if err := <-replaceDone; err != nil {
+					t.Fatalf("replacement failed: %v", err)
+				}
+				await(t, func() bool {
+					newBackend.mu.Lock()
+					defer newBackend.mu.Unlock()
+					return newBackend.update != nil
+				})
+				newBackend.report("online", "")
+				select {
+				case err := <-waitDone:
+					if err != nil {
+						t.Fatalf("WaitServer after replacement: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("WaitServer did not succeed after replacement came online")
+				}
+			})
+		}
+	})
+
+	t.Run("revalidates_stale_in_flight_peers_result", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			trigger  func(*Node, string)
+			want     error
+			minCalls int32
+		}{
+			{"forget_during_peers", func(h *Node, id string) { _ = h.Forget(id) }, ErrNotPaired, 1},
+			{"disconnect_during_peers", func(h *Node, _ string) { _ = h.Disconnect() }, ErrOffline, 1},
+			{"close_during_peers", func(h *Node, _ string) { h.Close() }, ErrClosed, 1},
+			{"grant_spki_only_replaced_during_peers", func(h *Node, id string) {
+				h.mu.Lock()
+				g := h.disk.Outgoing[id]
+				g.SPKI = []byte("rotated-spki-same-peer")
+				h.disk.Outgoing[id] = g
+				h.mu.Unlock()
+			}, ErrServerNotReady, 2},
+			{"grant_spki_and_peer_replaced_during_peers", func(h *Node, id string) {
+				h.mu.Lock()
+				g := h.disk.Outgoing[id]
+				g.SPKI = []byte("rotated-spki")
+				g.PeerID = "other-absent-peer"
+				h.disk.Outgoing[id] = g
+				h.mu.Unlock()
+			}, ErrServerNotReady, 2},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				h, serverID, b := newPreparedNode(t, "srv-peer")
+				peersEntered := make(chan struct{})
+				releasePeers := make(chan struct{})
+				secondCallDone := make(chan struct{})
+				var releaseOnce, secondOnce sync.Once
+				unblock := func() { releaseOnce.Do(func() { close(releasePeers) }) }
+				t.Cleanup(unblock)
+
+				var callCount atomic.Int32
+				b.mu.Lock()
+				b.onPeers = func(ctx context.Context) ([]networkPeer, error) {
+					n := callCount.Add(1)
+					if n == 1 {
+						close(peersEntered)
+						<-releasePeers
+						return []networkPeer{{ID: "srv-peer", Online: true}}, nil
+					}
+					secondOnce.Do(func() { close(secondCallDone) })
+					return nil, nil
+				}
+				b.mu.Unlock()
+				b.report("online", "")
+				await(t, func() bool { return h.Status().State == "online" })
+
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { done <- h.WaitServer(ctx, serverID) }()
+				<-peersEntered
+
+				tc.trigger(h, serverID)
+				unblock()
+
+				if tc.minCalls >= 2 {
+					select {
+					case <-secondCallDone:
+						cancel()
+					case <-time.After(2 * time.Second):
+						t.Fatalf("%s: WaitServer did not re-check peers() after stale result", tc.name)
+					}
+				}
+
+				select {
+				case err := <-done:
+					if !errors.Is(err, tc.want) {
+						t.Fatalf("%s: got %v, want %v (must not return stale nil)", tc.name, err, tc.want)
+					}
+					if got := callCount.Load(); got < tc.minCalls {
+						t.Fatalf("%s: peers() calls=%d, want >=%d", tc.name, got, tc.minCalls)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatalf("%s: WaitServer hung", tc.name)
+				}
+			})
+		}
+	})
+}

@@ -15,18 +15,40 @@ type bufferedConn struct {
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 
 func readLine(reader *bufio.Reader, limit int) ([]byte, error) {
-	var result []byte
+	return readLineInto(reader, nil, limit)
+}
+
+func readLineInto(reader *bufio.Reader, dst []byte, limit int) ([]byte, error) {
+	result := dst[:0]
 	for {
 		part, err := reader.ReadSlice('\n')
 		if len(result)+len(part) > limit {
+			clear(result)
 			return nil, errors.New("message too large")
+		}
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			clear(result)
+			return nil, errors.New("incomplete message")
+		}
+		need := len(result) + len(part)
+		if cap(result) < need {
+			newCap := cap(result) * 2
+			if err == nil {
+				newCap = need
+			} else if newCap < need {
+				newCap = need
+			}
+			if newCap > limit {
+				newCap = limit
+			}
+			grown := make([]byte, len(result), newCap)
+			copy(grown, result)
+			clear(result)
+			result = grown
 		}
 		result = append(result, part...)
 		if err == nil {
 			return result, nil
-		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return nil, errors.New("incomplete message")
 		}
 	}
 }

@@ -87,6 +87,12 @@ type networkRun struct {
 	listedOnline map[string]uint64
 	// Under Node.mu: peer ID to the instance that advertised sharing this run.
 	sharePeers map[string]string
+	// Android SetNetwork deduplication: networkMu serializes backend
+	// networkChanged() kicks outside Node.mu; notifiedGen and networkEpoch are
+	// guarded by Node.mu.
+	networkMu    sync.Mutex
+	notifiedGen  uint64
+	networkEpoch uint64
 }
 
 type Node struct {
@@ -97,7 +103,9 @@ type Node struct {
 	friendsEnabled  bool
 	friendsRevision uint64
 	friendsCancel   context.CancelFunc
-	// mu wakes status waiters on every unlock (events.go).
+	// mu wakes status and WaitServer waiters on status-relevant mutations via
+	// Unlock(); read-only and internal-bookkeeping critical sections release
+	// via unlockQuiet() (events.go).
 	mu        stateMutex
 	lifecycle lifecycleLock
 	discovery sync.Mutex
@@ -136,6 +144,16 @@ type Node struct {
 	// the encoding of the last numbered one. Guarded by mu.
 	eventSeq uint64
 	eventKey []byte
+	// replacing is set while Enable or SetFriends swaps an old run for a new
+	// one under lifecycle, so WaitServer does not report a false ErrOffline.
+	// Guarded by mu.
+	replacing bool
+	// waitServerPoll overrides WaitServer's 250 ms fallback interval in tests.
+	// Guarded by mu.
+	waitServerPoll time.Duration
+	// onSuspendReclaim overrides debug.FreeOSMemory after a suspended run stops
+	// (tests only). Guarded by mu.
+	onSuspendReclaim func()
 }
 
 // Option configures Open and OpenController.
@@ -166,12 +184,14 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		return nil, err
 	}
 	// Finish an interrupted reset before any backend can reuse old credentials.
+	resetCleared := false
 	if state.ResetPending {
 		if err := store.clearTailscale(); err != nil {
 			store.close()
 			return nil, err
 		}
 		state.ResetPending = false
+		resetCleared = true
 	}
 	identity, id, err := loadIdentity(&state)
 	if err != nil {
@@ -182,13 +202,7 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		store.close()
 		return nil, fmt.Errorf("mesh state holds incoming controller grants: %w", ErrControllerOnly)
 	}
-	if err := store.save(state); err != nil {
-		store.close()
-		return nil, err
-	}
-	// The save above synced this document, so earlier generations (a reset
-	// that never finished, keys that survived a reinstall) can go now.
-	if err := store.prune(); err != nil {
+	if err := store.finalizeOpen(state, resetCleared); err != nil {
 		store.close()
 		return nil, err
 	}
@@ -215,12 +229,17 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 
 func (h *Node) status() Status {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.statusLocked()
+	s, changed := h.statusLocked()
+	if changed {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
+	return s
 }
 
-func (h *Node) statusLocked() Status {
-	h.expireLocked()
+func (h *Node) statusLocked() (Status, bool) {
+	expired := h.expireLocked()
 	s := Status{Enabled: h.disk.Enabled, State: h.state, AuthURL: h.authURL, Error: h.lastError,
 		InstanceID: h.id, Name: h.name, Peers: []Peer{}, Servers: []PairedServer{}, Controllers: []Controller{}, Pairings: []Pairing{},
 		StateReset: h.disk.StateReset}
@@ -259,20 +278,31 @@ func (h *Node) statusLocked() Status {
 	sort.Slice(s.Servers, func(i, j int) bool { return s.Servers[i].InstanceID < s.Servers[j].InstanceID })
 	sort.Slice(s.Controllers, func(i, j int) bool { return s.Controllers[i].ControllerID < s.Controllers[j].ControllerID })
 	sort.Slice(s.Pairings, func(i, j int) bool { return s.Pairings[i].RequestID < s.Pairings[j].RequestID })
-	return s
+	return s, expired
 }
 
-func (h *Node) expireLocked() {
+func (h *Node) expireLocked() bool {
 	now := time.Now().UnixMilli()
+	changed := false
 	for id, p := range h.pairs {
 		if now >= p.view.ExpiresMS && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "expired", ""
 			p.conn.Close()
+			changed = true
 		}
 		if now >= p.view.ExpiresMS+int64(pairLifetime/time.Millisecond) {
 			delete(h.pairs, id)
+			changed = true
 		}
 	}
+	return changed
+}
+
+func sameOptString(a, b *string) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return *a == *b
 }
 
 func (h *Node) enable(interactive bool) error {
@@ -281,39 +311,50 @@ func (h *Node) enable(interactive bool) error {
 	h.settle()
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	if h.disk.ResetPending {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return errors.New("local Tailscale reset is incomplete; retry Log out and reset before signing in")
 	}
 	if h.run != nil && h.state != "error" && !(interactive && h.state == "needs_login") {
 		h.suspended = false
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return nil
 	}
 	if err := networkReady(); err != nil {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return err
 	}
 	old := h.run
+	changed := false
 	if !h.disk.Enabled {
 		h.disk.Enabled = true
 		if err := h.store.save(h.disk); err != nil {
 			if stateSaveCommitted(err) {
 				message := err.Error()
 				h.state, h.lastError = "error", &message
+				h.mu.Unlock()
 			} else {
 				h.disk.Enabled = false
+				h.mu.unlockQuiet()
 			}
-			h.mu.Unlock()
 			return err
 		}
+		changed = true
 	}
-	h.run = nil
+	if old != nil {
+		h.run = nil
+		h.replacing = true
+		changed = true
+	}
 	h.suspended = false
-	h.mu.Unlock()
+	if changed {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	if old != nil {
 		h.stopRun(old)
 	}
@@ -336,23 +377,35 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 	if b, ok := backend.(*tailscaleBackend); ok && shares && !controller {
 		b.onTailnet = func(suffix string) {
 			h.mu.Lock()
+			changed := r.tailnet != suffix
 			r.tailnet = suffix
-			h.mu.Unlock()
+			if changed && h.run == r && h.state == "online" {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
 		}
 	}
 
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !controller {
 		h.newMeshServer(r)
 	}
 	h.mu.Lock()
-	h.run, h.state, h.authURL, h.lastError = r, "starting", nil, nil
+	h.run, h.replacing, h.state, h.authURL, h.lastError = r, false, "starting", nil, nil
 	h.discoveryWarning = nil
 	h.mu.Unlock()
 	go func() {
 		err := backend.start(ctx, interactive, func(state, auth string) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			changed := false
+			defer func() {
+				if changed {
+					h.mu.Unlock()
+				} else {
+					h.mu.unlockQuiet()
+				}
+			}()
 			if h.run != r || r.storageFailed {
 				return
 			}
@@ -363,13 +416,29 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 				message := "cannot persist protected Tailscale state; disconnect and reconnect to retry"
 				h.state, h.authURL, h.lastError = "error", nil, &message
 				h.closeConnectionsLocked()
+				changed = true
 				return
 			}
 			if h.onUpdateWhileSuspendedLocked(r, state) {
+				changed = true
 				return
+			}
+			var nextAuth *string
+			if auth != "" && safeAuthURL(auth) {
+				nextAuth = &auth
+			}
+			var nextErr *string
+			switch state {
+			case "error":
+				message := "embedded Tailscale is unavailable"
+				nextErr = &message
+			case statePolicyRequiresLogs:
+				message := policyRequiresLogsMessage
+				nextErr = &message
 			}
 			if state != "online" && h.state == "online" {
 				h.closeConnectionsLocked()
+				changed = true
 			}
 			if state == "online" && h.state != "online" {
 				select {
@@ -379,21 +448,12 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 			}
 			if state != h.state {
 				r.wakeFriends()
+				changed = true
 			}
-			h.state, h.authURL = state, nil
-			if auth != "" && safeAuthURL(auth) {
-				h.authURL = &auth
+			if !sameOptString(h.authURL, nextAuth) || !sameOptString(h.lastError, nextErr) {
+				changed = true
 			}
-			switch state {
-			case "error":
-				message := "embedded Tailscale is unavailable"
-				h.lastError = &message
-			case statePolicyRequiresLogs:
-				message := policyRequiresLogsMessage
-				h.lastError = &message
-			default:
-				h.lastError = nil
-			}
+			h.state, h.authURL, h.lastError = state, nextAuth, nextErr
 		})
 		close(r.started)
 		if err != nil {
@@ -424,7 +484,7 @@ func (h *Node) newMeshServer(r *networkRun) {
 		IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0),
 		ConnState: func(c net.Conn, state http.ConnState) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			defer h.mu.unlockQuiet()
 			switch state {
 			case http.StateNew:
 				if h.run != r || len(h.connections) >= 512 {
@@ -441,13 +501,15 @@ func (h *Node) newMeshServer(r *networkRun) {
 
 func (h *Node) runError(r *networkRun, message string) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.run == r && !r.storageFailed {
 		h.state = "error"
 		h.lastError = &message
 		h.closeConnectionsLocked()
 		r.wakeFriends()
+		h.mu.Unlock()
+		return
 	}
+	h.mu.unlockQuiet()
 }
 func (h *Node) closeConnectionsLocked() {
 	if h.friendsEnabled {
@@ -522,7 +584,7 @@ func (h *Node) disconnect() error {
 	if err != nil && !stateSaveCommitted(err) {
 		h.disk.Enabled = oldEnabled
 		h.disk.Peers = oldPeers
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return err
 	}
 	r := h.run
@@ -564,12 +626,12 @@ func (h *Node) logout() error {
 	}
 	h.mu.Lock()
 	if h.closed {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return ErrClosed
 	}
 	err = h.store.rotate(state, next)
 	if err != nil && !stateSaveCommitted(err) {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		// The unused generation encrypts nothing; Open prunes it once the
 		// current document is known durable.
 		return err
@@ -608,7 +670,7 @@ func (h *Node) logout() error {
 			if err != nil && !stateSaveCommitted(err) {
 				h.disk.ResetPending = true
 			}
-			h.mu.Unlock()
+			h.mu.unlockQuiet()
 		}
 	}
 	if err != nil {
@@ -623,7 +685,14 @@ func (h *Node) logout() error {
 // acknowledgeStateReset clears a reported StateReset condition.
 func (h *Node) acknowledgeStateReset() error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	if h.closed {
 		return ErrClosed
 	}
@@ -635,7 +704,9 @@ func (h *Node) acknowledgeStateReset() error {
 	err := h.store.save(h.disk)
 	if err != nil && !stateSaveCommitted(err) {
 		h.disk.StateReset = old
+		return err
 	}
+	changed = true
 	return err
 }
 
@@ -657,12 +728,12 @@ func (h *Node) close() {
 	// state that another node has since opened from the same directory.
 	h.mu.Lock()
 	h.store.close()
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 }
 
 func (h *Node) currentRun() (*networkRun, error) {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.mu.unlockQuiet()
 	if h.run == nil || h.state != "online" {
 		return nil, ErrOffline
 	}

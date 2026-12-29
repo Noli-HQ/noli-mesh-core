@@ -35,7 +35,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	}
 	h.mu.Lock()
 	if h.shareCount >= 256 || h.shareDevices[device] >= 64 || h.run != r || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		http.Error(w, "unavailable", 503)
 		return
 	}
@@ -46,7 +46,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	var local net.Conn
 	h.shareCount++
 	h.shareDevices[device]++
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()
 		delete(h.shareIngress, local)
@@ -55,7 +55,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		if h.shareDevices[device] == 0 {
 			delete(h.shareDevices, device)
 		}
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 	}()
 	local, err = host.DialShareIngress(ctx)
 	if err != nil {
@@ -72,11 +72,11 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	// The network half already counts against Mesh's connection limit.
 	h.mu.Lock()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return
 	}
 	h.shareIngress[local] = struct{}{}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	local.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	key := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	if writeJSON(local, struct {
@@ -111,7 +111,7 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 		}
 	}
 	supportsShare := r.sharePeers[target.PeerID] == id
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if target.PeerID == "" {
 		return nil, ErrOffline
 	}

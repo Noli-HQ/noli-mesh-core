@@ -18,7 +18,17 @@ import (
 	"unicode"
 )
 
-const maxWireLine = 4096
+const (
+	maxWireLine       = 4096
+	maxPooledMeshLine = 64 << 10
+)
+
+var meshLinePool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 0, maxWireLine)
+		return &buf
+	},
+}
 
 type bufferedConn struct {
 	net.Conn
@@ -45,32 +55,64 @@ func cleanName(value string) string {
 }
 
 func readLine(reader *bufio.Reader, limit int) ([]byte, error) {
-	var result []byte
+	return readLineInto(reader, nil, limit)
+}
+
+func readLineInto(reader *bufio.Reader, dst []byte, limit int) ([]byte, error) {
+	result := dst[:0]
 	for {
 		part, err := reader.ReadSlice('\n')
 		if len(result)+len(part) > limit {
+			clear(result)
 			return nil, errors.New("message too large")
+		}
+		if err != nil && !errors.Is(err, bufio.ErrBufferFull) {
+			clear(result)
+			return nil, errors.New("incomplete message")
+		}
+		need := len(result) + len(part)
+		if cap(result) < need {
+			newCap := cap(result) * 2
+			if err == nil {
+				newCap = need
+			} else if newCap < need {
+				newCap = need
+			}
+			if newCap > limit {
+				newCap = limit
+			}
+			grown := make([]byte, len(result), newCap)
+			copy(grown, result)
+			clear(result)
+			result = grown
 		}
 		result = append(result, part...)
 		if err == nil {
 			return result, nil
 		}
-		if !errors.Is(err, bufio.ErrBufferFull) {
-			return nil, errors.New("incomplete message")
-		}
 	}
 }
 func readJSON(reader *bufio.Reader, value any) error {
-	line, err := readLine(reader, maxWireLine)
+	bufp := meshLinePool.Get().(*[]byte)
+	line, err := readLineInto(reader, *bufp, maxWireLine)
 	if err != nil {
+		*bufp = (*bufp)[:0]
+		meshLinePool.Put(bufp)
 		return err
 	}
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(value); err != nil {
-		return errors.New("invalid mesh message")
+	decodeErr := decoder.Decode(value)
+	var eofErr error
+	if decodeErr == nil {
+		eofErr = decoder.Decode(new(any))
 	}
-	if decoder.Decode(new(any)) != io.EOF {
+	clear(line)
+	if cap(line) <= maxPooledMeshLine {
+		*bufp = line[:0]
+		meshLinePool.Put(bufp)
+	}
+	if decodeErr != nil || eofErr != io.EOF {
 		return errors.New("invalid mesh message")
 	}
 	return nil
@@ -79,7 +121,7 @@ func writeJSON(writer io.Writer, value any) error { return json.NewEncoder(write
 
 func (h *Node) track(r *networkRun, conn net.Conn) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	defer h.mu.unlockQuiet()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
 		conn.Close()
 		return errors.New("Tailscale is offline")
@@ -87,7 +129,7 @@ func (h *Node) track(r *networkRun, conn net.Conn) error {
 	h.connections[conn] = struct{}{}
 	return nil
 }
-func (h *Node) untrack(conn net.Conn) { h.mu.Lock(); delete(h.connections, conn); h.mu.Unlock() }
+func (h *Node) untrack(conn net.Conn) { h.mu.Lock(); delete(h.connections, conn); h.mu.unlockQuiet() }
 
 func (h *Node) dialPeer(ctx context.Context, r *networkRun, peerID string, pin []byte) (*tls.Conn, error) {
 	peers, err := r.backend.peers(ctx)
@@ -144,14 +186,25 @@ func requestWith(conn net.Conn, method, path string, body []byte, extra string) 
 	}
 	// Bound the response header separately without consuming tunnel bytes.
 	reader := bufio.NewReaderSize(conn, 4096)
+	bufp := meshLinePool.Get().(*[]byte)
+	scratch := (*bufp)[:0]
+	defer func() {
+		if cap(scratch) <= maxPooledMeshLine {
+			*bufp = scratch[:0]
+			meshLinePool.Put(bufp)
+		}
+	}()
 	var header bytes.Buffer
 	for header.Len() <= 8192 {
-		line, err := readLine(reader, 8192-header.Len())
+		line, err := readLineInto(reader, scratch, 8192-header.Len())
 		if err != nil {
 			return nil, nil, errors.New("invalid mesh response")
 		}
 		header.Write(line)
-		if bytes.Equal(line, []byte("\r\n")) {
+		last := bytes.Equal(line, []byte("\r\n"))
+		clear(line)
+		scratch = line[:0]
+		if last {
 			stream := bufio.NewReader(io.MultiReader(bytes.NewReader(header.Bytes()), reader))
 			response, err := http.ReadResponse(stream, &http.Request{Method: method})
 			return response, stream, err
@@ -173,7 +226,7 @@ func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request
 	}
 	h.mu.Lock()
 	online := h.run == r && h.disk.Enabled && h.state == "online"
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !online {
 		http.Error(w, "offline", http.StatusServiceUnavailable)
 		return
@@ -311,7 +364,7 @@ func (h *Node) discoverLocked(r *networkRun) error {
 	for _, grant := range h.disk.Outgoing {
 		pins[grant.PeerID] = grant.SPKI
 	}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
 	// Paired servers are probed before strangers, so the bounds below never crowd
 	// them out on a large tailnet and the first workers reach them.
@@ -359,15 +412,17 @@ feed:
 		missed[id] = true
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.run != r {
+		h.mu.unlockQuiet()
 		return errors.New("Tailscale disconnected")
 	}
 	// A run that left online during the pass already listed every peer offline; its
 	// answers are no longer true.
 	if h.state != "online" {
+		h.mu.unlockQuiet()
 		return ErrOffline
 	}
+	defer h.mu.Unlock()
 	h.discoveryWarning = nil
 	if withoutIPv4 != 0 {
 		message := fmt.Sprintf("%d tailnet devices have no IPv4 address; Noli Mesh needs Tailscale IPv4 enabled", withoutIPv4)

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
@@ -120,27 +121,86 @@ func ServeControl(h *mesh.Node, listener net.Listener) error {
 		}
 	}
 }
+
+const (
+	controlReplyInitCap    = 1024
+	controlReplyMaxPoolCap = 64 << 10
+	controlLineInitCap     = 4096
+	controlLineMaxPoolCap  = 64 << 10
+)
+
+type controlOKReply struct {
+	OK    bool `json:"ok"`
+	Value any  `json:"value"`
+}
+
+type controlErrReply struct {
+	OK    bool   `json:"ok"`
+	Error string `json:"error"`
+}
+
+var (
+	controlReplySizeExceeded = []byte("{\"ok\":false,\"error\":\"control response exceeds size limit\"}\n")
+	errControlReplyOverflow  = errors.New("control reply overflow")
+
+	controlReplyPool = sync.Pool{
+		New: func() any {
+			return bytes.NewBuffer(make([]byte, 0, controlReplyInitCap))
+		},
+	}
+	controlLinePool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, controlLineInitCap)
+			return &buf
+		},
+	}
+)
+
+// limitedBuffer bounds destination buffer growth at limit bytes while
+// recording overflow so controlReply can substitute its static error frame.
+// Note that encoding/json still buffers inside its pooled encodeState before
+// calling Write; limitedBuffer bounds destination growth and avoids an extra
+// append copy for the trailing newline.
+type limitedBuffer struct {
+	buf      *bytes.Buffer
+	limit    int
+	overflow bool
+}
+
+func (w *limitedBuffer) Write(p []byte) (int, error) {
+	if w.buf.Len()+len(p) > w.limit {
+		w.overflow = true
+		return 0, errControlReplyOverflow
+	}
+	return w.buf.Write(p)
+}
+
 func controlReply(conn net.Conn, value any, err error) error {
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	var response any
 	if err == nil {
-		response = struct {
-			OK    bool `json:"ok"`
-			Value any  `json:"value"`
-		}{true, value}
+		response = controlOKReply{OK: true, Value: value}
 	} else {
 		// Every caller supplies a static application error; never relay transport,
 		// provider, JSON parser, peer, path, or certificate contents here.
-		response = struct {
-			OK    bool   `json:"ok"`
-			Error string `json:"error"`
-		}{false, err.Error()}
+		response = controlErrReply{OK: false, Error: err.Error()}
 	}
-	data, marshalErr := json.Marshal(response)
-	if marshalErr != nil || len(data)+1 > maxControlLine {
-		data = []byte(`{"ok":false,"error":"control response exceeds size limit"}`)
+	buf := controlReplyPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		clear(buf.Bytes())
+		buf.Reset()
+		if buf.Cap() <= controlReplyMaxPoolCap {
+			controlReplyPool.Put(buf)
+		}
+	}()
+	w := limitedBuffer{buf: buf, limit: maxControlLine}
+	encErr := json.NewEncoder(&w).Encode(response)
+	out := buf.Bytes()
+	if encErr != nil || w.overflow || len(out) > maxControlLine {
+		out = controlReplySizeExceeded
 	}
-	_, writeErr := conn.Write(append(data, '\n'))
+	_, writeErr := conn.Write(out)
 	return writeErr
 }
 
@@ -153,15 +213,28 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 	defer conn.Close()
 	conn.SetReadDeadline(time.Now().Add(10 * time.Second))
 	reader := bufio.NewReaderSize(conn, 4096)
-	line, err := readLine(reader, maxControlLine)
+	bufp := controlLinePool.Get().(*[]byte)
+	line, err := readLineInto(reader, *bufp, maxControlLine)
 	if err != nil {
+		*bufp = (*bufp)[:0]
+		controlLinePool.Put(bufp)
 		controlReply(conn, nil, errors.New("invalid control request"))
 		return
 	}
 	var req controlRequest
 	decoder := json.NewDecoder(bytes.NewReader(line))
 	decoder.DisallowUnknownFields()
-	if decoder.Decode(&req) != nil || decoder.Decode(new(any)) != io.EOF || !validControlRequest(req) {
+	decodeErr := decoder.Decode(&req)
+	var eofErr error
+	if decodeErr == nil {
+		eofErr = decoder.Decode(new(any))
+	}
+	clear(line)
+	if cap(line) <= controlLineMaxPoolCap {
+		*bufp = line[:0]
+		controlLinePool.Put(bufp)
+	}
+	if decodeErr != nil || eofErr != io.EOF || !validControlRequest(req) {
 		controlReply(conn, nil, errors.New("invalid control request"))
 		return
 	}
