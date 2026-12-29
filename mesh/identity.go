@@ -124,17 +124,32 @@ func (r *networkRun) serverTLS() *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
 		Certificates: []tls.Certificate{r.identity}, ClientAuth: tls.RequireAnyClientCert,
-		NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true,
+		NextProtos: []string{muxALPN, "http/1.1"}, SessionTicketsDisabled: true,
 		VerifyConnection: func(state tls.ConnectionState) error { return verifyConnectionState(state, nil) },
 	}
 }
 
+// clientTLS is strictly HTTP/1.1 and shared by every non-control-mux route
+// (/v1/discovery, /v1/pair, /v1/share, /v1/context, /v1/ssh, /v1/ssh-info,
+// DialForwarded, DialBulk). Never offer muxALPN here.
 func (r *networkRun) clientTLS(pin []byte) *tls.Config {
 	return &tls.Config{
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
 		Certificates: []tls.Certificate{r.identity}, NextProtos: []string{"http/1.1"},
 		// Application SPKI pins replace public CA/DNS trust. Initial pairing is
 		// provisional until both humans confirm a channel-bound compare code.
+		InsecureSkipVerify: true,
+		VerifyConnection:   func(state tls.ConnectionState) error { return verifyConnectionState(state, pin) },
+	}
+}
+
+// clientMuxTLS is used solely by the paired control-lane dialer. Older servers
+// that do not support noli-mux/1 negotiate http/1.1 on the same TLS handshake
+// and fall back seamlessly to CONNECT /v1/rpc.
+func (r *networkRun) clientMuxTLS(pin []byte) *tls.Config {
+	return &tls.Config{
+		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
+		Certificates: []tls.Certificate{r.identity}, NextProtos: []string{muxALPN, "http/1.1"},
 		InsecureSkipVerify: true,
 		VerifyConnection:   func(state tls.ConnectionState) error { return verifyConnectionState(state, pin) },
 	}

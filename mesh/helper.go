@@ -148,6 +148,20 @@ type networkRun struct {
 	networkMu    sync.Mutex
 	notifiedGen  uint64
 	networkEpoch uint64
+	// Dedicated persistent noli-mux/1 registry (lock order: Node.mu -> muxMu -> sess.mu -> stream.mu -> ctrlMu).
+	muxMu                    sync.Mutex
+	muxClosed                bool
+	muxEpoch                 uint64
+	muxPeerEpoch             map[string]uint64
+	outboundMux              map[string]*muxSession
+	outboundMuxDraining      map[string]map[*muxSession]struct{}
+	outboundMuxTotal         int
+	outboundMuxDialing       map[string]*muxDialFlight
+	muxUnsupported           map[string]muxUnsupportedEntry
+	inboundMux               map[string]map[*muxSession]struct{}
+	inboundMuxTotal          int
+	inboundMuxStreamsTotal   int
+	inboundMuxStreamsPerPeer map[string]int
 }
 
 type Node struct {
@@ -226,6 +240,21 @@ type Node struct {
 	// onSuspendReclaim overrides debug.FreeOSMemory after a suspended run stops
 	// (tests only). Guarded by mu.
 	onSuspendReclaim func()
+	// Test overrides for noli-mux/1 timers and hooks (0/nil uses production defaults).
+	// Guarded by mu.
+	muxKeepaliveInterval time.Duration
+	muxKeepaliveTimeout  time.Duration
+	muxClientIdleTimeout time.Duration
+	muxServerIdleTimeout time.Duration
+	muxWriteTimeout      time.Duration
+	muxFlushInactivity   time.Duration
+	muxFlushMaxDuration  time.Duration
+	muxFinDrainTimeout   time.Duration
+	muxLivenessWindow    time.Duration
+	muxLivenessStaleAge  time.Duration
+	muxUnsupportedTTL    time.Duration
+	muxForceLegacyDial   bool
+	muxOnAcceptDelay     func()
 }
 
 // Option configures Open and OpenController.
@@ -430,6 +459,7 @@ func (h *Node) enable(interactive bool) error {
 	if old != nil {
 		h.run = nil
 		h.replacing = true
+		old.closeAllMux(true)
 		changed = true
 	}
 	h.suspended = false
@@ -597,6 +627,11 @@ func (h *Node) newMeshServer(r *networkRun) {
 	r.server = &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { h.serveMesh(r, w, req) }),
 		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 15 * time.Second,
 		IdleTimeout: 15 * time.Second, MaxHeaderBytes: 8192, ErrorLog: log.New(io.Discard, "", 0),
+		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){
+			muxALPN: func(_ *http.Server, conn *tls.Conn, _ http.Handler) {
+				h.serveMux(r, conn)
+			},
+		},
 		ConnState: func(c net.Conn, state http.ConnState) {
 			h.mu.Lock()
 			defer h.mu.unlockQuiet()
@@ -629,6 +664,9 @@ func (h *Node) runError(r *networkRun, message string) {
 func (h *Node) closeConnectionsLocked() {
 	if h.friendsEnabled {
 		h.resetFriendsLocked("needs_login")
+	}
+	if h.run != nil {
+		h.run.closeAllMux(false)
 	}
 	for conn := range h.connections {
 		conn.Close()
@@ -674,6 +712,7 @@ func offlinePeers(peers map[string]Peer, remember func(Peer) bool) map[string]Pe
 func (h *Node) stopRun(r *networkRun) {
 	r.cancel()
 	r.stopBgFallback()
+	r.closeAllMux(true)
 	h.mu.Lock()
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
@@ -710,6 +749,9 @@ func (h *Node) disconnect() error {
 	if err != nil {
 		message := err.Error()
 		h.lastError = &message
+	}
+	if r != nil {
+		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
@@ -757,6 +799,9 @@ func (h *Node) logout() error {
 	h.run, h.state, h.authURL, h.lastError = nil, "disabled", nil, nil
 	h.udpPort = 0
 	h.suspended = false
+	if r != nil {
+		r.closeAllMux(true)
+	}
 	h.closeConnectionsLocked()
 	h.disk, h.identity, h.id = state, identity, id
 	h.pairs = map[string]*pendingPair{}
@@ -835,6 +880,9 @@ func (h *Node) close() {
 	h.closed = true
 	r := h.run
 	h.run = nil
+	if r != nil {
+		r.closeAllMux(true)
+	}
 	h.closeConnectionsLocked()
 	h.mu.Unlock()
 	if r != nil {

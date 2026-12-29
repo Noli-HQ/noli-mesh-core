@@ -309,6 +309,11 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 					} else {
 						delete(h.disk.Incoming, controllerID)
 					}
+				} else if exists {
+					for live := range h.inbound[controllerID] {
+						live.Close()
+					}
+					r.closeInboundMux(controllerID)
 				}
 				message := err.Error()
 				p.view.State, p.view.Code, p.view.Error = "error", "", &message
@@ -321,6 +326,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 				for live := range h.inbound[controllerID] {
 					live.Close()
 				}
+				r.closeInboundMux(controllerID)
 			}
 			p.view.State, p.view.Code = "complete", ""
 			h.mu.Unlock()
@@ -397,11 +403,16 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 						} else {
 							delete(h.disk.Outgoing, p.view.InstanceID)
 						}
+					} else if exists {
+						r.closeOutboundMux(p.view.InstanceID)
 					}
 					message := err.Error()
 					p.view.State, p.view.Code, p.view.Error = "error", "", &message
 					h.mu.Unlock()
 					return
+				}
+				if exists {
+					r.closeOutboundMux(p.view.InstanceID)
 				}
 				p.view.State, p.view.Code = "complete", ""
 				h.mu.Unlock()

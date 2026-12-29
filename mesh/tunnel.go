@@ -100,7 +100,7 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 }
 
 func (h *Node) dialTunnel(instanceID string) (net.Conn, error) {
-	return h.dialTunnelPath(instanceID, "/v1/rpc", false)
+	return h.dialControlMux(instanceID)
 }
 
 // forwardedHeader marks an RPC tunnel the controller bridges to something other
@@ -108,69 +108,39 @@ func (h *Node) dialTunnel(instanceID string) (net.Conn, error) {
 const forwardedHeader = "Noli-Forwarded"
 
 func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn, error) {
-	r, err := h.currentRun()
-	if err != nil {
-		return nil, err
-	}
+	return h.dialTunnelHTTP(instanceID, path, forwarded)
+}
+
+func (h *Node) dialTunnelHTTP(instanceID, path string, forwarded bool) (net.Conn, error) {
 	h.mu.Lock()
+	r := h.run
+	online := r != nil && h.state == "online"
 	grant, exists := h.disk.Outgoing[instanceID]
+	var globalEpoch, peerEpoch uint64
+	if online && exists {
+		r.muxMu.Lock()
+		globalEpoch = r.muxEpoch
+		peerEpoch = r.muxPeerEpoch[instanceID]
+		r.muxMu.Unlock()
+	}
 	h.mu.unlockQuiet()
+	if !online {
+		return nil, ErrOffline
+	}
 	if !exists {
 		return nil, ErrNotPaired
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
+	return h.dialTunnelHTTPContext(ctx, r, instanceID, path, forwarded, grant, globalEpoch, peerEpoch)
+}
+
+func (h *Node) dialTunnelHTTPContext(ctx context.Context, r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, globalEpoch, peerEpoch uint64) (net.Conn, error) {
 	conn, err := h.dialPeer(ctx, r, grant.PeerID, grant.SPKI)
 	if err != nil {
 		return nil, err
 	}
-	// Everything but a 403, a 501 or a role refusal: offline, stopping, busy, a
-	// dropped answer or a pairing that changed during the request. Retrying
-	// later may succeed.
-	fail := func() (net.Conn, error) {
-		conn.Close()
-		h.untrack(conn)
-		if path == "/v1/ssh" {
-			return nil, errors.New("peer did not open the SSH connection or is offline")
-		}
-		return nil, errors.New("peer did not open the RPC connection or is offline")
-	}
-	extra := ""
-	if forwarded && path == "/v1/rpc" {
-		extra = forwardedHeader + ": 1\r\n"
-	}
-	response, stream, err := requestWith(conn, "CONNECT", path, nil, extra)
-	if err == nil && path == "/v1/ssh" && (response.StatusCode == http.StatusNotImplemented || response.StatusCode == sshRoleRefusal) {
-		conn.Close()
-		h.untrack(conn)
-		if response.StatusCode == sshRoleRefusal {
-			return nil, ErrSSHNotGranted
-		}
-		return nil, ErrSSHUnsupported
-	}
-	// The answer arrived over TLS to the pinned server key, so a 403 is the
-	// paired server itself refusing this controller, never a middlebox.
-	if err == nil && response.StatusCode == http.StatusForbidden {
-		conn.Close()
-		h.untrack(conn)
-		return nil, ErrDenied
-	}
-	if err != nil || response.StatusCode != 200 {
-		return fail()
-	}
-	h.mu.Lock()
-	current, exists := h.disk.Outgoing[instanceID]
-	if !exists || !bytes.Equal(current.SPKI, grant.SPKI) || current.PeerID != grant.PeerID || h.run != r || h.state != "online" {
-		h.mu.unlockQuiet()
-		return fail()
-	}
-	if h.outbound[instanceID] == nil {
-		h.outbound[instanceID] = map[net.Conn]struct{}{}
-	}
-	h.outbound[instanceID][conn] = struct{}{}
-	h.mu.unlockQuiet()
-	conn.SetDeadline(time.Time{})
-	return &tunnelConn{Conn: stream, Node: h, raw: conn, id: instanceID}, nil
+	return h.finishHTTPConnect(r, instanceID, path, forwarded, grant, globalEpoch, peerEpoch, conn)
 }
 
 // Each check reads the local peer list with its own short deadline, tied only
@@ -345,6 +315,9 @@ func (c *tunnelConn) Close() error {
 	c.Node.mu.Lock()
 	delete(c.Node.connections, c.raw)
 	delete(c.Node.outbound[c.id], c.raw)
+	if len(c.Node.outbound[c.id]) == 0 {
+		delete(c.Node.outbound, c.id)
+	}
 	c.Node.mu.unlockQuiet()
 	return err
 }
@@ -375,6 +348,9 @@ func (h *Node) revoke(id string) error {
 	changed = true
 	for conn := range h.inbound[id] {
 		conn.Close()
+	}
+	if h.run != nil {
+		h.run.closeInboundMux(id)
 	}
 	for _, p := range h.pairs {
 		if p.view.Direction == "incoming" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
@@ -429,6 +405,9 @@ func (h *Node) setRole(id, role string) error {
 	for conn := range h.inbound[id] {
 		conn.Close()
 	}
+	if h.run != nil {
+		h.run.closeInboundMux(id)
+	}
 	return err
 }
 
@@ -455,6 +434,10 @@ func (h *Node) forget(id string) error {
 	changed = true
 	for conn := range h.outbound[id] {
 		conn.Close()
+	}
+	delete(h.outbound, id)
+	if h.run != nil {
+		h.run.closeOutboundMux(id)
 	}
 	for _, p := range h.pairs {
 		if p.view.Direction == "outgoing" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {

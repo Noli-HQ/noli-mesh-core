@@ -64,6 +64,7 @@ func (h *Node) settle() {
 // closes once every pending stop has finished.
 func (h *Node) stopSuspendedLocked(r *networkRun) chan struct{} {
 	h.run, h.state, h.authURL, h.lastError = nil, "suspended", nil, nil
+	r.closeAllMux(true)
 	h.closeConnectionsLocked()
 	previous := h.stopping
 	done := make(chan struct{})
