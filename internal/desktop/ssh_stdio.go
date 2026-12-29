@@ -101,12 +101,19 @@ func handshakeSSHStdio(ctx context.Context, conn net.Conn, instanceID string) (n
 	return unwrapBufferedConn(conn, reader), nil
 }
 
+// closeWrite half-closes conn's write side if the underlying transport supports
+// CloseWrite. It returns true whenever CloseWrite is implemented (even if
+// CloseWrite returns ENOTCONN on macOS after the peer already closed with
+// unread bytes buffered, or net.ErrClosed if the reader already closed the
+// socket), so callers do not fall back to Close() and destroy unread receive
+// buffers.
 func closeWrite(conn net.Conn) bool {
 	if pc, ok := conn.(*prefixConn); ok {
 		conn = pc.Conn
 	}
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite() == nil
+		_ = cw.CloseWrite()
+		return true
 	}
 	return false
 }
@@ -203,12 +210,13 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		if readErr == nil && writeErr == nil {
 			remoteClosed.Store(true)
 		}
+		wasLocalClosed := localClosed.Load()
 		_ = stream.Close()
 		if writeErr != nil {
 			readDone <- writeErr
 			return
 		}
-		if readErr != nil && !localClosed.Load() {
+		if readErr != nil && !wasLocalClosed {
 			readDone <- readErr
 			return
 		}

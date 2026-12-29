@@ -13,6 +13,8 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -480,9 +482,72 @@ const friendsGracefulCloseTimeout = 500 * time.Millisecond
 
 func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracefulTimeout time.Duration) {
 	done := make(chan struct{}, 1)
+	var (
+		localWriteFailed atomic.Bool
+		localWriteFailCh = make(chan struct{})
+		localWriteOnce   sync.Once
+	)
+	markLocalWriteFailed := func() {
+		localWriteFailed.Store(true)
+		localWriteOnce.Do(func() { close(localWriteFailCh) })
+	}
+
 	go func() {
-		_, err := copyPooled(client, local)
-		if err == nil && (ctx == nil || ctx.Err() == nil) {
+		bufp := bridgeBufPool.Get().(*[]byte)
+		buf := *bufp
+		var (
+			respBytes      int64
+			localReadErr   error
+			clientWriteErr error
+		)
+		for {
+			n, rerr := local.Read(buf)
+			if n > 0 {
+				respBytes += int64(n)
+				if _, werr := client.Write(buf[:n]); werr != nil {
+					clientWriteErr = werr
+					break
+				}
+			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					localReadErr = rerr
+				}
+				break
+			}
+		}
+		clear(buf)
+		bridgeBufPool.Put(bufp)
+
+		graceful := false
+		if clientWriteErr == nil && (ctx == nil || ctx.Err() == nil) {
+			if localReadErr == nil {
+				graceful = true
+			} else if respBytes > 0 && errors.Is(localReadErr, syscall.ECONNRESET) {
+				// On Linux AF_UNIX, closing an ingress socket after writing an
+				// early HTTP response (e.g., 413/403) while client upload bytes
+				// remain unread produces ECONNRESET after draining the response.
+				// Treat that reset as end-of-response only when correlated with
+				// a local write failure, so mid-response crashes are not masked.
+				if localWriteFailed.Load() {
+					graceful = true
+				} else {
+					var ctxDone <-chan struct{}
+					if ctx != nil {
+						ctxDone = ctx.Done()
+					}
+					timer := time.NewTimer(20 * time.Millisecond)
+					select {
+					case <-localWriteFailCh:
+						graceful = true
+					case <-ctxDone:
+					case <-timer.C:
+					}
+					timer.Stop()
+				}
+			}
+		}
+		if graceful {
 			_ = closeTLSGracefully(ctx, client, gracefulTimeout)
 		} else {
 			_ = forceCloseConn(client)
@@ -499,6 +564,7 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 		if n > 0 {
 			if _, werr := local.Write(buf[:n]); werr != nil {
 				writeErr = werr
+				markLocalWriteFailed()
 				break
 			}
 		}
@@ -520,8 +586,13 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 	case readErr == nil:
 		// Clean client EOF (e.g., TLS CloseWrite() after submitting an HTTP
 		// request): propagate half-close to ingress when supported so any
-		// pending response can finish and send close_notify cleanly.
-		if cw, ok := local.(interface{ CloseWrite() error }); !ok || cw.CloseWrite() != nil {
+		// pending response can finish and send close_notify cleanly. Only fall
+		// back to forceCloseConn when local does not implement CloseWrite()
+		// (not when CloseWrite() returns ENOTCONN on macOS after ingress
+		// already closed with a buffered response).
+		if cw, ok := local.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
 			_ = forceCloseConn(client)
 			_ = forceCloseConn(local)
 		}
