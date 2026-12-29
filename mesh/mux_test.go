@@ -2022,9 +2022,9 @@ func TestMuxStage3CouncilRegressions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		// Flood bytes until server bridgeMux is blocked inside ingress.Write
-		// (TCP loopback buffer is several MiB, or wait: use unit-level net.Pipe
-		// ingress below AND verify end-to-end rawConn.Close releases permits!).
+		// Send payload to the unreading Unix-socket ingress and verify end-to-end
+		// rawConn.Close() recovers server permits cleanly (the zero-buffer net.Pipe
+		// case below deterministically blocks inside ingress.Write).
 		payload := bytes.Repeat([]byte("B"), 64*1024)
 		_, _ = conn.Write(payload)
 
@@ -2446,7 +2446,71 @@ func TestMuxStage3CouncilRegressions(t *testing.T) {
 			t.Fatalf("subsequent read after abrupt close got %v, want io.ErrUnexpectedEOF", err)
 		}
 	})
-}
 
-// Keep unused imports clean if needed.
-var _ = bufio.NewReader
+	t.Run("recv_buf_capacity_clamped_to_initial_window_for_non_power_of_two_frames", func(t *testing.T) {
+		cRaw, sRaw := net.Pipe()
+		srvCh := make(chan *muxStream, 1)
+		srvSess := newMuxSession(sRaw, false, muxConfig{
+			onAccept: func(st *muxStream) (bool, bool) {
+				if st.acceptStream() {
+					srvCh <- st
+					return false, true
+				}
+				return false, false
+			},
+		})
+		defer srvSess.Close()
+		cliSess := newMuxSession(cRaw, true, muxConfig{})
+		defer cliSess.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cSt, err := cliSess.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cSt.Close()
+		sSt := <-srvCh
+		defer sSt.Close()
+
+		// Send five consecutive 24 KiB DATA frames (120 KiB total) without reading:
+		// naive doubling would allocate 192 KiB; capacity MUST stay <= muxInitialWindow (128 KiB).
+		const frameSize = 24 * 1024
+		const numFrames = 5
+		chunk := bytes.Repeat([]byte("N"), frameSize)
+		for range numFrames {
+			if _, err := sSt.Write(chunk); err != nil {
+				t.Fatal(err)
+			}
+			// Wait for each frame to land separately so appendRecvLocked grows per frame.
+			time.Sleep(10 * time.Millisecond)
+		}
+		await(t, func() bool {
+			cSt.mu.Lock()
+			defer cSt.mu.Unlock()
+			return len(cSt.recvBuf)-cSt.recvHead == numFrames*frameSize
+		})
+
+		cSt.mu.Lock()
+		gotCap := cap(cSt.recvBuf)
+		gotLen := len(cSt.recvBuf) - cSt.recvHead
+		cSt.mu.Unlock()
+		if gotCap > muxInitialWindow {
+			t.Fatalf("recvBuf capacity %d exceeds muxInitialWindow %d (len=%d)", gotCap, muxInitialWindow, gotLen)
+		}
+
+		// Zero-length read while data is buffered must return (0, nil), not EOF/UnexpectedEOF.
+		if n, err := cSt.Read(nil); n != 0 || err != nil {
+			t.Fatalf("Read(nil) with buffered data got (%d, %v), want (0, nil)", n, err)
+		}
+
+		// Drain and verify exact payload integrity.
+		got := make([]byte, numFrames*frameSize)
+		if _, err := io.ReadFull(cSt, got); err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(got, bytes.Repeat([]byte("N"), numFrames*frameSize)) {
+			t.Fatal("payload mismatch after clamped recvBuf growth")
+		}
+	})
+}

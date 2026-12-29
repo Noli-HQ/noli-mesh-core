@@ -1343,7 +1343,11 @@ func (s *muxStream) appendRecvLocked(p []byte) {
 		s.recvHead = 0
 	}
 	if len(s.recvBuf)+len(p) > cap(s.recvBuf) {
-		newCap := max(cap(s.recvBuf)*2, len(s.recvBuf)+len(p))
+		need := len(s.recvBuf) + len(p)
+		newCap := max(cap(s.recvBuf)*2, need)
+		if newCap > muxInitialWindow {
+			newCap = max(muxInitialWindow, need)
+		}
 		grown := make([]byte, len(s.recvBuf), newCap)
 		copy(grown, s.recvBuf)
 		clear(s.recvBuf[:cap(s.recvBuf)])
@@ -1961,6 +1965,7 @@ func (s *muxStream) Read(p []byte) (int, error) {
 		s.mu.Lock()
 		closed := s.localClosed || s.aborted
 		remoteRST := s.remoteRST
+		hasData := len(s.recvBuf) > s.recvHead
 		remoteFIN := s.remoteFIN
 		s.mu.Unlock()
 		if closed {
@@ -1968,6 +1973,9 @@ func (s *muxStream) Read(p []byte) (int, error) {
 		}
 		if remoteRST {
 			return 0, io.ErrClosedPipe
+		}
+		if hasData {
+			return 0, nil
 		}
 		if remoteFIN {
 			return 0, io.EOF
