@@ -746,10 +746,10 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 			if h.track(r, candidate) != nil {
 				return nil, errors.New("context peer unavailable")
 			}
-			stop := context.AfterFunc(ctx, func() { candidate.Close() })
+			stop := context.AfterFunc(ctx, func() { _ = forceCloseConn(candidate) })
 			if candidate.HandshakeContext(ctx) != nil {
 				stop()
-				candidate.Close()
+				_ = forceCloseConn(candidate)
 				h.untrack(candidate)
 				continue
 			}
@@ -762,24 +762,24 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		return nil, errors.New("context peer unavailable or identity changed")
 	}
 	defer h.untrack(conn)
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
 	response, _, err := requestWith(conn, "POST", "/v1/context", payload, "Accept-Encoding: gzip\r\n")
 	if err != nil || response.StatusCode != http.StatusOK {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		return nil, errors.New("context request denied or peer unavailable")
 	}
 	// Close conn BEFORE response.Body.Close() on every early/error/overflow exit
 	// so deferred Body.Close can never drain an attacker-controlled remainder.
 	defer func() {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		_ = response.Body.Close()
 	}()
 
 	ceVals := response.Header.Values("Content-Encoding")
 	if len(ceVals) > 1 {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		return nil, errors.New("invalid context response")
 	}
 	encoding := ""
@@ -797,11 +797,11 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		data, readErr = readAllBounded(response.Body, *outBufP, maxContextResponse+1)
 		*outBufP = data
 		if readErr != nil || ctx.Err() != nil {
-			_ = conn.Close()
+			_ = forceCloseConn(conn)
 			return nil, errors.New("context request cancelled or peer unavailable")
 		}
 		if len(data) > maxContextResponse {
-			_ = conn.Close()
+			_ = forceCloseConn(conn)
 			return nil, errors.New("context response exceeds size limit")
 		}
 	case strings.EqualFold(encoding, "gzip"):
@@ -810,12 +810,12 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		*wireBufP = wire
 		if readErr != nil || ctx.Err() != nil {
 			putContextBuf(wireBufP)
-			_ = conn.Close()
+			_ = forceCloseConn(conn)
 			return nil, errors.New("context request cancelled or peer unavailable")
 		}
 		if len(wire) > maxContextCompressedResponse {
 			putContextBuf(wireBufP)
-			_ = conn.Close()
+			_ = forceCloseConn(conn)
 			return nil, errors.New("context response exceeds size limit")
 		}
 		var decErr error
@@ -825,11 +825,11 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		}
 		putContextBuf(wireBufP)
 		if decErr != nil {
-			_ = conn.Close()
+			_ = forceCloseConn(conn)
 			return nil, decErr
 		}
 	default:
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		return nil, errors.New("invalid context response")
 	}
 
@@ -882,7 +882,7 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	if err != nil {
 		return
 	}
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	id := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	h.mu.Lock()
@@ -908,7 +908,7 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	}()
 	conn.SetDeadline(deadline)
 	ingress.SetDeadline(deadline)
-	stop := context.AfterFunc(ctx, func() { ingress.Close(); conn.Close() })
+	stop := context.AfterFunc(ctx, func() { _ = forceCloseConn(ingress); _ = forceCloseConn(conn) })
 	defer stop()
 	go func() { rw.Reader.ReadByte(); cancel() }()
 	preface := struct {

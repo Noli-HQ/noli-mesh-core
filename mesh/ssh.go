@@ -93,7 +93,7 @@ func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	if err != nil {
 		return info, err
 	}
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	response, _, err := request(conn, "GET", "/v1/ssh-info", nil)
 	if err != nil {

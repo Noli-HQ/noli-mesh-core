@@ -117,7 +117,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	keep := false
 	defer func() {
 		if !keep {
-			conn.Close()
+			_ = forceCloseConn(conn)
 			h.untrack(conn)
 		}
 	}()
@@ -234,7 +234,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 	h.mu.Lock()
 	if h.run != r {
 		h.mu.unlockQuiet()
-		conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		return
 	}
@@ -245,7 +245,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		} else {
 			h.mu.unlockQuiet()
 		}
-		conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		return
 	}
@@ -256,7 +256,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		spki: bytes.Clone(cert.RawSubjectPublicKeyInfo), conn: conn, decision: make(chan string, 1)}
 	h.pairs[offer.RequestID] = p
 	h.mu.Unlock()
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	if _, err := rw.WriteString("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n"); err != nil {
 		h.pairFailed(p)
@@ -311,7 +311,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 					}
 				} else if exists {
 					for live := range h.inbound[controllerID] {
-						live.Close()
+						_ = forceCloseConn(live)
 					}
 					r.closeInboundMux(controllerID)
 				}
@@ -324,7 +324,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 			// old one carry its preface, so they close as on revoke.
 			if exists {
 				for live := range h.inbound[controllerID] {
-					live.Close()
+					_ = forceCloseConn(live)
 				}
 				r.closeInboundMux(controllerID)
 			}
@@ -355,7 +355,7 @@ func readPairMessages(conn net.Conn, reader *bufio.Reader) <-chan pairMessage {
 }
 
 func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reader) {
-	defer p.conn.Close()
+	defer forceCloseConn(p.conn)
 	defer h.untrack(p.conn)
 	messages := readPairMessages(p.conn, reader)
 	for {
@@ -405,7 +405,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 						}
 					} else if exists {
 						for live := range h.outbound[p.view.InstanceID] {
-							live.Close()
+							_ = forceCloseConn(live)
 						}
 						delete(h.outbound, p.view.InstanceID)
 						r.closeOutboundMux(p.view.InstanceID)
@@ -417,7 +417,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 				}
 				if exists {
 					for live := range h.outbound[p.view.InstanceID] {
-						live.Close()
+						_ = forceCloseConn(live)
 					}
 					delete(h.outbound, p.view.InstanceID)
 					r.closeOutboundMux(p.view.InstanceID)
@@ -484,7 +484,7 @@ func (h *Node) decidePair(requestID, decision, role string) error {
 	switch decision {
 	case "reject":
 		p.view.State, p.view.Code = "rejected", ""
-		p.conn.Close()
+		_ = forceCloseConn(p.conn)
 		changed = true
 		return nil
 	case "approve":

@@ -62,13 +62,13 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		http.Error(w, "share service unavailable", 503)
 		return
 	}
-	defer local.Close()
+	defer forceCloseConn(local)
 	conn, rw, err := http.NewResponseController(w).Hijack()
 	if err != nil {
 		return
 	}
 	defer h.untrack(conn)
-	defer conn.Close()
+	defer forceCloseConn(conn)
 	// The network half already counts against Mesh's connection limit.
 	h.mu.Lock()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
@@ -138,7 +138,7 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 			return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
 		}
 	}
-	conn.Close()
+	_ = forceCloseConn(conn)
 	h.untrack(conn)
 	return nil, ErrOffline
 }

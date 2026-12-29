@@ -74,7 +74,7 @@ func (f *muxDialFlight) release(h *Node, r *networkRun) {
 	}
 	r.muxMu.Unlock()
 	if orphan != nil {
-		_ = orphan.Close()
+		_ = forceCloseConn(orphan)
 		h.untrack(orphan)
 	}
 }
@@ -728,7 +728,7 @@ func (h *Node) dialPeerMux(ctx context.Context, r *networkRun, peerID string, pi
 
 func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, globalEpoch, peerEpoch uint64, conn *tls.Conn) (net.Conn, error) {
 	fail := func() (net.Conn, error) {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		if path == "/v1/ssh" {
 			return nil, errors.New("peer did not open the SSH connection or is offline")
@@ -741,7 +741,7 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 	}
 	response, stream, err := requestWith(conn, "CONNECT", path, nil, extra)
 	if err == nil && path == "/v1/ssh" && (response.StatusCode == http.StatusNotImplemented || response.StatusCode == sshRoleRefusal) {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		if response.StatusCode == sshRoleRefusal {
 			return nil, ErrSSHNotGranted
@@ -749,7 +749,7 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 		return nil, ErrSSHUnsupported
 	}
 	if err == nil && response.StatusCode == http.StatusForbidden {
-		_ = conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		return nil, ErrDenied
 	}
@@ -926,11 +926,11 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 		r.muxMu.Unlock()
 
 		if unownedLegacy != nil {
-			_ = unownedLegacy.Close()
+			_ = forceCloseConn(unownedLegacy)
 			h.untrack(unownedLegacy)
 		}
 		if orphanConn != nil {
-			_ = orphanConn.Close()
+			_ = forceCloseConn(orphanConn)
 			h.untrack(orphanConn)
 		}
 		if evictedSess != nil {

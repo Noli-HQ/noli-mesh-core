@@ -77,6 +77,80 @@ func (c *prefixConn) Read(p []byte) (int, error) {
 	return c.Conn.Read(p)
 }
 
+func (c *prefixConn) clearPrefix() {
+	c.mu.Lock()
+	clear(c.prefix)
+	c.prefix = nil
+	c.drained.Store(true)
+	c.mu.Unlock()
+}
+
+func (c *prefixConn) Close() error {
+	c.clearPrefix()
+	return forceCloseConn(c.Conn)
+}
+
+// rawUnderlyingConn peels any *prefixConn wrappers and, if the wrapped
+// connection is a *tls.Conn with a non-nil underlying transport, returns that
+// NetConn. Callers use it when teardown must not block on (*tls.Conn).Close()'s
+// synchronous close_notify write. It leaves buffered prefix slices untouched
+// (allocMuxSession calls it while the connection is live) and intentionally
+// does not unwrap *tunnelConn.
+func rawUnderlyingConn(c net.Conn) net.Conn {
+	for {
+		pc, ok := c.(*prefixConn)
+		if !ok || pc == nil || pc.Conn == nil {
+			break
+		}
+		c = pc.Conn
+	}
+	if tc, ok := c.(*tls.Conn); ok && tc != nil {
+		if raw := tc.NetConn(); raw != nil {
+			return raw
+		}
+	}
+	return c
+}
+
+// forceCloseConn tears down c without blocking on (*tls.Conn).Close()'s
+// synchronous close_notify alert write.
+//
+// In Go 1.27 (crypto/tls/conn.go:1470-1483), when no Write is actively in
+// flight and the TCP send buffer is full (or under handleKeyUpdate c.out lock
+// contention), (*tls.Conn).Close() sets a 5 s write deadline and blocks trying
+// to send alertCloseNotify before closing the underlying transport. Forced
+// teardown paths that close tracked connections serially while holding Node.mu
+// (and Node.lifecycle) — closeConnectionsLocked, expireLocked, revoke, setRole,
+// forget, and re-pair evictions — would otherwise stall for up to 5 s per
+// connection.
+//
+// Any *prefixConn wrappers are cleared and peeled before unwrapping *tls.Conn
+// via NetConn(). *tunnelConn intentionally falls through to
+// (*tunnelConn).Close() instead of being unwrapped here, so bridge(tunnel, ...)
+// still untracks c.raw from Node.connections and Node.outbound after closing
+// the underlying transport (maps closed under Node.mu never store *tunnelConn).
+func forceCloseConn(c net.Conn) error {
+	for {
+		if c == nil {
+			return nil
+		}
+		pc, ok := c.(*prefixConn)
+		if !ok {
+			break
+		}
+		if pc == nil {
+			return nil
+		}
+		pc.clearPrefix()
+		c = pc.Conn
+	}
+	raw := rawUnderlyingConn(c)
+	if raw == nil {
+		return nil
+	}
+	return raw.Close()
+}
+
 func unwrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
 	if reader == nil || reader.Buffered() == 0 {
 		return conn
@@ -172,7 +246,7 @@ func (h *Node) track(r *networkRun, conn net.Conn) error {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
-		conn.Close()
+		_ = forceCloseConn(conn)
 		return errors.New("Tailscale is offline")
 	}
 	h.connections[conn] = struct{}{}
@@ -204,7 +278,7 @@ func (h *Node) dialAddresses(ctx context.Context, r *networkRun, addresses []str
 			return nil, err
 		}
 		if err := conn.HandshakeContext(ctx); err != nil {
-			conn.Close()
+			_ = forceCloseConn(conn)
 			h.untrack(conn)
 			continue
 		}
@@ -3457,10 +3531,10 @@ func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin [
 	if err != nil {
 		return discoveredPeer{}, false
 	}
-	stopClose := context.AfterFunc(probeCtx, func() { conn.Close() })
+	stopClose := context.AfterFunc(probeCtx, func() { _ = forceCloseConn(conn) })
 	defer func() {
 		stopClose()
-		conn.Close()
+		_ = forceCloseConn(conn)
 		h.untrack(conn)
 	}()
 	if deadline, ok := probeCtx.Deadline(); ok {
@@ -3596,9 +3670,14 @@ func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
 
 func bridge(left net.Conn, right net.Conn) {
 	done := make(chan struct{}, 1)
-	go func() { copyPooled(left, right); left.Close(); right.Close(); done <- struct{}{} }()
+	go func() {
+		copyPooled(left, right)
+		_ = forceCloseConn(left)
+		_ = forceCloseConn(right)
+		done <- struct{}{}
+	}()
 	copyPooled(right, left)
-	left.Close()
-	right.Close()
+	_ = forceCloseConn(left)
+	_ = forceCloseConn(right)
 	<-done
 }

@@ -402,7 +402,7 @@ func (h *Node) expireLocked() bool {
 	for id, p := range h.pairs {
 		if now >= p.view.ExpiresMS && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "expired", ""
-			p.conn.Close()
+			_ = forceCloseConn(p.conn)
 			changed = true
 		}
 		if now >= p.view.ExpiresMS+int64(pairLifetime/time.Millisecond) {
@@ -641,7 +641,7 @@ func (h *Node) newMeshServer(r *networkRun) {
 			switch state {
 			case http.StateNew:
 				if h.run != r || len(h.connections) >= 512 {
-					c.Close()
+					_ = forceCloseConn(c)
 				} else {
 					h.connections[c] = struct{}{}
 				}
@@ -672,15 +672,15 @@ func (h *Node) closeConnectionsLocked() {
 		h.run.closeAllMux(false)
 	}
 	for conn := range h.connections {
-		conn.Close()
+		_ = forceCloseConn(conn)
 	}
 	for conn := range h.shareIngress {
-		conn.Close()
+		_ = forceCloseConn(conn)
 	}
 	for _, p := range h.pairs {
 		if p.view.State == "pending" || p.view.State == "approved" {
 			p.view.State, p.view.Code = "rejected", ""
-			p.conn.Close()
+			_ = forceCloseConn(p.conn)
 		}
 	}
 	h.disk.Peers = offlinePeers(h.disk.Peers, h.remembersPeerLocked)
