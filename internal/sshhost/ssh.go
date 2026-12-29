@@ -1,11 +1,15 @@
 package sshhost
 
 import (
+	"bytes"
 	"context"
 	"crypto"
+	"crypto/ed25519"
 	"errors"
 	"net"
+	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -18,11 +22,21 @@ const (
 	sshSetupTimeout         = 15 * time.Second
 )
 
+type equalPrivateKey interface {
+	Equal(crypto.PrivateKey) bool
+}
+
+type cachedSSHSigner struct {
+	key    equalPrivateKey
+	signer ssh.Signer
+}
+
 // Host executes SSH sessions as the current, unprivileged desktop user.
 // Application identity authentication and revocation belong to the mesh core.
 type Host struct {
 	tunnels  chan struct{}
 	channels chan struct{}
+	signer   atomic.Pointer[cachedSSHSigner]
 }
 
 func New() *Host {
@@ -44,6 +58,53 @@ func (h *Host) ReserveSSH() (release func(), ok bool) {
 	}
 }
 
+// sshSigner returns a cached ssh.Signer for ed25519.PrivateKey (or
+// *ed25519.PrivateKey) values, rebuilding automatically when the identity key
+// rotates (e.g. across Node.Logout).
+//
+// ed25519.PrivateKey is a []byte and panics under interface == comparison, so
+// lookups compare via Equal(crypto.PrivateKey) bool. Valid pointer inputs are
+// normalized to values and cloned before constructing the signer so caller
+// mutations cannot poison either the cached comparison key or the signer itself.
+// Concurrent rotations follow atomic publication order while equality checks
+// always preserve signing correctness; the cache retains the last ed25519 key
+// until a subsequent ServeSSH observes a rotated key.
+func (h *Host) sshSigner(key crypto.PrivateKey) (ssh.Signer, error) {
+	if key == nil {
+		return nil, errors.New("missing SSH host key")
+	}
+	if edPtr, ok := key.(*ed25519.PrivateKey); ok {
+		if edPtr == nil {
+			return nil, errors.New("missing SSH host key")
+		}
+		key = *edPtr
+	}
+	if ed, ok := key.(ed25519.PrivateKey); ok {
+		if len(ed) != ed25519.PrivateKeySize {
+			return nil, errors.New("invalid ed25519 private key")
+		}
+		if cached := h.signer.Load(); cached != nil && cached.key.Equal(ed) {
+			return cached.signer, nil
+		}
+		cloned := ed25519.PrivateKey(bytes.Clone(ed))
+		signer, err := ssh.NewSignerFromKey(cloned)
+		if err != nil {
+			return nil, err
+		}
+		h.signer.Store(&cachedSSHSigner{key: cloned, signer: signer})
+		return signer, nil
+	}
+	if rv := reflect.ValueOf(key); rv.Kind() == reflect.Pointer && rv.IsNil() {
+		return nil, errors.New("missing SSH host key")
+	}
+	signer, err := ssh.NewSignerFromKey(key)
+	if err != nil {
+		return nil, err
+	}
+	h.signer.Store(nil)
+	return signer, nil
+}
+
 // ServeSSH consumes an already authenticated application tunnel. The private
 // identity key stays within the native Go host and is used only as its SSH key.
 func (h *Host) ServeSSH(parent context.Context, conn net.Conn, key crypto.PrivateKey) {
@@ -51,7 +112,7 @@ func (h *Host) ServeSSH(parent context.Context, conn net.Conn, key crypto.Privat
 	if privilegedProcess() || parent.Err() != nil {
 		return
 	}
-	signer, err := ssh.NewSignerFromKey(key)
+	signer, err := h.sshSigner(key)
 	if err != nil {
 		return
 	}

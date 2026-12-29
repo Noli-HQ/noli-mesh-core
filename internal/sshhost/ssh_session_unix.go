@@ -22,7 +22,7 @@ func sshHome() (string, error) { return os.UserHomeDir() }
 
 func sshTerminalAvailable() bool { return true }
 
-func sftpStream(channel ssh.Channel) io.ReadWriteCloser { return channel }
+func sftpStream(channel ssh.Channel) io.ReadWriteCloser { return newSFTPLimitsShim(channel) }
 
 type sshProcess struct {
 	cmd      *exec.Cmd
@@ -116,7 +116,7 @@ func startSSHProcess(channel ssh.Channel, command string, shellRequest bool, ter
 		process.terminal, process.input = master, master
 		process.outputs = []io.Closer{master}
 		output.Add(1)
-		go func() { defer output.Done(); io.Copy(channel, master) }()
+		go func() { defer output.Done(); copyCoalesced(channel, master, sshChannelDataChunkSize) }()
 		go func() {
 			_, err := io.Copy(master, inputReader)
 			if err == nil {
@@ -156,8 +156,16 @@ func startSSHProcess(channel ssh.Channel, command string, shellRequest bool, ter
 		process.input = stdin
 		process.outputs = []io.Closer{stdout, stderr}
 		output.Add(2)
-		go func() { defer output.Done(); defer stdout.Close(); io.Copy(channel, stdout) }()
-		go func() { defer output.Done(); defer stderr.Close(); io.Copy(channel.Stderr(), stderr) }()
+		go func() {
+			defer output.Done()
+			defer stdout.Close()
+			copyCoalesced(channel, stdout, sshChannelDataChunkSize)
+		}()
+		go func() {
+			defer output.Done()
+			defer stderr.Close()
+			copyCoalesced(channel.Stderr(), stderr, sshChannelExtendedDataChunkSize)
+		}()
 		go func() { defer stdin.Close(); io.Copy(stdin, inputReader) }()
 	}
 	go func() {

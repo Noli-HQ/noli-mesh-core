@@ -52,7 +52,9 @@ func sshHome() (string, error) {
 	return token.GetUserProfileDirectory()
 }
 
-func sftpStream(channel ssh.Channel) io.ReadWriteCloser { return newSFTPDrivePaths(channel) }
+func sftpStream(channel ssh.Channel) io.ReadWriteCloser {
+	return newSFTPDrivePaths(newSFTPLimitsShim(channel))
+}
 
 // sshEnvironment is what the user gets at sign-in, from the machine's and their
 // own registry settings, plus the names the client may set. Nothing of the
@@ -267,9 +269,10 @@ func startSSHProcess(channel ssh.Channel, command string, shellRequest bool, ter
 
 	var output sync.WaitGroup
 	writers := []io.Writer{channel, channel.Stderr()}
+	chunks := []int{sshChannelDataChunkSize, sshChannelExtendedDataChunkSize}
 	for index, reader := range process.outputs {
 		output.Add(1)
-		go func() { defer output.Done(); io.Copy(writers[index], reader) }()
+		go func() { defer output.Done(); copyCoalesced(writers[index], reader, chunks[index]) }()
 	}
 	go func() {
 		io.Copy(process.input, channel)
