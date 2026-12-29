@@ -6,7 +6,32 @@ import (
 	"sync"
 
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
+	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 )
+
+func init() {
+	// The phone enrols only through the system browser. Ambient credentials or
+	// control overrides must never enrol it implicitly (same list as the
+	// desktop helper). Run once at library load (Go snapshots the environment
+	// during runtime init, so later host setenv calls are not seen), and only
+	// unset keys that are actually present to avoid unnecessary C unsetenv(3).
+	for _, key := range []string{
+		"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID",
+		"TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN", "TS_CONTROL_URL", "TS_EXTRA_ARGS",
+	} {
+		if _, set := os.LookupEnv(key); set {
+			os.Unsetenv(key)
+		}
+	}
+	// Mobile C ABI is always protected-only; disable the plaintext netmap disk
+	// cache once at library load so runtime opens never mutate env knobs.
+	// Guard on current value so ios/android builds (where mesh's init already
+	// set it) avoid a redundant second setenv(3).
+	if v, ok := os.LookupEnv("TS_USE_CACHED_NETMAP"); !ok || v != "false" {
+		envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
+	}
+}
 
 // handleTable owns the process's single node slot. Every export leases its
 // node for the whole call; close stops admitting calls, closes the node (so
@@ -16,9 +41,10 @@ import (
 // embedded nodes, not even while one is shutting down. Handles are never
 // reused, so a stale handle cannot reach a later node.
 type handleTable struct {
-	mu    sync.Mutex
-	nodes map[uint64]*openNode
-	last  uint64
+	mu               sync.Mutex
+	nodes            map[uint64]*openNode
+	last             uint64
+	tmpDirConfigured bool
 }
 
 type openNode struct {
@@ -50,7 +76,7 @@ func (t *handleTable) open(dir, name string, keys mesh.KeyProtector) (uint64, er
 	if len(t.nodes) != 0 {
 		return 0, errOneNode
 	}
-	node, err := openController(dir, name, keys)
+	node, err := t.openController(dir, name, keys)
 	if err != nil {
 		return 0, err
 	}
@@ -85,28 +111,32 @@ func (t *handleTable) discard(dir string, keys mesh.KeyProtector) error {
 	return mesh.DiscardProtectedState(dir, keys)
 }
 
-func openController(dir, name string, keys mesh.KeyProtector) (*mesh.Node, error) {
-	// The phone enrols only through the system browser. Ambient credentials or
-	// control overrides must never enrol it implicitly (same list as the
-	// desktop helper).
-	for _, key := range []string{"TS_AUTHKEY", "TS_AUTH_KEY", "TS_CLIENT_SECRET", "TS_CLIENT_ID", "TS_ID_TOKEN", "TS_AUDIENCE", "TSNET_FORCE_LOGIN", "TS_CONTROL_URL", "TS_EXTRA_ARGS"} {
-		os.Unsetenv(key)
-	}
+// openController configures runtime state for a newly opened controller.
+// Caller holds t.mu.
+func (t *handleTable) openController(dir, name string, keys mesh.KeyProtector) (*mesh.Node, error) {
 	node, err := mesh.OpenController(dir, name, mesh.WithKeyProtector(keys))
 	if err != nil {
 		return nil, err
 	}
-	if os.Setenv("TS_LOGS_DIR", logsDir(dir)) != nil {
-		node.Close()
-		return nil, abiError{codeInternal, "cannot configure mesh runtime"}
+	if buildfeatures.HasLogTail {
+		wantLogsDir := logsDir(dir)
+		if os.Getenv("TS_LOGS_DIR") != wantLogsDir {
+			if os.Setenv("TS_LOGS_DIR", wantLogsDir) != nil {
+				node.Close()
+				return nil, abiError{codeInternal, "cannot configure mesh runtime"}
+			}
+		}
 	}
-	// Android's default temporary directory is not writable by apps.
-	if os.Getenv("TMPDIR") == "" {
+	// Android's default temporary directory is not writable by apps. Hosts
+	// should pre-set TMPDIR before loading the library; otherwise configure a
+	// private fallback once.
+	if !t.tmpDirConfigured && os.Getenv("TMPDIR") == "" {
 		tmp := filepath.Join(dir, "tmp")
 		if os.MkdirAll(tmp, 0700) != nil || os.Setenv("TMPDIR", tmp) != nil {
 			node.Close()
 			return nil, abiError{codeStorage, "cannot create mesh runtime directory"}
 		}
+		t.tmpDirConfigured = true
 	}
 	return node, nil
 }

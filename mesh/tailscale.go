@@ -5,13 +5,14 @@ import (
 	"errors"
 	"io/fs"
 	"net"
-	"net/http"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,7 +21,6 @@ import (
 	"tailscale.com/envknob"
 	"tailscale.com/ipn"
 	"tailscale.com/ipn/ipnstate"
-	"tailscale.com/logtail"
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
@@ -51,13 +51,15 @@ var (
 	tunnelMTUOperatorSet   bool
 	tunnelMTUOperatorValue string
 
-	// tsnetEnvMu coordinates process-global Tailscale envknob state with active
-	// tsnet.Server instances. tstun.DefaultTUNMTU reads TS_DEBUG_MTU via
-	// os.Getenv at netstack NIC creation and inject buffer allocation, so
-	// TS_DEBUG_MTU is only mutated when activeTsnetServers == 0 to avoid
-	// desynchronizing a running or starting stack (and never mutated at runtime
-	// on mobile CGO builds). Group 2 reuses tsnetEnvMu for protected-store
-	// TS_USE_CACHED_NETMAP coordination.
+	// tsnetEnvMu coordinates process-global Tailscale envknob state
+	// (TS_DEBUG_MTU and TS_USE_CACHED_NETMAP) with active tsnet.Server
+	// instances. tstun.DefaultTUNMTU reads TS_DEBUG_MTU via os.Getenv at
+	// netstack NIC creation and inject buffer allocation, so TS_DEBUG_MTU is
+	// only mutated when activeTsnetServers == 0 to avoid desynchronizing a
+	// running or starting stack (and never mutated at runtime on mobile CGO
+	// builds). Lock order: never acquire tsnetEnvMu while holding
+	// tailscaleBackend.mu, and never hold tailscaleBackend.mu across
+	// tsnet.Server.Close or IPN bus watcher teardown.
 	tsnetEnvMu         sync.Mutex
 	activeTsnetServers int
 	activeTsnetMTU     string
@@ -88,14 +90,15 @@ func init() {
 		envknob.Setenv(tunnelMTUKnob, vpnTunnelSafeMTU)
 		activeTsnetMTU = vpnTunnelSafeMTU
 	}
-	// Never upload Tailscale client logs. tsnet always starts a logtail uploader to
-	// log.tailscale.com and has no opt-out field. logtail.Disable drops new
-	// entries process-wide; NoLogsNoSupport also makes tsnet's logtail transport a
-	// no-op, stops netlog and reports the opt-out to control. Control's own
-	// DisableLogTail directive applies this pair. Set both before any
-	// tsnet.Server exists, independent of the host environment.
+	// Never upload Tailscale client logs. Release builds compile with
+	// ts_omit_logtail so tsnet.Server.startLogger and ipnlocal.sockstatLogger
+	// are compiled out completely (no logtail uploader, no filch files or
+	// deleted FDs). Untagged builds also disable logtail process-wide via
+	// disableLogtail(). NoLogsNoSupport keeps tsnet's log transport a no-op,
+	// stops netlog and reports the opt-out to control on every build. Set both
+	// before any tsnet.Server exists, independent of the host environment.
 	envknob.SetNoLogsNoSupport()
-	logtail.Disable()
+	disableLogtail()
 }
 
 func desiredTunnelMTU(friendsEnabled bool) string {
@@ -187,13 +190,43 @@ const policyRequiresLogsMessage = "This tailnet requires Tailscale network flow 
 	"Noli never uploads Tailscale logs, so it cannot connect to this tailnet. Ask the tailnet admin to turn off " +
 	"network flow logging, then disconnect and reconnect, or log out and use a different tailnet."
 
-// tsnet.Server.Start creates these outside `go test`: the logtail identity
-// (PrivateID) and the filch upload buffer. logtail.Disable does not stop a
-// started logger draining lines already buffered by an older release; only the
-// no-op transport drops them. Remove them so no log identity or buffered lines
-// stay at rest and no stale line depends on that single layer. Nothing reads
-// these files after Start returns.
+// Untagged non-test builds of tsnet.Server.Start (and pre-upgrade installs
+// from earlier releases) can create these files: the logtail identity
+// (PrivateID) and the filch upload buffer. Release builds omit logtail
+// completely via ts_omit_logtail, and Tailscale v1.106.8's logtail.Disable
+// stops a disabled uploader from draining buffered lines too. Keep removing
+// these files so legacy state on disk is purged and no log identity or
+// buffered lines stay at rest.
 var tailscaleLogFiles = []string{"tailscaled.log.conf", "tailscaled.log1.txt", "tailscaled.log2.txt"}
+
+const udpPortHintFile = "udp-port"
+
+func readUDPPortHint(dir string) uint16 {
+	data, present, err := readPrivateFile(filepath.Join(dir, udpPortHintFile), 16)
+	if err != nil || !present || len(data) == 0 {
+		return 0
+	}
+	for _, b := range data {
+		if b < '0' || b > '9' {
+			return 0
+		}
+	}
+	n, err := strconv.ParseUint(string(data), 10, 16)
+	if err != nil || n == 0 {
+		return 0
+	}
+	return uint16(n)
+}
+
+func writeUDPPortHint(dir string, port uint16, syncFn func(*os.File) error) error {
+	if port == 0 {
+		return nil
+	}
+	if syncFn == nil {
+		syncFn = (*os.File).Sync
+	}
+	return writePrivateFile(dir, udpPortHintFile, []byte(strconv.Itoa(int(port))), syncFn)
+}
 
 func removeTailscaleLogState(dir string) error {
 	for _, name := range tailscaleLogFiles {
@@ -242,6 +275,11 @@ const stateStorageFailed = "storage_failed"
 type tailscaleBackend struct {
 	onTailnet   func(string)
 	onSelf      func()
+	onPort      func(uint16)
+	onLogout    func(error)
+	syncFile    func(*os.File) error
+	startServer func(*tsnet.Server) error
+	targetGOOS  string
 	funnelStart context.Context
 	server      *tsnet.Server
 	protected   *protectedTailscale
@@ -255,7 +293,9 @@ type tailscaleBackend struct {
 	started       bool
 	pendingKick   bool
 	watchCancel   context.CancelFunc
+	watcher       *local.IPNBusWatcher
 	watchDone     chan struct{}
+	watchMu       sync.Mutex
 	closeMu       sync.Mutex
 	mu            sync.RWMutex
 	client        *local.Client
@@ -279,7 +319,9 @@ func (b *tailscaleBackend) releaseTsnetEnv() {
 	tsnetEnvMu.Lock()
 	if b.envHeld {
 		b.envHeld = false
-		activeTsnetServers--
+		if activeTsnetServers > 0 {
+			activeTsnetServers--
+		}
 	}
 	tsnetEnvMu.Unlock()
 }
@@ -300,6 +342,7 @@ func (b *tailscaleBackend) acquireTsnetEnv() error {
 		releaseReservationLocked(res)
 		b.reservation = nil
 	}
+	// Validate all process-wide env preconditions before mutating any envknob.
 	if allowRuntimeTunnelMTUMutation && !tunnelMTUOperatorSet {
 		for _, pending := range pendingTsnetRes {
 			// Skip this backend's own reservation and any pending replacement
@@ -317,15 +360,20 @@ func (b *tailscaleBackend) acquireTsnetEnv() error {
 			releaseOwn()
 			return errConflictingTunnelMTU
 		}
-		if activeTsnetServers == 0 && activeTsnetMTU != mtu {
-			envknob.Setenv(tunnelMTUKnob, mtu)
-			activeTsnetMTU = mtu
-		}
 	}
-	if b.protected != nil && os.Getenv("TS_USE_CACHED_NETMAP") != "false" {
+	needDisableCachedNetmap := b.protected != nil && envknob.BoolDefaultTrue("TS_USE_CACHED_NETMAP")
+	if needDisableCachedNetmap && activeTsnetServers > 0 {
 		// The netmap disk cache is a plaintext file under Dir outside Store.
-		// Protected processes never write it. Serialized under tsnetEnvMu;
-		// Wave 1 Group 2 extends active-server/mobile coordination on this lock.
+		// Protected processes never write it; fail closed if another server is
+		// concurrently active rather than mutating process-wide env knobs live.
+		releaseOwn()
+		return errors.New("cannot start protected embedded Tailscale while another server is active")
+	}
+	if allowRuntimeTunnelMTUMutation && !tunnelMTUOperatorSet && activeTsnetServers == 0 && activeTsnetMTU != mtu {
+		envknob.Setenv(tunnelMTUKnob, mtu)
+		activeTsnetMTU = mtu
+	}
+	if needDisableCachedNetmap {
 		envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
 	}
 	releaseOwn()
@@ -342,6 +390,7 @@ type protectedTailscale struct {
 // newBackend builds the run's backend; protected stores seal tsnet's state.
 func (s *stateStore) newBackend(name string) networkBackend {
 	backend := newTailscaleBackend(s.dir, name).(*tailscaleBackend)
+	backend.syncFile = s.sync
 	if s.protector != nil {
 		backend.protected = &protectedTailscale{key: s.key, sync: s.sync}
 	}
@@ -349,12 +398,73 @@ func (s *stateStore) newBackend(name string) networkBackend {
 }
 
 func newTailscaleBackend(dir, name string) networkBackend {
-	return &tailscaleBackend{server: &tsnet.Server{
-		// Keep the app-owned node distinct from a system Tailscale installation.
-		Dir: filepath.Join(dir, "tailscale"), Hostname: "noli-" + name,
-		ControlURL: "https://controlplane.tailscale.com",
-		UserLogf:   func(string, ...any) {}, Logf: func(string, ...any) {},
-	}}
+	return &tailscaleBackend{
+		syncFile: (*os.File).Sync,
+		server: &tsnet.Server{
+			// Keep the app-owned node distinct from a system Tailscale installation.
+			Dir: filepath.Join(dir, "tailscale"), Hostname: "noli-" + name,
+			ControlURL: "https://controlplane.tailscale.com",
+			UserLogf:   func(string, ...any) {}, Logf: func(string, ...any) {},
+		},
+	}
+}
+
+func isMobileGOOS(goos string) bool {
+	return goos == "ios" || goos == "android"
+}
+
+func (b *tailscaleBackend) persistUDPPortOnDisk() bool {
+	goos := b.targetGOOS
+	if goos == "" {
+		goos = runtime.GOOS
+	}
+	return b.protected == nil && !isMobileGOOS(goos)
+}
+
+func (b *tailscaleBackend) localUDPPort() uint16 {
+	b.mu.RLock()
+	srv := b.server
+	b.mu.RUnlock()
+	if srv == nil {
+		return 0
+	}
+	sys := srv.Sys()
+	if sys == nil {
+		return 0
+	}
+	ms, ok := sys.MagicSock.GetOK()
+	if !ok || ms == nil {
+		return 0
+	}
+	return ms.LocalPort()
+}
+
+func (b *tailscaleBackend) hasLiveClient() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.client != nil
+}
+
+func (b *tailscaleBackend) stopWatcher() {
+	b.watchMu.Lock()
+	defer b.watchMu.Unlock()
+	b.mu.Lock()
+	watchCancel := b.watchCancel
+	watcher := b.watcher
+	watchDone := b.watchDone
+	b.watchCancel = nil
+	b.watcher = nil
+	b.watchDone = nil
+	b.mu.Unlock()
+	if watchCancel != nil {
+		watchCancel()
+	}
+	if watcher != nil {
+		_ = watcher.Close()
+	}
+	if watchDone != nil {
+		<-watchDone
+	}
 }
 
 func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update func(string, string)) error {
@@ -365,46 +475,79 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	if err := removeTailscaleLogState(b.server.Dir); err != nil {
 		return errors.New("cannot clear Tailscale log state")
 	}
+	var sealedStore ipn.StateStore
+	var savedPort uint16
 	if b.protected != nil {
 		store, err := openSealedTailscaleStore(b.server.Dir, b.protected.key, b.protected.sync, func() { update(stateStorageFailed, "") })
 		if err != nil {
 			return errors.New("cannot read protected Tailscale state")
 		}
-		b.server.Store = store
+		sealedStore = store
+		b.server.Store = sealedStore
+	} else if b.persistUDPPortOnDisk() {
+		savedPort = readUDPPortHint(b.server.Dir)
+		if b.server.Port == 0 && savedPort != 0 {
+			b.server.Port = savedPort
+		}
 	}
 	if err := b.acquireTsnetEnv(); err != nil {
 		return err
 	}
+
+	startFn := b.startServer
+	if startFn == nil {
+		startFn = (*tsnet.Server).Start
+	}
 	b.mu.Lock()
 	b.initialized = true
+	srv := b.server
 	b.mu.Unlock()
 	// On any startup failure after acquiring the tsnet env slot, tear down the
 	// server (if initialized), cancel and join the status watcher so no late
-	// callback can overwrite runError, and release activeTsnetServers. Leaving
-	// b.client pointing at a closed server means any subsequent best-effort
-	// logout or clearFunnel fails cleanly rather than touching a dead stack.
+	// callback can overwrite runError, and release activeTsnetServers — except
+	// when ctx was cancelled after Start() succeeded and b.client is live, so
+	// Node.logout() can still deliver bounded best-effort provider logout
+	// before close() tears everything down.
 	ok := false
 	defer func() {
 		if !ok {
+			if ctx.Err() != nil && b.hasLiveClient() {
+				b.stopWatcher()
+				return
+			}
 			b.close()
 		}
 	}()
-	if err := b.server.Start(); err != nil {
-		return errors.New("cannot start embedded Tailscale")
-	}
-	if err := removeTailscaleLogState(b.server.Dir); err != nil {
-		return errors.New("cannot clear Tailscale log state")
-	}
-	b.mu.Lock()
-	b.started = true
-	kick := b.pendingKick
-	b.mu.Unlock()
-	if kick {
-		if err := b.networkChanged(); err != nil {
-			return err
+	if err := startFn(srv); err != nil {
+		// magicsock.bindSocket already retries [requestedPort, currentPort, 0],
+		// so a busy UDP port normally falls back inside Start. If Start still
+		// fails with a non-zero requested port while not cancelled, close the
+		// failed server and retry once on a fresh Server with Port: 0 and clean
+		// Store (never copying a desktop FileStore mutated by the failed Start).
+		if srv.Port != 0 && ctx.Err() == nil {
+			if srv.Sys() != nil {
+				_ = srv.Close()
+			}
+			fresh := &tsnet.Server{
+				Dir:        srv.Dir,
+				Hostname:   srv.Hostname,
+				ControlURL: srv.ControlURL,
+				UserLogf:   srv.UserLogf,
+				Logf:       srv.Logf,
+				Store:      sealedStore,
+				Port:       0,
+			}
+			b.mu.Lock()
+			b.server = fresh
+			b.mu.Unlock()
+			srv = fresh
+			err = startFn(srv)
+		}
+		if err != nil {
+			return errors.New("cannot start embedded Tailscale")
 		}
 	}
-	inMemory, err := b.server.LocalClient()
+	inMemory, err := srv.LocalClient()
 	if err != nil {
 		return errors.New("cannot access embedded Tailscale")
 	}
@@ -418,12 +561,37 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	if b.onSelf != nil {
 		// ListenFunnel uses tsnet's own LocalClient. Configure it before first use,
 		// keeping the Mesh status watcher on the separate client above.
-		inMemory.OmitAuth = true
-		inMemory.Transport = funnelTransport{b, &http.Transport{DialContext: inMemory.Dial, DisableKeepAlives: true}}
+		configureFunnelClient(inMemory, b)
 	}
 	b.mu.Lock()
 	b.client = client
+	b.started = true
+	kick := b.pendingKick
 	b.mu.Unlock()
+	if err := removeTailscaleLogState(srv.Dir); err != nil {
+		return errors.New("cannot clear Tailscale log state")
+	}
+	if err := ctx.Err(); err != nil {
+		// Keep b.server and b.client live so Node.logout() can still deliver
+		// bounded best-effort provider logout before close() tears down, while
+		// skipping port persistence and watcher startup for the cancelled run.
+		return err
+	}
+	// Record the startup-bound UDP port hint; if magicsock later rebinds at
+	// runtime, the hint updates on the next start.
+	if actual := b.localUDPPort(); actual != 0 {
+		if b.onPort != nil {
+			b.onPort(actual)
+		}
+		if b.persistUDPPortOnDisk() && actual != savedPort {
+			_ = writeUDPPortHint(srv.Dir, actual, b.syncFile)
+		}
+	}
+	if kick {
+		if err := b.networkChanged(); err != nil {
+			return err
+		}
+	}
 	if err := b.startWatcher(ctx, client, update); err != nil {
 		return err
 	}
@@ -444,18 +612,19 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 }
 
 func (b *tailscaleBackend) startWatcher(ctx context.Context, client *local.Client, update func(string, string)) error {
-	watchCtx, cancelWatch := context.WithCancel(ctx)
+	watchCtx, watchCancel := context.WithCancel(ctx)
 	// A cached or early netmap can be refused inside Start, before this watcher
 	// exists; that ErrMessage is not replayed, so the first (initial) notification
 	// always reconciles against the node's own capabilities.
 	watcher, err := client.WatchIPNBus(watchCtx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyNoNetMap)
 	if err != nil {
-		cancelWatch()
+		watchCancel()
 		return errors.New("cannot watch embedded Tailscale")
 	}
 	watchDone := make(chan struct{})
 	b.mu.Lock()
-	b.watchCancel = cancelWatch
+	b.watchCancel = watchCancel
+	b.watcher = watcher
 	b.watchDone = watchDone
 	b.mu.Unlock()
 	go func() {
@@ -724,7 +893,10 @@ func (b *tailscaleBackend) peerID(ctx context.Context, address string, requireSa
 	}
 	return string(who.Node.StableID), nil
 }
-func (b *tailscaleBackend) logout(ctx context.Context) error {
+func (b *tailscaleBackend) logout(ctx context.Context) (err error) {
+	if b.onLogout != nil {
+		defer func() { b.onLogout(err) }()
+	}
 	client, err := b.localClient()
 	if err != nil {
 		return err
@@ -765,26 +937,17 @@ func (b *tailscaleBackend) networkChanged() error {
 func (b *tailscaleBackend) close() {
 	b.closeMu.Lock()
 	defer b.closeMu.Unlock()
+	b.stopWatcher()
 	b.mu.Lock()
 	initialized := b.initialized
+	srv := b.server
 	b.initialized = false
 	b.started = false
-	watchCancel := b.watchCancel
-	b.watchCancel = nil
-	watchDone := b.watchDone
-	b.watchDone = nil
+	b.client = nil
 	b.mu.Unlock()
 	defer b.releaseReservation()
 	defer b.releaseTsnetEnv()
-	if watchCancel != nil {
-		watchCancel()
-	}
-	// tsnet.Server.close dereferences s.sys.Bus unconditionally, whereas early
-	// Start errors can return before s.sys is assigned.
-	if initialized && b.server != nil && b.server.Sys() != nil {
-		b.server.Close()
-	}
-	if watchDone != nil {
-		<-watchDone
+	if initialized && srv != nil && srv.Sys() != nil {
+		_ = srv.Close()
 	}
 }

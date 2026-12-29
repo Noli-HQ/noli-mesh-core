@@ -1191,6 +1191,9 @@ func TestWaitServerLocalTransitionsReplacementAndRevalidation(t *testing.T) {
 		}
 		for _, tc := range modes {
 			t.Run(tc.name, func(t *testing.T) {
+				if tc.friends && !friendsSupported {
+					t.Skip("friends unavailable in this build")
+				}
 				spki := []byte("paired-replace-" + tc.name)
 				serverID := fingerprint(spki)
 				var (

@@ -134,6 +134,9 @@ type Node struct {
 	contextActive     int
 	closed            bool
 	controller        bool
+	// udpPort caches the last locally bound Tailscale UDP port in memory across
+	// Suspend/Resume (cleared on Logout). Guarded by mu.
+	udpPort uint16
 	// newBackend builds each run's network backend from this node's store.
 	newBackend func() networkBackend
 	// suspended is set by Suspend until Resume, Enable, Disconnect or Logout.
@@ -210,18 +213,29 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 	h := &Node{store: store, disk: state, identity: identity, id: id, name: cleanName(name), host: host,
 		state: "disabled", pairs: map[string]*pendingPair{}, connections: map[net.Conn]struct{}{},
 		inbound: map[string]map[net.Conn]struct{}{}, outbound: map[string]map[net.Conn]struct{}{}, controller: controller}
-	if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
-		public, _, err := readPrivateFile(filepath.Join(dir, "public-name"), 63)
-		if err != nil || len(public) > 0 && !validPublicName(string(public)) {
-			store.close()
-			return nil, ErrStateUnreadable
+	if friendsSupported {
+		if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
+			public, _, err := readPrivateFile(filepath.Join(dir, "public-name"), 63)
+			if err != nil || len(public) > 0 && !validPublicName(string(public)) {
+				store.close()
+				return nil, ErrStateUnreadable
+			}
+			h.friends = FriendsStatus{State: "off", PublicName: string(public)}
 		}
-		h.friends = FriendsStatus{State: "off", PublicName: string(public)}
 	}
 	h.newBackend = func() networkBackend {
 		b := store.newBackend(h.name)
-		if h.friends.PublicName != "" {
-			b.(*tailscaleBackend).server.Hostname = h.friends.PublicName
+		h.mu.Lock()
+		publicName := h.friends.PublicName
+		udpPort := h.udpPort
+		h.mu.unlockQuiet()
+		if tb, ok := b.(*tailscaleBackend); ok {
+			if publicName != "" {
+				tb.server.Hostname = publicName
+			}
+			if udpPort != 0 {
+				tb.server.Port = udpPort
+			}
 		}
 		return b
 	}
@@ -398,6 +412,15 @@ func (h *Node) startRunWithReservation(backend networkBackend, interactive bool,
 			} else {
 				h.mu.unlockQuiet()
 			}
+		}
+	}
+	if b, ok := backend.(*tailscaleBackend); ok {
+		b.onPort = func(port uint16) {
+			h.mu.Lock()
+			if h.run == r {
+				h.udpPort = port
+			}
+			h.mu.unlockQuiet()
 		}
 	}
 
@@ -656,6 +679,7 @@ func (h *Node) logout() error {
 	}
 	r := h.run
 	h.run, h.state, h.authURL, h.lastError = nil, "disabled", nil, nil
+	h.udpPort = 0
 	h.suspended = false
 	h.closeConnectionsLocked()
 	h.disk, h.identity, h.id = state, identity, id

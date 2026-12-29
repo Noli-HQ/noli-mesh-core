@@ -3,6 +3,7 @@
 package mesh
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -26,6 +27,7 @@ import (
 	"tailscale.com/client/local"
 	"tailscale.com/derp/derpserver"
 	"tailscale.com/envknob"
+	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/ipn/ipnstate"
 	"tailscale.com/ipn/store/mem"
 	"tailscale.com/net/netmon"
@@ -33,6 +35,7 @@ import (
 	"tailscale.com/net/stun/stuntest"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -51,7 +54,7 @@ func localDERPMap(t *testing.T) *tailcfg.DERPMap {
 	t.Cleanup(server.Close)
 	stun, stopSTUN := stuntest.Serve(t)
 	t.Cleanup(stopSTUN)
-	return &tailcfg.DERPMap{Regions: map[int]*tailcfg.DERPRegion{1: {RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{{
+	return &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{1: {RegionID: 1, RegionCode: "test", Nodes: []*tailcfg.DERPNode{{
 		Name: "t1", RegionID: 1, HostName: "127.0.0.1", IPv4: "127.0.0.1", IPv6: "none", STUNTestIP: "127.0.0.1",
 		STUNPort: stun.Port, DERPPort: server.Listener.Addr().(*net.TCPAddr).Port, InsecureForTests: true,
 	}}}}}
@@ -176,6 +179,9 @@ func TestAuditLogTailnetReportsPolicyStatus(t *testing.T) {
 // inside tsnet Start, before the status watcher exists: a node allowed to cache
 // netmaps restarts offline and upstream refuses the cached audit-log netmap.
 func TestCachedAuditLogNetmapReportsPolicyAtStart(t *testing.T) {
+	if !buildfeatures.HasCacheNetMap {
+		t.Skip("netmap disk cache omitted by build tags")
+	}
 	control := startTestControl(t)
 	dir := privateTemp(t)
 	run := startPolicyRun(t, dir, control.HTTPTestServer.URL)
@@ -230,7 +236,13 @@ func TestEmbeddedLocalAPIStartsNoProcesses(t *testing.T) {
 	if err := run.backend.logout(ctx); err != nil {
 		t.Fatal(err)
 	}
+	stopStart := time.Now()
 	run.stop()
+	stopElapsed := time.Since(stopStart)
+	t.Logf("shutdown completed in %v", stopElapsed)
+	if stopElapsed >= 4*time.Second {
+		t.Fatalf("embedded Tailscale shutdown stalled: took %v (limit 4s)", stopElapsed)
+	}
 	if record, err := os.ReadFile(started); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("embedded LocalAPI started a process: %q (%v)", record, err)
 	}
@@ -266,6 +278,841 @@ func TestEmbeddedTailscalePacketsFitVPNTunnel(t *testing.T) {
 	}
 	if wire := tstun.TUNToWireMTU(inner); wire > vpnTunnelMTU {
 		t.Fatalf("embedded Tailscale wire MTU = %d, exceeds a %d-byte VPN tunnel", wire, vpnTunnelMTU)
+	}
+}
+
+func restoreCachedNetmapEnv(t *testing.T) {
+	t.Helper()
+	prev, had := os.LookupEnv("TS_USE_CACHED_NETMAP")
+	t.Cleanup(func() {
+		envknob.Setenv("TS_USE_CACHED_NETMAP", prev)
+		if !had {
+			_ = os.Unsetenv("TS_USE_CACHED_NETMAP")
+		}
+	})
+}
+
+func activeTsnetCount() int {
+	tsnetEnvMu.Lock()
+	defer tsnetEnvMu.Unlock()
+	return activeTsnetServers
+}
+
+func hasNetmapCacheFile(tsDir string) bool {
+	found := false
+	_ = filepath.WalkDir(tsDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.Contains(filepath.ToSlash(path), "/netmap-cache/") {
+			if info, statErr := d.Info(); statErr == nil && info.Size() > 0 {
+				found = true
+				return fs.SkipAll
+			}
+		}
+		return nil
+	})
+	return found
+}
+
+// TestPersistedUDPPortFastRestart verifies desktop UDP port persistence
+// (dir/tailscale/udp-port, mode 0600), zero rewrite when the bound port is
+// unchanged, direct cached-netmap consumption ("loaded netmap from disk cache"),
+// and fast authenticated peer connectivity while control is paused.
+func TestPersistedUDPPortFastRestart(t *testing.T) {
+	if !buildfeatures.HasCacheNetMap {
+		t.Skip("netmap disk cache omitted by build tags")
+	}
+	restoreCachedNetmapEnv(t)
+	envknob.Setenv("TS_USE_CACHED_NETMAP", "true")
+
+	var paused atomic.Bool
+	control := &testcontrol.Server{DERPMap: localDERPMap(t), Logf: logger.Discard}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if paused.Load() {
+			http.Error(w, "control paused", http.StatusServiceUnavailable)
+			return
+		}
+		control.ServeHTTP(w, r)
+	}))
+	control.HTTPTestServer = srv
+	srv.Start()
+	t.Cleanup(srv.Close)
+
+	peer := startPolicyRun(t, privateTemp(t), srv.URL)
+	peer.await("online")
+	ln, err := peer.backend.listen()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { ln.Close() })
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 4)
+				if _, err := io.ReadFull(conn, buf); err == nil {
+					_, _ = conn.Write(buf)
+				}
+			}(c)
+		}
+	}()
+	peerV4, _ := peer.backend.server.TailscaleIPs()
+	peerAddr := net.JoinHostPort(peerV4.String(), meshPort)
+
+	clientDir := privateTemp(t)
+	first := startPolicyRun(t, clientDir, srv.URL)
+	first.await("online")
+	control.SetNodeCapMap(first.nodeKey(), tailcfg.NodeCapMap{tailcfg.NodeAttrCacheNetworkMaps: nil})
+
+	// Establish a direct path and wait for both peer visibility and disk cache write.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	firstClient, err := first.backend.localClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for {
+		pong, pingErr := firstClient.Ping(ctx, peerV4, tailcfg.PingDisco)
+		if pingErr == nil && pong.Endpoint != "" && hasNetmapCacheFile(first.backend.server.Dir) {
+			break
+		}
+		if ctx.Err() != nil {
+			t.Fatalf("timed out waiting for direct path and netmap disk cache: ping=%v", pingErr)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	firstPort := first.backend.localUDPPort()
+	if firstPort == 0 {
+		t.Fatal("first run bound local UDP port 0")
+	}
+	hintPath := filepath.Join(first.backend.server.Dir, udpPortHintFile)
+	info, err := os.Lstat(hintPath)
+	if err != nil {
+		t.Fatalf("udp-port hint missing: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("udp-port permissions = %#o, want 0600", info.Mode().Perm())
+	}
+	if got := readUDPPortHint(first.backend.server.Dir); got != firstPort {
+		t.Fatalf("saved udp-port = %d, want %d", got, firstPort)
+	}
+	first.stop()
+
+	// Pause control so the restarted node cannot fetch a fresh netmap: it must
+	// consume its cached netmap from disk and reuse the saved local UDP port.
+	paused.Store(true)
+	srv.CloseClientConnections()
+
+	var logMu sync.Mutex
+	var logs bytes.Buffer
+	var syncCalls atomic.Int64
+	restarted := newTailscaleBackend(clientDir, "policy").(*tailscaleBackend)
+	restarted.server.ControlURL = srv.URL
+	restarted.server.Logf = func(format string, args ...any) {
+		logMu.Lock()
+		fmt.Fprintf(&logs, format+"\n", args...)
+		logMu.Unlock()
+	}
+	restarted.syncFile = func(f *os.File) error {
+		syncCalls.Add(1)
+		return f.Sync()
+	}
+	rCtx, rCancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		rCancel()
+		restarted.close()
+	})
+	startAt := time.Now()
+	if err := restarted.start(rCtx, false, func(string, string) {}); err != nil {
+		t.Fatalf("restarted backend failed to start: %v", err)
+	}
+	if gotPort := restarted.localUDPPort(); gotPort != firstPort {
+		t.Fatalf("restarted local UDP port = %d, want persisted %d", gotPort, firstPort)
+	}
+	if syncCalls.Load() != 0 {
+		t.Fatalf("unchanged UDP port triggered %d hint writes, want 0", syncCalls.Load())
+	}
+
+	logMu.Lock()
+	captured := logs.String()
+	logMu.Unlock()
+	if !strings.Contains(captured, "loaded netmap from disk cache") {
+		t.Fatalf("restarted node did not log disk netmap cache load; logs:\n%s", captured)
+	}
+
+	// Prove immediate peer traffic works using only the cached netmap while control is paused.
+	dialCtx, dialCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dialCancel()
+	conn, err := restarted.dial(dialCtx, peerAddr)
+	if err != nil {
+		t.Fatalf("dial over cached netmap while control paused failed: %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	reply := make([]byte, 4)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("cached-netmap reply failed: %v", err)
+	}
+	if string(reply) != "ping" {
+		t.Fatalf("reply = %q, want %q", reply, "ping")
+	}
+	elapsed := time.Since(startAt)
+	t.Logf("cached-netmap persisted-port restart + first reply completed in %v (port %d)", elapsed, firstPort)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("persisted-port cached restart stalled: took %v", elapsed)
+	}
+}
+
+// TestPersistedUDPPortBusyFallsBackToEphemeral exercises upstream
+// magicsock.bindSocket's internal [requestedPort, currentPort, 0] fallback when
+// the saved UDP4 port is occupied by another listener, and verifies that the
+// desktop udp-port hint is rewritten to the newly bound ephemeral port.
+func TestPersistedUDPPortBusyFallsBackToEphemeral(t *testing.T) {
+	occupied, err := net.ListenPacket("udp4", ":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer occupied.Close()
+	busyPort := uint16(occupied.LocalAddr().(*net.UDPAddr).Port)
+
+	control := startTestControl(t)
+	dir := privateTemp(t)
+	tsDir := filepath.Join(dir, "tailscale")
+	if err := privateDir(tsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeUDPPortHint(tsDir, busyPort, nil); err != nil {
+		t.Fatal(err)
+	}
+
+	run := startPolicyRun(t, dir, control.HTTPTestServer.URL)
+	run.await("online")
+	actual := run.backend.localUDPPort()
+	if actual == 0 || actual == busyPort {
+		t.Fatalf("bound UDP port = %d, want non-zero ephemeral port != occupied %d", actual, busyPort)
+	}
+	if got := readUDPPortHint(tsDir); got != actual {
+		t.Fatalf("updated udp-port hint = %d, want %d", got, actual)
+	}
+}
+
+// TestUDPPortStartFallbackReconstructsFreshServer deterministically exercises
+// tailscaleBackend.start's outer fresh-server Port: 0 reconstruction retry
+// (distinct from magicsock's internal bindSocket fallback).
+func TestUDPPortStartFallbackReconstructsFreshServer(t *testing.T) {
+	control := startTestControl(t)
+
+	t.Run("desktop retry constructs clean fresh server and succeeds", func(t *testing.T) {
+		before := activeTsnetCount()
+		dir := privateTemp(t)
+		tsDir := filepath.Join(dir, "tailscale")
+		if err := privateDir(tsDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := writeUDPPortHint(tsDir, 41234, nil); err != nil {
+			t.Fatal(err)
+		}
+		b := newTailscaleBackend(dir, "retry-desktop").(*tailscaleBackend)
+		b.server.ControlURL = control.HTTPTestServer.URL
+		var attempts int
+		var firstSrv, secondSrv *tsnet.Server
+		var firstPort, secondPort uint16
+		b.startServer = func(s *tsnet.Server) error {
+			attempts++
+			if attempts == 1 {
+				firstSrv = s
+				firstPort = s.Port
+				return errors.New("injected bind failure")
+			}
+			secondSrv = s
+			secondPort = s.Port
+			if s.Store != nil {
+				return errors.New("desktop retry leaked non-nil Store from failed server")
+			}
+			return s.Start()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			b.close()
+			if got := activeTsnetCount(); got != before {
+				t.Fatalf("activeTsnetServers = %d after close, want %d", got, before)
+			}
+		}()
+		if err := b.start(ctx, false, func(string, string) {}); err != nil {
+			t.Fatalf("retry start failed: %v", err)
+		}
+		if attempts != 2 || firstSrv == nil || secondSrv == nil || firstSrv == secondSrv {
+			t.Fatalf("expected 2 attempts on distinct servers; attempts=%d same=%v", attempts, firstSrv == secondSrv)
+		}
+		if firstPort != 41234 || secondPort != 0 {
+			t.Fatalf("attempt ports = (%d, %d), want (41234, 0)", firstPort, secondPort)
+		}
+		if got := activeTsnetCount(); got != before+1 {
+			t.Fatalf("activeTsnetServers = %d while running, want %d", got, before+1)
+		}
+		if actual := b.localUDPPort(); actual == 0 || readUDPPortHint(tsDir) != actual {
+			t.Fatalf("localUDPPort=%d hint=%d", actual, readUDPPortHint(tsDir))
+		}
+	})
+
+	t.Run("protected retry preserves sealed store without writing hint", func(t *testing.T) {
+		restoreCachedNetmapEnv(t)
+		before := activeTsnetCount()
+		dir := privateTemp(t)
+		keys := newTestProtector()
+		h, err := OpenController(dir, "retry-prot", WithKeyProtector(keys))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer h.Close()
+
+		b := h.store.newBackend("retry-prot").(*tailscaleBackend)
+		b.server.ControlURL = control.HTTPTestServer.URL
+		b.server.Port = 41235
+		var attempts int
+		var firstSrv, secondSrv *tsnet.Server
+		b.startServer = func(s *tsnet.Server) error {
+			attempts++
+			if attempts == 1 {
+				firstSrv = s
+				return errors.New("injected protected start failure")
+			}
+			secondSrv = s
+			if s.Port != 0 {
+				return fmt.Errorf("expected Port 0 on retry, got %d", s.Port)
+			}
+			if s.Store == nil || s.Store != firstSrv.Store {
+				return errors.New("protected retry did not preserve sealed store")
+			}
+			return s.Start()
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer func() {
+			cancel()
+			b.close()
+			if got := activeTsnetCount(); got != before {
+				t.Fatalf("activeTsnetServers = %d after close, want %d", got, before)
+			}
+		}()
+		if err := b.start(ctx, false, func(string, string) {}); err != nil {
+			t.Fatalf("protected retry failed: %v", err)
+		}
+		if attempts != 2 || firstSrv == secondSrv {
+			t.Fatalf("attempts=%d same=%v", attempts, firstSrv == secondSrv)
+		}
+		if _, err := os.Lstat(filepath.Join(b.server.Dir, udpPortHintFile)); !os.IsNotExist(err) {
+			t.Fatalf("protected mode created plaintext udp-port file: %v", err)
+		}
+	})
+
+	t.Run("both attempts failing cleans up and restores counter", func(t *testing.T) {
+		before := activeTsnetCount()
+		b := newTailscaleBackend(privateTemp(t), "fail-both").(*tailscaleBackend)
+		b.server.Port = 41236
+		var attempts int
+		b.startServer = func(*tsnet.Server) error {
+			attempts++
+			return errors.New("boom")
+		}
+		if err := b.start(context.Background(), false, func(string, string) {}); err == nil {
+			t.Fatal("expected start failure")
+		}
+		if attempts != 2 {
+			t.Fatalf("attempts = %d, want 2", attempts)
+		}
+		if got := activeTsnetCount(); got != before {
+			t.Fatalf("activeTsnetServers leaked after failed start: got %d, want %d", got, before)
+		}
+		b.mu.RLock()
+		initialized, started, client := b.initialized, b.started, b.client
+		b.mu.RUnlock()
+		if initialized || started || client != nil {
+			t.Fatalf("failed start left dirty state: init=%v started=%v client=%v", initialized, started, client)
+		}
+		// Calling close() after failStart() must be idempotent and never underflow.
+		b.close()
+		if got := activeTsnetCount(); got != before {
+			t.Fatalf("activeTsnetServers changed after redundant close: got %d, want %d", got, before)
+		}
+	})
+
+	t.Run("cancelled context suppresses retry", func(t *testing.T) {
+		before := activeTsnetCount()
+		b := newTailscaleBackend(privateTemp(t), "cancel-retry").(*tailscaleBackend)
+		b.server.Port = 41237
+		ctx, cancel := context.WithCancel(context.Background())
+		var attempts int
+		b.startServer = func(*tsnet.Server) error {
+			attempts++
+			cancel()
+			return errors.New("first attempt failed after cancel")
+		}
+		if err := b.start(ctx, false, func(string, string) {}); err == nil {
+			t.Fatal("expected start error")
+		}
+		if attempts != 1 {
+			t.Fatalf("cancelled start still retried: attempts = %d", attempts)
+		}
+		if got := activeTsnetCount(); got != before {
+			t.Fatalf("activeTsnetServers = %d, want %d", got, before)
+		}
+	})
+}
+
+func TestUDPPortHintEdgeCases(t *testing.T) {
+	// Malformed, out-of-range, oversized, insecure-permission, and symlink files
+	// must all be ignored safely (returning 0).
+	for _, tc := range []struct {
+		name  string
+		setup func(t *testing.T, dir string)
+	}{
+		{"missing", func(t *testing.T, dir string) {}},
+		{"empty", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"non-numeric", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), []byte("abc"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"trailing newline", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), []byte("41234\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"signed", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), []byte("+41234"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"zero", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), []byte("0"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"overflow", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), []byte("65536"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"oversized", func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, udpPortHintFile), bytes.Repeat([]byte("1"), 64), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"insecure permissions", func(t *testing.T, dir string) {
+			path := filepath.Join(dir, udpPortHintFile)
+			if err := os.WriteFile(path, []byte("41234"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			// Explicit chmod so the test does not depend on runner umask (e.g. 077).
+			if err := os.Chmod(path, 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink", func(t *testing.T, dir string) {
+			target := filepath.Join(dir, "target")
+			if err := os.WriteFile(target, []byte("41234"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, filepath.Join(dir, udpPortHintFile)); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := privateTemp(t)
+			tc.setup(t, dir)
+			if got := readUDPPortHint(dir); got != 0 {
+				t.Fatalf("readUDPPortHint = %d, want 0", got)
+			}
+		})
+	}
+
+	// Best-effort hint persistence failure must not fail backend startup, and
+	// Logout() removes udp-port along with the tailscale directory.
+	control := startTestControl(t)
+	dir := privateTemp(t)
+	b := newTailscaleBackend(dir, "sync-fail").(*tailscaleBackend)
+	b.server.ControlURL = control.HTTPTestServer.URL
+	b.syncFile = func(*os.File) error { return errors.New("injected disk sync failure") }
+	ctx, cancel := context.WithCancel(context.Background())
+	defer func() {
+		cancel()
+		b.close()
+	}()
+	if err := b.start(ctx, false, func(string, string) {}); err != nil {
+		t.Fatalf("best-effort udp-port write error broke start: %v", err)
+	}
+	cancel()
+	b.close()
+
+	// Verify Logout() clears udp-port via store.clearTailscale().
+	nodeDir := privateTemp(t)
+	h, err := OpenController(nodeDir, "logout-hint")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	tsDir := filepath.Join(nodeDir, "tailscale")
+	if err := privateDir(tsDir); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeUDPPortHint(tsDir, 41238, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Logout(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(tsDir, udpPortHintFile)); !os.IsNotExist(err) {
+		t.Fatalf("udp-port survived Logout(): %v", err)
+	}
+}
+
+// TestUnprotectedMobileSkipsDiskUDPPortHint verifies that mobile targets never
+// read or write dir/tailscale/udp-port even if constructed through the Go API
+// without a KeyProtector, while still reporting the bound port via onPort.
+func TestUnprotectedMobileSkipsDiskUDPPortHint(t *testing.T) {
+	control := startTestControl(t)
+	for _, goos := range []string{"ios", "android"} {
+		t.Run(goos, func(t *testing.T) {
+			// Fresh state directory: unprotected mobile must report onPort
+			// without writing udp-port to disk.
+			dir := privateTemp(t)
+			b := newTailscaleBackend(dir, "mobile-unprot-"+goos).(*tailscaleBackend)
+			b.targetGOOS = goos
+			b.server.ControlURL = control.HTTPTestServer.URL
+			var reported uint16
+			b.onPort = func(p uint16) { reported = p }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer func() {
+				cancel()
+				b.close()
+			}()
+			if err := b.start(ctx, false, func(string, string) {}); err != nil {
+				t.Fatalf("unprotected %s start failed: %v", goos, err)
+			}
+			if reported == 0 {
+				t.Fatalf("unprotected %s start did not report bound port via onPort", goos)
+			}
+			if _, err := os.Lstat(filepath.Join(b.server.Dir, udpPortHintFile)); !os.IsNotExist(err) {
+				t.Fatalf("unprotected %s wrote udp-port to disk: %v", goos, err)
+			}
+			cancel()
+			b.close()
+
+			// Pre-existing udp-port file on disk must be ignored on mobile
+			// (not read into server.Port and not overwritten).
+			preDir := privateTemp(t)
+			preTSDir := filepath.Join(preDir, "tailscale")
+			if err := privateDir(preTSDir); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeUDPPortHint(preTSDir, 41239, nil); err != nil {
+				t.Fatal(err)
+			}
+			b2 := newTailscaleBackend(preDir, "mobile-unprot-read-"+goos).(*tailscaleBackend)
+			b2.targetGOOS = goos
+			b2.server.ControlURL = control.HTTPTestServer.URL
+			var seenPort uint16 = 1
+			b2.startServer = func(s *tsnet.Server) error {
+				seenPort = s.Port
+				return s.Start()
+			}
+			ctx2, cancel2 := context.WithCancel(context.Background())
+			defer func() {
+				cancel2()
+				b2.close()
+			}()
+			if err := b2.start(ctx2, false, func(string, string) {}); err != nil {
+				t.Fatalf("unprotected %s start with pre-existing hint failed: %v", goos, err)
+			}
+			if seenPort != 0 {
+				t.Fatalf("unprotected %s read disk udp-port hint into server.Port = %d, want 0", goos, seenPort)
+			}
+			if got := readUDPPortHint(preTSDir); got != 41239 {
+				t.Fatalf("unprotected %s overwrote pre-existing disk hint: got %d, want 41239", goos, got)
+			}
+		})
+	}
+}
+
+// TestProtectedModeCachesUDPPortInMemoryOnly verifies that protected nodes
+// cache the bound UDP port in memory across Suspend/Resume without writing
+// dir/tailscale/udp-port, clear h.udpPort on Logout(), and both clear
+// h.udpPort and still deliver provider logout to control when Logout() races
+// an in-flight start().
+func TestProtectedModeCachesUDPPortInMemoryOnly(t *testing.T) {
+	restoreCachedNetmapEnv(t)
+	control := startTestControl(t)
+	dir := privateTemp(t)
+	keys := newTestProtector()
+
+	h, err := OpenController(dir, "mobile-port", WithKeyProtector(keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	var mu sync.Mutex
+	var requestedPorts []uint16
+	var startHook func(*tsnet.Server) error
+	var racedBackend *tailscaleBackend
+	var logoutCalled bool
+	var backendLogoutErr error
+	var sawClientLogout bool
+	var captureLogs bool
+	origNewBackend := h.newBackend
+	h.newBackend = func() networkBackend {
+		b := origNewBackend().(*tailscaleBackend)
+		b.server.ControlURL = control.HTTPTestServer.URL
+		mu.Lock()
+		requestedPorts = append(requestedPorts, b.server.Port)
+		hook := startHook
+		recordLogs := captureLogs
+		mu.Unlock()
+		if hook != nil {
+			b.startServer = hook
+		}
+		if recordLogs {
+			b.server.Logf = func(format string, args ...any) {
+				if strings.Contains(fmt.Sprintf(format, args...), "client.Logout()") {
+					mu.Lock()
+					sawClientLogout = true
+					mu.Unlock()
+				}
+			}
+			b.onLogout = func(err error) {
+				mu.Lock()
+				logoutCalled = true
+				backendLogoutErr = err
+				mu.Unlock()
+			}
+			mu.Lock()
+			racedBackend = b
+			mu.Unlock()
+		}
+		return b
+	}
+
+	if err := h.Enable(false); err != nil {
+		t.Fatal(err)
+	}
+	await(t, func() bool { return h.Status().State == "online" })
+
+	h.mu.Lock()
+	firstPort := h.udpPort
+	h.mu.Unlock()
+	if firstPort == 0 {
+		t.Fatal("protected node did not cache bound UDP port in memory")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "tailscale", udpPortHintFile)); !os.IsNotExist(err) {
+		t.Fatalf("protected node wrote plaintext udp-port file: %v", err)
+	}
+
+	// Suspend and Resume must reuse the in-memory UDP port without writing disk hint.
+	if err := h.Suspend(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if err := h.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	await(t, func() bool { return h.Status().State == "online" })
+	mu.Lock()
+	ports := slices.Clone(requestedPorts)
+	mu.Unlock()
+	if len(ports) < 2 || ports[1] != firstPort {
+		t.Fatalf("resumed backend requested ports %v, want second run to request %d", ports, firstPort)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "tailscale", udpPortHintFile)); !os.IsNotExist(err) {
+		t.Fatalf("protected Resume wrote plaintext udp-port file: %v", err)
+	}
+
+	// Now race Logout() against an in-flight start() on this already-enrolled node.
+	if err := h.Suspend(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	inStart := make(chan struct{})
+	releaseStart := make(chan struct{})
+	mu.Lock()
+	captureLogs = true
+	startHook = func(s *tsnet.Server) error {
+		if err := s.Start(); err != nil {
+			return err
+		}
+		close(inStart)
+		<-releaseStart
+		return nil
+	}
+	mu.Unlock()
+
+	if err := h.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-inStart:
+	case <-time.After(15 * time.Second):
+		t.Fatal("timed out waiting for resumed Start() to complete")
+	}
+
+	mu.Lock()
+	rb := racedBackend
+	mu.Unlock()
+	if rb == nil || rb.onPort == nil {
+		t.Fatal("startRun did not wire onPort on the raced *tailscaleBackend")
+	}
+	wiredOnPort := rb.onPort
+
+	h.mu.Lock()
+	run := h.run
+	h.mu.Unlock()
+
+	logoutErr := make(chan error, 1)
+	go func() { logoutErr <- h.Logout() }()
+
+	// Wait until Logout() has cancelled the in-flight run before letting start() proceed.
+	select {
+	case <-run.ctx.Done():
+	case <-time.After(10 * time.Second):
+		close(releaseStart)
+		t.Fatal("Logout() did not cancel the in-flight run")
+	}
+	close(releaseStart)
+
+	select {
+	case err := <-logoutErr:
+		if err != nil {
+			t.Fatalf("Logout() failed: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Logout() timed out")
+	}
+
+	h.mu.Lock()
+	afterPort := h.udpPort
+	h.mu.Unlock()
+	if afterPort != 0 {
+		t.Fatalf("in-flight start() repopulated h.udpPort = %d after Logout()", afterPort)
+	}
+	// Also exercise the h.run == r guard directly: a stale callback after Logout
+	// must leave h.udpPort cleared.
+	wiredOnPort(firstPort)
+	h.mu.Lock()
+	afterStaleCallback := h.udpPort
+	h.mu.Unlock()
+	if afterStaleCallback != 0 {
+		t.Fatalf("stale onPort callback repopulated h.udpPort = %d after Logout()", afterStaleCallback)
+	}
+	mu.Lock()
+	called, logoutResult, clientLogoutLogged := logoutCalled, backendLogoutErr, sawClientLogout
+	mu.Unlock()
+	if !called {
+		t.Fatal("Node.Logout() did not invoke backend.logout()")
+	}
+	if logoutResult != nil {
+		t.Fatalf("provider backend.logout() failed after mid-Start cancellation: %v", logoutResult)
+	}
+	if !clientLogoutLogged {
+		t.Fatal("controlclient Auto.Logout() was not executed during mid-Start Logout() (LocalBackend may have had no enrolled node key or closed client)")
+	}
+}
+
+// TestProtectedStartFailsClosedWhileUnprotectedServerActive verifies that
+// protected start() never mutates TS_USE_CACHED_NETMAP while another tsnet
+// server is active, handles post-Start failure/idempotent close cleanly, and
+// succeeds once the unprotected server closes.
+func TestProtectedStartFailsClosedWhileUnprotectedServerActive(t *testing.T) {
+	restoreCachedNetmapEnv(t)
+	envknob.Setenv("TS_USE_CACHED_NETMAP", "true")
+
+	before := activeTsnetCount()
+	control := startTestControl(t)
+	unprotected := startPolicyRun(t, privateTemp(t), control.HTTPTestServer.URL)
+	unprotected.await("online")
+	if got := activeTsnetCount(); got != before+1 {
+		t.Fatalf("activeTsnetServers = %d, want %d", got, before+1)
+	}
+
+	protDir := privateTemp(t)
+	keys := newTestProtector()
+	h, err := OpenController(protDir, "prot-conflict", WithKeyProtector(keys))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+
+	// Concurrent protected starts while an unprotected server is active must fail
+	// closed without mutating TS_USE_CACHED_NETMAP or leaking activeTsnetServers.
+	var wg sync.WaitGroup
+	errs := make([]error, 2)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			b := h.store.newBackend("prot-conflict").(*tailscaleBackend)
+			b.server.ControlURL = control.HTTPTestServer.URL
+			errs[idx] = b.start(context.Background(), false, func(string, string) {})
+			b.close()
+		}(i)
+	}
+	wg.Wait()
+	for i, err := range errs {
+		if err == nil {
+			t.Fatalf("protected start %d succeeded while unprotected server was active", i)
+		}
+	}
+	if !envknob.BoolDefaultTrue("TS_USE_CACHED_NETMAP") {
+		t.Fatal("failed protected start mutated TS_USE_CACHED_NETMAP while unprotected server was active")
+	}
+	if got := activeTsnetCount(); got != before+1 {
+		t.Fatalf("activeTsnetServers = %d after failed protected starts, want %d", got, before+1)
+	}
+
+	// Close unprotected server (repeated close must be idempotent).
+	unprotected.stop()
+	unprotected.backend.close()
+	if got := activeTsnetCount(); got != before {
+		t.Fatalf("activeTsnetServers = %d after closing unprotected server, want %d", got, before)
+	}
+
+	// Now protected start succeeds and disables TS_USE_CACHED_NETMAP; a
+	// post-Start cancellation returns an error and releases the slot on close().
+	prot := h.store.newBackend("prot-ok").(*tailscaleBackend)
+	prot.server.ControlURL = control.HTTPTestServer.URL
+	ctx, cancel := context.WithCancel(context.Background())
+	prot.startServer = func(s *tsnet.Server) error {
+		if err := s.Start(); err != nil {
+			return err
+		}
+		cancel()
+		return nil
+	}
+	defer prot.close()
+	if err := prot.start(ctx, false, func(string, string) {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("post-Start cancelled start returned %v, want context.Canceled", err)
+	}
+	if envknob.BoolDefaultTrue("TS_USE_CACHED_NETMAP") {
+		t.Fatal("protected start did not disable TS_USE_CACHED_NETMAP")
+	}
+	if got := activeTsnetCount(); got != before+1 {
+		t.Fatalf("activeTsnetServers = %d before close(), want %d", got, before+1)
+	}
+	prot.close()
+	prot.close()
+	if got := activeTsnetCount(); got != before {
+		t.Fatalf("activeTsnetServers = %d after close(), want %d", got, before)
 	}
 }
 
@@ -465,95 +1312,6 @@ func TestEmbeddedTailscaleIPv6Child(t *testing.T) {
 	}
 }
 
-func TestOperatorTSDebugMTUOverride(t *testing.T) {
-	binary, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{"1200", "1400"} {
-		t.Run("override_"+want, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-			defer cancel()
-			cmd := exec.CommandContext(ctx, binary, "-test.run=^TestOperatorTSDebugMTUOverrideChild$", "-test.v")
-			cmd.Env = append(
-				envWithout(tunnelMTUKnob, "NOLI_TEST_OP_MTU_CHILD", "NOLI_TEST_OP_MTU_WANT"),
-				tunnelMTUKnob+"="+want,
-				"NOLI_TEST_OP_MTU_CHILD=1",
-				"NOLI_TEST_OP_MTU_WANT="+want,
-			)
-			output, err := cmd.CombinedOutput()
-			if err != nil {
-				t.Fatalf("operator override %s child failed: %v\n%s", want, err, output)
-			}
-		})
-	}
-}
-
-func TestOperatorTSDebugMTUOverrideChild(t *testing.T) {
-	if os.Getenv("NOLI_TEST_OP_MTU_CHILD") != "1" {
-		t.Skip("helper subprocess for TestOperatorTSDebugMTUOverride")
-	}
-	want := os.Getenv("NOLI_TEST_OP_MTU_WANT")
-	if !tunnelMTUOperatorSet || tunnelMTUOperatorValue != want {
-		t.Fatalf("operator capture = (%v, %q), want (true, %q)", tunnelMTUOperatorSet, tunnelMTUOperatorValue, want)
-	}
-	if got := desiredTunnelMTU(false); got != want {
-		t.Fatalf("desiredTunnelMTU(false) = %q, want %q", got, want)
-	}
-	if got := desiredTunnelMTU(true); got != want {
-		t.Fatalf("desiredTunnelMTU(true) = %q, want %q", got, want)
-	}
-	h, err := Open(privateTemp(t), "desktop", &friendsHost{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer h.Close()
-	builds := 0
-	h.newBackend = func() networkBackend {
-		builds++
-		return &friendsLifecycleBackend{initialState: "online"}
-	}
-	if err := h.Enable(false); err != nil {
-		t.Fatal(err)
-	}
-	await(t, func() bool { return h.Status().State == "online" })
-	h.mu.Lock()
-	firstRun := h.run
-	firstMTU := firstRun.mtu
-	h.mu.Unlock()
-	if firstMTU != want || builds != 1 {
-		t.Fatalf("initial run mtu=%q builds=%d, want %q and 1", firstMTU, builds, want)
-	}
-	name := "share"
-	if err := h.SetFriends(true, &name); err != nil {
-		t.Fatal(err)
-	}
-	if builds != 2 {
-		t.Fatalf("rename should restart once, builds=%d", builds)
-	}
-	h.mu.Lock()
-	secondRun := h.run
-	secondMTU := secondRun.mtu
-	h.mu.Unlock()
-	if secondMTU != want {
-		t.Fatalf("renamed run mtu=%q, want %q", secondMTU, want)
-	}
-	for range 2 {
-		if err := h.SetFriends(true, &name); err != nil {
-			t.Fatal(err)
-		}
-	}
-	h.mu.Lock()
-	afterRun := h.run
-	h.mu.Unlock()
-	if afterRun != secondRun || builds != 2 {
-		t.Fatalf("repeated SetFriends(true) under operator override restarted: builds=%d", builds)
-	}
-	if got := os.Getenv(tunnelMTUKnob); got != want {
-		t.Fatalf("TS_DEBUG_MTU mutated to %q, want %q", got, want)
-	}
-}
-
 func TestTailscaleBackendEarlyStartFailureReleasesEnv(t *testing.T) {
 	b := newTailscaleBackend(privateTemp(t), "early-fail").(*tailscaleBackend)
 	// A non-ephemeral mem.Store fails inside tsnet.Server.start before s.sys is
@@ -572,6 +1330,12 @@ func TestTailscaleBackendEarlyStartFailureReleasesEnv(t *testing.T) {
 	}
 }
 
+type tailscaleRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f tailscaleRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 	t.Run("close_joins_in_flight_status_and_suppresses_callbacks", func(t *testing.T) {
 		inStatus := make(chan struct{})
@@ -584,7 +1348,7 @@ func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 		}
 		client := &local.Client{
 			OmitAuth: true,
-			Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
+			Transport: tailscaleRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				switch req.URL.Path {
 				case "/localapi/v0/watch-ipn-bus":
 					pr, pw := io.Pipe()
@@ -641,7 +1405,7 @@ func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 		b := &tailscaleBackend{}
 		client := &local.Client{
 			OmitAuth: true,
-			Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
+			Transport: tailscaleRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 				return nil, errors.New("watch refused")
 			}),
 		}
@@ -659,240 +1423,6 @@ func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 			t.Fatal("close() hung after WatchIPNBus failure")
 		}
 	})
-}
-
-func TestTsnetEnvMTUCoordination(t *testing.T) {
-	if !allowRuntimeTunnelMTUMutation {
-		t.Skip("runtime tunnel MTU switching is disabled on mobile")
-	}
-	if tunnelMTUOperatorSet {
-		t.Skip("TS_DEBUG_MTU is explicitly overridden in test environment")
-	}
-	// Register cleanup FIRST (LIFO) so it runs strictly after every node/backend
-	// created below has closed, restoring both envknob and activeTsnetMTU.
-	t.Cleanup(func() {
-		tsnetEnvMu.Lock()
-		active, pending := activeTsnetServers, len(pendingTsnetRes)
-		if active == 0 {
-			envknob.Setenv(tunnelMTUKnob, vpnTunnelSafeMTU)
-			activeTsnetMTU = vpnTunnelSafeMTU
-		}
-		tsnetEnvMu.Unlock()
-		if active != 0 || pending != 0 {
-			t.Errorf("tsnet env state leaked on cleanup: active=%d pending=%d", active, pending)
-		}
-	})
-
-	control := startTestControl(t)
-	// Keep test nodes in NeedsMachineAuth ("needs_approval") so watchFriends
-	// does not invoke QueryFeature("funnel") (unhandled by testcontrol) or ACME
-	// while still starting full tsnet.Server stacks against testcontrol.
-	control.RequireMachineAuth = true
-	openRealNode := func(label string) *Node {
-		t.Helper()
-		h, err := Open(privateTemp(t), label, &friendsHost{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		base := h.newBackend
-		h.newBackend = func() networkBackend {
-			b := base().(*tailscaleBackend)
-			b.server.ControlURL = control.HTTPTestServer.URL
-			return b
-		}
-		t.Cleanup(h.Close)
-		return h
-	}
-
-	nodeA := openRealNode("node-a")
-	nodeB := openRealNode("node-b")
-	if err := nodeA.Enable(false); err != nil {
-		t.Fatal(err)
-	}
-	if err := nodeB.Enable(false); err != nil {
-		t.Fatal(err)
-	}
-	await(t, func() bool {
-		return nodeA.Status().State == "needs_approval" && nodeB.Status().State == "needs_approval"
-	})
-
-	tsnetEnvMu.Lock()
-	active := activeTsnetServers
-	tsnetEnvMu.Unlock()
-	if active != 2 || tstun.DefaultTUNMTU() != 1200 {
-		t.Fatalf("active=%d mtu=%d, want 2 and 1200", active, tstun.DefaultTUNMTU())
-	}
-
-	nodeB.mu.Lock()
-	origBRun := nodeB.run
-	nodeB.mu.Unlock()
-
-	// Concurrent opt-in and direct 1280 backend starts while nodeA runs at 1200
-	// must all fail cleanly with errConflictingTunnelMTU without mutating env.
-	var wg sync.WaitGroup
-	errs := make(chan error, 6)
-	for range 3 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			name := "share"
-			errs <- nodeB.SetFriends(true, &name)
-		}()
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			b := newTailscaleBackend(privateTemp(t), "conflict-1280").(*tailscaleBackend)
-			b.server.ControlURL = control.HTTPTestServer.URL
-			b.mtu = friendsGatewayMTU
-			defer b.close()
-			errs <- b.start(context.Background(), false, func(string, string) {})
-		}()
-	}
-	wg.Wait()
-	close(errs)
-	for err := range errs {
-		if !errors.Is(err, errConflictingTunnelMTU) {
-			t.Fatalf("conflicting 1280 opt-in/start error = %v, want %v", err, errConflictingTunnelMTU)
-		}
-	}
-	if tstun.DefaultTUNMTU() != 1200 || os.Getenv(tunnelMTUKnob) != vpnTunnelSafeMTU {
-		t.Fatalf("TS_DEBUG_MTU mutated during conflict: env=%q mtu=%d", os.Getenv(tunnelMTUKnob), tstun.DefaultTUNMTU())
-	}
-	nodeB.mu.Lock()
-	stillOrigBRun := nodeB.run == origBRun
-	nodeB.mu.Unlock()
-	if !stillOrigBRun || nodeB.Status().Friends.PublicName != "" {
-		t.Fatalf("failed conflict opt-in disturbed nodeB run or persisted name: %+v", nodeB.Status().Friends)
-	}
-	tsnetEnvMu.Lock()
-	active, pending := activeTsnetServers, len(pendingTsnetRes)
-	tsnetEnvMu.Unlock()
-	if active != 2 || pending != 0 {
-		t.Fatalf("after conflicts active=%d pending=%d, want 2 and 0", active, pending)
-	}
-
-	// Stop nodeA so nodeB is the sole running node.
-	nodeA.Close()
-	tsnetEnvMu.Lock()
-	active = activeTsnetServers
-	tsnetEnvMu.Unlock()
-	if active != 1 {
-		t.Fatalf("after closing nodeA active=%d, want 1", active)
-	}
-
-	// Deterministic reservation-window conflict: pause nodeB inside writePrivateFile
-	// sync while holding its 1280 reservation and prove another node cannot acquire 1200.
-	syncEntered := make(chan struct{})
-	releaseSync := make(chan struct{})
-	var syncOnce sync.Once
-	nodeB.mu.Lock()
-	nodeB.store.syncFile = func(f *os.File) error {
-		syncOnce.Do(func() {
-			close(syncEntered)
-			<-releaseSync
-		})
-		return f.Sync()
-	}
-	nodeB.mu.Unlock()
-
-	setFriendsDone := make(chan error, 1)
-	go func() {
-		name := "gateway"
-		setFriendsDone <- nodeB.SetFriends(true, &name)
-	}()
-	<-syncEntered
-
-	// While nodeB holds the pending 1280 reservation, another node trying 1200 is refused.
-	racer := newTailscaleBackend(privateTemp(t), "racer-1200").(*tailscaleBackend)
-	racer.server.ControlURL = control.HTTPTestServer.URL
-	racer.mtu = vpnTunnelSafeMTU
-	if err := racer.start(context.Background(), false, func(string, string) {}); !errors.Is(err, errConflictingTunnelMTU) {
-		racer.close()
-		close(releaseSync)
-		t.Fatalf("concurrent 1200 start during 1280 reservation = %v, want %v", err, errConflictingTunnelMTU)
-	}
-	racer.close()
-
-	close(releaseSync)
-	if err := <-setFriendsDone; err != nil {
-		t.Fatalf("nodeB SetFriends(true) failed: %v", err)
-	}
-	nodeB.mu.Lock()
-	nodeB.store.syncFile = nil
-	nodeB.mu.Unlock()
-	await(t, func() bool { return nodeB.Status().State == "needs_approval" })
-
-	tsnetEnvMu.Lock()
-	active, pending = activeTsnetServers, len(pendingTsnetRes)
-	tsnetEnvMu.Unlock()
-	if active != 1 || pending != 0 || tstun.DefaultTUNMTU() != 1280 || os.Getenv(tunnelMTUKnob) != friendsGatewayMTU {
-		t.Fatalf("gateway start state: active=%d pending=%d mtu=%d env=%q", active, pending, tstun.DefaultTUNMTU(), os.Getenv(tunnelMTUKnob))
-	}
-
-	// While nodeB runs at 1280, an ordinary non-gateway Node C calling Enable(false)
-	// must fail cleanly with errConflictingTunnelMTU in Status().Error without mutating MTU.
-	nodeC := openRealNode("node-c")
-	if err := nodeC.Enable(false); err != nil {
-		t.Fatal(err)
-	}
-	await(t, func() bool { return nodeC.Status().State == "error" })
-	if st := nodeC.Status(); st.Error == nil || *st.Error != errConflictingTunnelMTU.Error() {
-		t.Fatalf("nodeC conflict status = %+v, want error %q", st, errConflictingTunnelMTU.Error())
-	}
-	if tstun.DefaultTUNMTU() != 1280 {
-		t.Fatalf("MTU changed while gateway running: %d", tstun.DefaultTUNMTU())
-	}
-	nodeC.Close()
-
-	// Close gateway nodeB; activeTsnetServers returns to 0.
-	nodeB.Close()
-	tsnetEnvMu.Lock()
-	active, pending = activeTsnetServers, len(pendingTsnetRes)
-	tsnetEnvMu.Unlock()
-	if active != 0 || pending != 0 {
-		t.Fatalf("after closing nodeB active=%d pending=%d, want 0 and 0", active, pending)
-	}
-
-	// Owning-backend pass-through: a node's own SetFriends(true) reservation
-	// must not fail its own still-starting 1200 run (e.g. if writePrivateFile
-	// subsequently fails), while an unrelated 1200 backend is still refused.
-	owner := newTailscaleBackend(privateTemp(t), "owner-1200").(*tailscaleBackend)
-	owner.server.ControlURL = control.HTTPTestServer.URL
-	owner.mtu = vpnTunnelSafeMTU
-	defer owner.close()
-	res, err := reserveTunnelMTU(&networkRun{backend: owner}, friendsGatewayMTU)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.release()
-
-	outsider := newTailscaleBackend(privateTemp(t), "outsider-1200").(*tailscaleBackend)
-	outsider.server.ControlURL = control.HTTPTestServer.URL
-	outsider.mtu = vpnTunnelSafeMTU
-	if err := outsider.start(context.Background(), false, func(string, string) {}); !errors.Is(err, errConflictingTunnelMTU) {
-		outsider.close()
-		t.Fatalf("unrelated 1200 start during reservation = %v, want %v", err, errConflictingTunnelMTU)
-	}
-	outsider.close()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	if err := owner.start(ctx, false, func(string, string) {}); err != nil {
-		t.Fatalf("owning backend failed against its own node's reservation: %v", err)
-	}
-	// Simulate writePrivateFile failing so the reservation is released while owner survives.
-	res.release()
-	if tstun.DefaultTUNMTU() != 1200 || os.Getenv(tunnelMTUKnob) != vpnTunnelSafeMTU {
-		t.Fatalf("owner run did not revert MTU to 1200: mtu=%d env=%q", tstun.DefaultTUNMTU(), os.Getenv(tunnelMTUKnob))
-	}
-	cancel()
-	owner.close()
-	tsnetEnvMu.Lock()
-	active, pending = activeTsnetServers, len(pendingTsnetRes)
-	tsnetEnvMu.Unlock()
-	if active != 0 || pending != 0 {
-		t.Fatalf("final tsnet env state: active=%d pending=%d, want 0 and 0", active, pending)
-	}
 }
 
 func TestMobileTunnelMTUImmutabilityPolicy(t *testing.T) {

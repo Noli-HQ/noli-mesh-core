@@ -197,11 +197,14 @@ uint32_t noli_mesh_goroutine_count(void);
  * with its state protected by `protector` (required; the struct is copied, its
  * `context` is kept), and writes a new handle to `*out_handle`. `name` is the display
  * name offered to servers when pairing (control characters removed, at most
- * 80 characters; empty means "Noli"). The node starts disconnected. Opening
- * removes ambient Tailscale credential/control-URL environment variables from
- * the process and points Tailscale's log-state directory inside `state_dir`.
- * State that holds incoming controller grants is refused
- * (NOLI_MESH_E_UNSUPPORTED). */
+ * 80 characters; empty means "Noli"). The node starts disconnected. Library
+ * initialization removes any present ambient Tailscale credential/control-URL
+ * environment variables from the process and disables Tailscale's plaintext
+ * netmap disk cache; opening sets `TS_LOGS_DIR` inside `state_dir` only when
+ * logtail is compiled in (shipped mobile builds omit logtail and do not set
+ * `TS_LOGS_DIR`) and sets `TMPDIR` inside `state_dir` once if unset (hosts
+ * should pre-set `TMPDIR` before loading the library). State that holds
+ * incoming controller grants is refused (NOLI_MESH_E_UNSUPPORTED). */
 /* A locked or failing keystore returns NOLI_MESH_E_KEY_LOCKED or
  * NOLI_MESH_E_KEY_UNAVAILABLE and changes nothing. A new identity replaces the
  * state, reported in status `state_reset`, when keys exist without state

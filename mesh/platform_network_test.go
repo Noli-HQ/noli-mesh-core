@@ -25,7 +25,7 @@ import (
 // hooks were read and exercised for the network change hooks (README.md,
 // "Network change hooks"). Moving the pin means re-reading those APIs,
 // rerunning this test and repeating the Android roaming device check.
-const pinnedTailscale = "v1.102.5"
+const pinnedTailscale = "v1.106.8"
 
 type routeReport struct{ ifName, gateway string }
 
@@ -270,6 +270,13 @@ func TestPinnedTailscaleNetworkHooks(t *testing.T) {
 	monitor, ok := backend.server.Sys().NetMon.GetOK()
 	if !ok {
 		t.Fatal("pinned tsnet no longer exposes its monitor via Sys().NetMon")
+	}
+	ms, ok := backend.server.Sys().MagicSock.GetOK()
+	if !ok || ms == nil {
+		t.Fatal("pinned tsnet no longer exposes MagicSock via Sys().MagicSock")
+	}
+	if port := ms.LocalPort(); port == 0 {
+		t.Fatal("pinned tsnet MagicSock.LocalPort() returned 0 after Start")
 	}
 	// The getter was in place before Start: the node's own monitor has read
 	// the reported list from its first read, and nothing from the OS.

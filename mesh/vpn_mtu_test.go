@@ -208,7 +208,6 @@ func TestVPNTunnelLargeTransfer(t *testing.T) {
 	}
 	defer listener.Close()
 	payload := bytes.Repeat([]byte("Noli VPN MTU transfer\n"), 400000)
-	const chunkSize = 128 * 1024
 	const transferTimeout = 15 * time.Second
 	result := make(chan error, 1)
 	go func() {
@@ -219,18 +218,28 @@ func TestVPNTunnelLargeTransfer(t *testing.T) {
 		}
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(transferTimeout))
-		buffer := make([]byte, chunkSize)
-		for remaining := len(payload); remaining > 0; {
-			chunk := buffer[:min(remaining, len(buffer))]
-			if _, err := io.ReadFull(conn, chunk); err != nil {
-				result <- err
-				return
-			}
-			if _, err := io.Copy(conn, bytes.NewReader(chunk)); err != nil {
-				result <- err
-				return
-			}
-			remaining -= len(chunk)
+		// Full-duplex unchunked transfer: both sides stream the entire 8.8 MB
+		// payload concurrently, qualifying both VPN MTU sizing and Tailscale's
+		// 3c0508fa outbound-queue deadlock fix in v1.106.8.
+		writeErr := make(chan error, 1)
+		go func() {
+			_, err := io.Copy(conn, bytes.NewReader(payload))
+			writeErr <- err
+		}()
+		srvGot := make([]byte, len(payload))
+		_, readErr := io.ReadFull(conn, srvGot)
+		wErr := <-writeErr
+		if readErr != nil {
+			result <- readErr
+			return
+		}
+		if wErr != nil {
+			result <- wErr
+			return
+		}
+		if !bytes.Equal(srvGot, payload) {
+			result <- io.ErrUnexpectedEOF
+			return
 		}
 		result <- nil
 	}()
@@ -238,27 +247,25 @@ func TestVPNTunnelLargeTransfer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer conn.Close()
 	conn.SetDeadline(time.Now().Add(transferTimeout))
+	cliWriteErr := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(conn, bytes.NewReader(payload))
+		cliWriteErr <- err
+	}()
 	got := make([]byte, len(payload))
-	// Keep each request/reply below the pinned stack's outbound queue capacity.
-	// Unbounded simultaneous writes can deadlock in tailscale/tailscale#21631,
-	// fixed upstream by 3c0508fa but not yet in a stable release. Mesh Core #12
-	// tracks the stable bump and restoring the unchunked full-duplex regression.
-	// Read the complete request before replying; echoing while still reading
-	// reintroduces simultaneous bulk sends even with a bounded client request.
-	for offset := 0; offset < len(payload); {
-		end := min(offset+chunkSize, len(payload))
-		if _, err := io.Copy(conn, bytes.NewReader(payload[offset:end])); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := io.ReadFull(conn, got[offset:end]); err != nil {
-			t.Fatalf("transfer read at %d/%d bytes: %v", offset, len(payload), err)
-		}
-		offset = end
+	nRead, cliReadErr := io.ReadFull(conn, got)
+	wErr := <-cliWriteErr
+	srvErr := <-result
+	conn.Close()
+	if cliReadErr != nil {
+		t.Fatalf("transfer read at %d/%d bytes: %v (write=%v server=%v)", nRead, len(payload), cliReadErr, wErr, srvErr)
 	}
-	if err := <-result; err != nil {
-		t.Fatal(err)
+	if wErr != nil {
+		t.Fatalf("transfer write failed: %v (server=%v)", wErr, srvErr)
+	}
+	if srvErr != nil {
+		t.Fatalf("server transfer failed: %v", srvErr)
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatal("bidirectional transfer corrupted data")

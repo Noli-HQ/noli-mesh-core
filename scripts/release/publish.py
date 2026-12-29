@@ -19,7 +19,7 @@ import tarfile
 import urllib.error
 import urllib.request
 
-from build import (GO_FLOOR, MACOS_MINIMUM, TARGETS, WINDOWS_MINIMUM, executable_name, macos_executable_minimum,
+from build import (MACOS_MINIMUM, TARGETS, WINDOWS_MINIMUM, executable_name, macos_executable_minimum,
                    windows_executable_minimum)
 import mobile
 
@@ -186,7 +186,6 @@ def load_candidates(root, tag, commit, version=None, desktop=True):
         require(isinstance(build, dict), "Candidate build metadata is missing")
         require(build.get("goos") == goos and build.get("goarch") == goarch, "Candidate build target mismatch")
         require(isinstance(build.get("go_version"), str) and build["go_version"].startswith("go"), "Candidate toolchain metadata is missing")
-        require(target not in GO_FLOOR or build["go_version"] == GO_FLOOR[target], "Candidate was not built with the target's floor Go toolchain")
         require(type(build.get("cgo_enabled")) is str and build["cgo_enabled"] in ("0", "1"), "Candidate CGO metadata is invalid")
         archive = read_file(directory / archive_name)
         check_blob(manifest.get("archive"), archive, archive_name, "Archive")

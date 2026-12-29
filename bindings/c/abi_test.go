@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"go/ast"
@@ -14,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,8 +24,55 @@ import (
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
 )
 
+func archiveBuildTags() string {
+	if tags := strings.TrimSpace(os.Getenv("NOLI_MESH_ABI_TAGS")); tags != "" {
+		return tags
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		for _, s := range info.Settings {
+			if s.Key == "-tags" {
+				return s.Value
+			}
+		}
+	}
+	return ""
+}
+
+func extractArchiveBuildTags(t *testing.T, archivePath string) string {
+	t.Helper()
+	data, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	startMagic, _ := hex.DecodeString("3077af0c9274080241e1c107e6d618e6")
+	endMagic, _ := hex.DecodeString("f932433186182072008242104116d8f2")
+	offset := 0
+	for {
+		idx := bytes.Index(data[offset:], startMagic)
+		if idx < 0 {
+			t.Fatal("c-archive lacks embedded Go modinfo")
+		}
+		begin := offset + idx + len(startMagic)
+		limit := min(len(data), begin+1024*1024)
+		end := bytes.Index(data[begin:limit], endMagic)
+		if end >= 0 {
+			text := data[begin : begin+end]
+			if bytes.HasPrefix(text, []byte("path\t")) {
+				for _, line := range strings.Split(string(text), "\n") {
+					if rest, ok := strings.CutPrefix(line, "build\t-tags="); ok {
+						return rest
+					}
+				}
+				return ""
+			}
+		}
+		offset = offset + idx + 1
+	}
+}
+
 // buildArchive builds this package as a host c-archive, the same build mode as
-// the iOS library.
+// the iOS library. It propagates -tags from the running test binary (or
+// NOLI_MESH_ABI_TAGS) so mobile-tagged test runs exercise the slimmed ABI.
 func buildArchive(t *testing.T, race bool) string {
 	t.Helper()
 	if _, err := exec.LookPath("cc"); err != nil {
@@ -31,6 +80,10 @@ func buildArchive(t *testing.T, race bool) string {
 	}
 	out := filepath.Join(t.TempDir(), "libnolimesh.a")
 	args := []string{"build", "-buildmode=c-archive", "-trimpath", "-o", out}
+	tags := archiveBuildTags()
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
 	if race {
 		args = append(args, "-race")
 	}
@@ -38,6 +91,11 @@ func buildArchive(t *testing.T, race bool) string {
 	build.Env = append(os.Environ(), "CGO_ENABLED=1")
 	if output, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("c-archive build failed: %v\n%s", err, output)
+	}
+	if tags != "" {
+		if got := extractArchiveBuildTags(t, out); got != tags {
+			t.Fatalf("c-archive embedded -tags = %q, want %q", got, tags)
+		}
 	}
 	return out
 }

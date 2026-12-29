@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import plistlib
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
@@ -87,7 +88,7 @@ def fixture(platform, abi=ABI, tag="v1.2.3", pin="pass", edit=None, ios_librarie
             files[base + "Headers/NoliMesh/module.modulemap"] = mobile.modulemap()
             slices.append({"target": target, "library": mobile.record(base + "libnolimesh.a", libraries[target]),
                            "app_contribution_bytes": 1000})
-        toolchain = {"go_version": "go1.27.2", "xcode_version": "Xcode 27.0", "xcode_build": "Build version 27A266a",
+        toolchain = {"go_version": "go1.27.4", "xcode_version": "Xcode 27.0", "xcode_build": "Build version 27A266a",
                      "iphoneos_sdk": "27.0", "iphonesimulator_sdk": "27.0", "clang_version": "clang"}
     else:
         libraries = android_libraries or {target: elf(machine) for target, (_, machine) in mobile.ANDROID_SLICES.items()}
@@ -97,12 +98,12 @@ def fixture(platform, abi=ABI, tag="v1.2.3", pin="pass", edit=None, ios_librarie
             library = dict(mobile.record("jni/" + abi_name + "/libnolimesh.so", libraries[target]), container=mobile.AAR)
             slices.append({"target": target, "abi": abi_name, "library": library,
                            "load_alignment": mobile.PAGE, "app_contribution_bytes": len(libraries[target])})
-        toolchain = {"go_version": "go1.27.1", "ndk_revision": "30.0.16248370", "ndk_release": "r30",
+        toolchain = {"go_version": "go1.27.4", "ndk_revision": "30.0.16248370", "ndk_release": "r30",
                      "clang_version": "clang", "build_tools": "36.0.0"}
     if edit:
         edit(files)
-    return mobile.package(platform, version, tag, COMMIT, abi, files, slices, toolchain, "v1.102.5",
-                          {"result": pin, "host": "darwin/arm64"}, {"go_version": "go1.27.2"}, minimum)
+    return mobile.package(platform, version, tag, COMMIT, abi, files, slices, toolchain, "v1.106.8",
+                          {"result": pin, "host": "darwin/arm64"}, {"go_version": "go1.27.4"}, minimum)
 
 
 def check(platform, manifest, archive, abi=ABI, tag="v1.2.3", minimum=None):
@@ -425,6 +426,22 @@ class PublisherTest(unittest.TestCase):
             (root / "bindings" / "c" / mobile.HEADER).write_bytes(header(ABI + 1))
             with self.assertRaisesRegex(publish.PublishError, "mobile_c_abi"):
                 publish.load_candidates(root, None, COMMIT, mobile.DRY_RUN_VERSION, desktop=False)
+
+
+    def test_mobile_tags_and_cli(self):
+        tags = set(mobile.MOBILE_TAGS)
+        self.assertEqual(mobile.MOBILE_TAG_ARG, ",".join(mobile.MOBILE_TAGS))
+        self.assertEqual(list(mobile.MOBILE_TAGS), sorted(tags))
+        self.assertTrue(set(mobile.COMMON_OMIT_TAGS).issubset(tags))
+        for omitted in (
+            "ts_omit_logtail", "ts_omit_portmapper", "ts_omit_serve", "ts_omit_acme",
+            "ts_omit_peerapiclient", "ts_omit_peerapiserver", "ts_omit_cloud", "ts_omit_webclient",
+        ):
+            self.assertIn(omitted, tags)
+        for kept in mobile.COMMON_KEEP_FEATURES:
+            self.assertNotIn("ts_omit_" + kept, tags)
+        printed = subprocess.check_output([sys.executable, str(Path(__file__).resolve().parent / "mobile.py"), "tags"], text=True).strip()
+        self.assertEqual(printed, mobile.MOBILE_TAG_ARG)
 
 
 if __name__ == "__main__":

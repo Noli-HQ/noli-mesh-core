@@ -1,3 +1,5 @@
+//go:build !ios && !android && !ts_omit_serve && !ts_omit_acme
+
 package mesh
 
 import (

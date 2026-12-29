@@ -2,7 +2,9 @@
 # Checks a built mobile mesh library (iOS c-archive .a or Android c-shared .so):
 #   - its global C functions are exactly the noli_mesh_* functions declared in
 #     bindings/c/noli_mesh.h, plus Go's own cgo runtime entry points;
-#   - it contains no SSH client, SSH host, desktop IPC or Tailscale SSH code.
+#   - it contains no SSH client, SSH host, desktop IPC, Tailscale SSH, or
+#     omitted mobile feature code (ACME, portmapper, serve/funnel, Friends,
+#     webclient, logtail).
 # The second check reads Go function names from the binary itself, so it also
 # holds for stripped libraries.
 # Usage: check-symbols.sh LIBRARY...
@@ -32,12 +34,12 @@ check() {
   if [ -n "$unexpected" ]; then
     echo "FAIL $lib: unexpected global symbols:"; echo "$unexpected"; rc=1
   fi
-  forbidden=$(LC_ALL=C strings -a "$lib" | grep -oE 'golang\.org/x/crypto/ssh[./][A-Za-z0-9_.()*]*|noli-mesh-core/internal/(sshhost|desktop)[./][A-Za-z0-9_.()*]*|mesh\.\(\*Node\)\.(DialSSH|SSHInfo|sshInfo)|tailscale\.com/ssh/tailssh' | sort -u | head -20 || true)
+  forbidden=$(LC_ALL=C strings -a "$lib" | grep -oE 'golang\.org/x/crypto/ssh[./][A-Za-z0-9_.()*]*|noli-mesh-core/internal/(sshhost|desktop)[./][A-Za-z0-9_.()*]*|mesh\.\(\*Node\)\.(DialSSH|SSHInfo|sshInfo)|tailscale\.com/ssh/tailssh|tailscale\.com/feature/acme[./][A-Za-z0-9_.()*]*|tailscale\.com/tempfork/acme[./][A-Za-z0-9_.()*]*|tailscale\.com/feature/portmapper[./][A-Za-z0-9_.()*]*|github\.com/huin/goupnp[./][A-Za-z0-9_.()*]*|tailscale\.com/client/web[./][A-Za-z0-9_.()*]*|github\.com/tailscale/web-client-prebuilt[./][A-Za-z0-9_.()*]*|github\.com/pires/go-proxyproto[./][A-Za-z0-9_.()*]*|tailscale\.com/ipn/ipnlocal\.\(\*LocalBackend\)\.(newServeListener|tcpHandlerForServe|getServeHandler|proxyHandlerForBackend|HandleIngressTCPConn|forwardTCPWithProxyProtocol)|noli-mesh-core/mesh\.(serveFriends|acceptFriends|checkFriends|clearFunnel|funnelTransport)|noli-mesh-core/mesh\.\(\*tailscaleBackend\)\.listenFunnel|tailscale\.com/logtail\.\(\*Logger\)\.uploading' | sort -u | head -20 || true)
   if [ -n "$forbidden" ]; then
-    echo "FAIL $lib: contains SSH or desktop code:"; echo "$forbidden"; rc=1
+    echo "FAIL $lib: contains SSH, desktop, or omitted mobile feature code:"; echo "$forbidden"; rc=1
   fi
   if [ $rc -eq 0 ]; then
-    echo "PASS $lib: $(echo "$exported" | wc -l | tr -d ' ') noli_mesh_* exports match the header; no SSH or desktop code"
+    echo "PASS $lib: $(echo "$exported" | wc -l | tr -d ' ') noli_mesh_* exports match the header; no SSH, desktop, or omitted mobile feature code"
   fi
   return $rc
 }

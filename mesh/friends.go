@@ -1,3 +1,5 @@
+//go:build !ios && !android && !ts_omit_serve && !ts_omit_acme
+
 package mesh
 
 import (
@@ -17,6 +19,8 @@ import (
 	"tailscale.com/ipn"
 	"tailscale.com/tsnet"
 )
+
+const friendsSupported = true
 
 // FriendsHost must never dial the authenticated Mesh ingress for public traffic.
 type FriendsHost interface {
@@ -310,12 +314,17 @@ func clearFunnel(ctx context.Context, client *local.Client) error {
 	return client.SetServeConfig(ctx, sc)
 }
 
-// tsnet 1.102.5 calls Up(context.Background()) inside ListenFunnel. An
+// tsnet 1.106.8 still calls Up(context.Background()) inside ListenFunnel. An
 // already-streaming LocalAPI watch can outlive HTTP server shutdown. Bind
 // that watch to the current attempt so Off and Mesh shutdown both cancel it.
 type funnelTransport struct {
 	backend *tailscaleBackend
 	base    http.RoundTripper
+}
+
+func configureFunnelClient(inMemory *local.Client, b *tailscaleBackend) {
+	inMemory.OmitAuth = true
+	inMemory.Transport = funnelTransport{b, &http.Transport{DialContext: inMemory.Dial, DisableKeepAlives: true}}
 }
 
 func (t funnelTransport) RoundTrip(req *http.Request) (*http.Response, error) {

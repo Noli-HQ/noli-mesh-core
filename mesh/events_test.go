@@ -543,21 +543,23 @@ func TestWaitStatusVisibleTransitionsWakeImmediately(t *testing.T) {
 	}, func(s Status) bool { return s.InstanceID != oldID && s.State == "disabled" })
 
 	// Friends transition on a FriendsHost node wakes waiters.
-	friendsDir := filepath.Join(privateTemp(t), "friends")
-	fHost := &testFriendsHost{}
-	fn, err := Open(friendsDir, "friends-node", fHost)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(fn.Close)
-	pub := "my-public-box"
-	assertWakesAll(t, fn, func() {
-		if err := fn.SetFriends(true, &pub); err != nil {
-			t.Error(err)
+	if friendsSupported {
+		friendsDir := filepath.Join(privateTemp(t), "friends")
+		fHost := &testFriendsHost{}
+		fn, err := Open(friendsDir, "friends-node", fHost)
+		if err != nil {
+			t.Fatal(err)
 		}
-	}, func(s Status) bool {
-		return s.Friends != nil && s.Friends.PublicName == pub && s.Friends.State != "off"
-	})
+		t.Cleanup(fn.Close)
+		pub := "my-public-box"
+		assertWakesAll(t, fn, func() {
+			if err := fn.SetFriends(true, &pub); err != nil {
+				t.Error(err)
+			}
+		}, func(s Status) bool {
+			return s.Friends != nil && s.Friends.PublicName == pub && s.Friends.State != "off"
+		})
+	}
 
 	// runError and Close wake waiters.
 	assertWakesAll(t, server.Node, func() {
