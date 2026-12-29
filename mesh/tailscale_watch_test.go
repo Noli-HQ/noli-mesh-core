@@ -125,10 +125,10 @@ func TestTailscaleWatchSlimIndexAndDeltaEvents(t *testing.T) {
 		events <- ev
 	})
 	var updateCalls atomic.Int32
-	var lastState atomic.Value
+	updates := make(chan string, 16)
 	if err := b.startWatcher(context.Background(), client, func(state, _ string) {
 		updateCalls.Add(1)
-		lastState.Store(state)
+		updates <- state
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -190,6 +190,14 @@ func TestTailscaleWatchSlimIndexAndDeltaEvents(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for initial reconcile event")
+	}
+	select {
+	case st := <-updates:
+		if st != "online" {
+			t.Fatalf("initial state update = %q, want online", st)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for initial state update")
 	}
 	if statusCalls.Load() != 0 {
 		t.Fatalf("InitialStatus triggered %d extra Status RPCs, want 0", statusCalls.Load())
