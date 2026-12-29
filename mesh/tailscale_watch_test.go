@@ -23,6 +23,12 @@ import (
 	"tailscale.com/types/key"
 )
 
+type tailscaleRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f tailscaleRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
 func jsonResponse(status int, v any) (*http.Response, error) {
 	body, err := json.Marshal(v)
 	if err != nil {

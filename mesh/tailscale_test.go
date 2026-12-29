@@ -1330,12 +1330,6 @@ func TestTailscaleBackendEarlyStartFailureReleasesEnv(t *testing.T) {
 	}
 }
 
-type tailscaleRoundTripFunc func(*http.Request) (*http.Response, error)
-
-func (f tailscaleRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
-	return f(req)
-}
-
 func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 	t.Run("close_joins_in_flight_status_and_suppresses_callbacks", func(t *testing.T) {
 		inStatus := make(chan struct{})
