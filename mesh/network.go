@@ -1627,7 +1627,11 @@ func (h *Node) discoverWithAdmission(r *networkRun, admissionLimit time.Duration
 
 	r.passMu.Lock()
 	if flight := r.manualActive; flight != nil {
+		onJoin := r.onManualJoin
 		r.passMu.Unlock()
+		if onJoin != nil {
+			onJoin()
+		}
 		wait := time.Until(entryStart.Add(admissionLimit + manualJoinGrace))
 		if wait < 0 {
 			wait = 0
@@ -2709,11 +2713,15 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 	}
 
 	var err error
-	if diskChanged {
-		h.disk.Peers = newPeers
+	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
+		if diskChanged {
+			h.disk.Peers = newPeers
+		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
-			h.disk.Peers = oldPeers
+			if diskChanged {
+				h.disk.Peers = oldPeers
+			}
 			h.discoveryWarning = newWarning
 			message := err.Error()
 			h.lastError = &message
@@ -2801,22 +2809,26 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 	}
 
 	var err error
-	if diskChanged {
-		if h.disk.Peers == nil {
-			h.disk.Peers = make(map[string]Peer)
-		}
-		if deleteEntry {
-			delete(h.disk.Peers, peerID)
-		} else {
-			h.disk.Peers[peerID] = prospective
+	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
+		if diskChanged {
+			if h.disk.Peers == nil {
+				h.disk.Peers = make(map[string]Peer)
+			}
+			if deleteEntry {
+				delete(h.disk.Peers, peerID)
+			} else {
+				h.disk.Peers[peerID] = prospective
+			}
 		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
 			// Roll back h.disk.Peers and leave ALL discovery metadata untouched.
-			if hadOld {
-				h.disk.Peers[peerID] = oldPeer
-			} else {
-				delete(h.disk.Peers, peerID)
+			if diskChanged {
+				if hadOld {
+					h.disk.Peers[peerID] = oldPeer
+				} else {
+					delete(h.disk.Peers, peerID)
+				}
 			}
 			message := err.Error()
 			h.lastError = &message
