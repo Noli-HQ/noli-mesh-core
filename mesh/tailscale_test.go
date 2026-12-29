@@ -1777,7 +1777,19 @@ func TestUnsignedPeerAPIOnlyFunnelRelayIntegration(t *testing.T) {
 			return false
 		}
 		who, err := obsClient.WhoIsNodeKey(context.Background(), relayKey)
-		return err == nil && who.Node != nil && who.Node.UnsignedPeerAPIOnly
+		if err != nil || who.Node == nil || !who.Node.UnsignedPeerAPIOnly {
+			return false
+		}
+		peers, err := obsBackend.peers(context.Background())
+		if err != nil {
+			return false
+		}
+		for _, p := range peers {
+			if p.ID == string(relayNode.StableID) {
+				return len(p.Addresses) == 0 && p.funnelRelay
+			}
+		}
+		return false
 	})
 
 	// Phase 1: only relay is IPv6-only (and UnsignedPeerAPIOnly); sharee is still dual-stack.
@@ -1827,7 +1839,19 @@ func TestUnsignedPeerAPIOnlyFunnelRelayIntegration(t *testing.T) {
 			return false
 		}
 		ps := st.Peer[shareeKey]
-		return ps != nil && len(ps.TailscaleIPs) > 0 && len(meshIPv4Addresses(ps.TailscaleIPs)) == 0 && ps.ShareeNode && ps.HostName == "funnel-ingress-lab"
+		if ps == nil || len(ps.TailscaleIPs) == 0 || len(meshIPv4Addresses(ps.TailscaleIPs)) != 0 || !ps.ShareeNode || ps.HostName != "funnel-ingress-lab" {
+			return false
+		}
+		peers, err := obsBackend.peers(context.Background())
+		if err != nil {
+			return false
+		}
+		for _, p := range peers {
+			if p.ID == string(shareeNode.StableID) {
+				return len(p.Addresses) == 0 && !p.funnelRelay
+			}
+		}
+		return false
 	})
 
 	peers, err = obsBackend.peers(context.Background())

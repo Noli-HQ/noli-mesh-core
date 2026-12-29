@@ -177,21 +177,27 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 // to the run: the caller's ctx decides whether to check again, so an expired
 // ctx (a zero timeout) still gets one complete check.
 const (
-	serverReadyCheck       = 2 * time.Second
-	defaultServerReadyPoll = 250 * time.Millisecond
+	serverReadyCheck             = 2 * time.Second
+	defaultServerReadyPoll       = 250 * time.Millisecond
+	notifyingServerReadyFallback = 5 * time.Second
 )
 
 func (h *Node) waitServer(ctx context.Context, instanceID string) error {
-	var poll *time.Ticker
+	var (
+		poll         *time.Ticker
+		pollInterval time.Duration
+	)
 	defer func() {
 		if poll != nil {
 			poll.Stop()
 		}
 	}()
 	var (
-		checkedRun    *networkRun
-		checkedPeerID string
-		needPeerCheck = true
+		checkedRun      *networkRun
+		checkedPeerID   string
+		prevPeerChanged <-chan struct{}
+		lastLookupErr   bool
+		needPeerCheck   = true
 	)
 	for {
 		h.mu.Lock()
@@ -199,10 +205,30 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		grant, exists := h.disk.Outgoing[instanceID]
 		enabled, r, replacing := h.disk.Enabled, h.run, h.replacing
 		online := r != nil && h.state == "online"
-		pollInterval := h.waitServerPoll
+		notifies := r != nil && r.peerNotifies
+		overridePoll := h.waitServerPoll
 		var changed <-chan struct{}
+		var peerChanged <-chan struct{}
 		if !closed && exists && enabled && (r != nil || replacing) && ctx.Err() == nil {
 			changed = h.mu.changedLocked()
+			if online && notifies {
+				if prevPeerChanged != nil && r == checkedRun && grant.PeerID == checkedPeerID {
+					select {
+					case <-prevPeerChanged:
+						needPeerCheck = true
+					default:
+					}
+				}
+				if r.peerWaiters == nil {
+					r.peerWaiters = make(map[string]chan struct{})
+				}
+				ch := r.peerWaiters[grant.PeerID]
+				if ch == nil {
+					ch = make(chan struct{})
+					r.peerWaiters[grant.PeerID] = ch
+				}
+				peerChanged = ch
+			}
 		}
 		h.mu.unlockQuiet()
 
@@ -216,51 +242,45 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 			return ErrOffline
 		}
 		if !online {
-			checkedRun, checkedPeerID, needPeerCheck = nil, "", true
+			checkedRun, checkedPeerID, prevPeerChanged, lastLookupErr, needPeerCheck = nil, "", nil, false, true
 		} else if needPeerCheck || r != checkedRun || grant.PeerID != checkedPeerID {
-			checkedRun, checkedPeerID, needPeerCheck = r, grant.PeerID, false
+			checkedRun, checkedPeerID, prevPeerChanged, needPeerCheck = r, grant.PeerID, peerChanged, false
 			check, cancel := context.WithTimeout(r.ctx, serverReadyCheck)
-			peers, err := r.backend.peers(check)
+			peer, found, err := lookupBackendPeer(check, r.backend, grant.PeerID)
 			cancel()
-			if err == nil {
-				found := false
-				for _, peer := range peers {
-					if peer.ID == grant.PeerID && peer.Online {
-						found = true
-						break
-					}
+			lastLookupErr = err != nil
+			if err == nil && found && peer.Online {
+				// Revalidate under h.mu so a stale in-flight peer lookup
+				// cannot report readiness after Close, Forget, Disconnect,
+				// Suspend, or outgoing-grant replacement.
+				h.mu.Lock()
+				stillClosed := h.closed
+				current, stillExists := h.disk.Outgoing[instanceID]
+				stillEnabled, stillRun, stillReplacing := h.disk.Enabled, h.run, h.replacing
+				stillValid := !stillClosed && stillExists && stillEnabled &&
+					stillRun == r && h.state == "online" &&
+					current.PeerID == grant.PeerID && bytes.Equal(current.SPKI, grant.SPKI)
+				h.mu.unlockQuiet()
+				if stillValid {
+					return nil
 				}
-				if found {
-					// Revalidate under h.mu so a stale in-flight peer lookup
-					// cannot report readiness after Close, Forget, Disconnect,
-					// Suspend, or outgoing-grant replacement.
-					h.mu.Lock()
-					stillClosed := h.closed
-					current, stillExists := h.disk.Outgoing[instanceID]
-					stillEnabled, stillRun, stillReplacing := h.disk.Enabled, h.run, h.replacing
-					stillValid := !stillClosed && stillExists && stillEnabled &&
-						stillRun == r && h.state == "online" &&
-						current.PeerID == grant.PeerID && bytes.Equal(current.SPKI, grant.SPKI)
-					h.mu.unlockQuiet()
-					if stillValid {
-						return nil
-					}
-					if stillClosed {
-						return ErrClosed
-					}
-					if !stillExists {
-						return ErrNotPaired
-					}
-					if !stillEnabled || (stillRun == nil && !stillReplacing) {
-						return ErrOffline
-					}
-					needPeerCheck = true
-					if ctx.Err() != nil {
-						return ErrServerNotReady
-					}
-					continue
+				if stillClosed {
+					return ErrClosed
 				}
+				if !stillExists {
+					return ErrNotPaired
+				}
+				if !stillEnabled || (stillRun == nil && !stillReplacing) {
+					return ErrOffline
+				}
+				needPeerCheck = true
+				if ctx.Err() != nil {
+					return ErrServerNotReady
+				}
+				continue
 			}
+		} else {
+			prevPeerChanged = peerChanged
 		}
 		// Never start another check once the caller's deadline has passed:
 		// a slow failed check can outlast the poll interval, and then select
@@ -270,21 +290,43 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		}
 		var tick <-chan time.Time
 		if online {
-			if poll == nil {
-				if pollInterval <= 0 {
-					pollInterval = defaultServerReadyPoll
+			wantInterval := overridePoll
+			if wantInterval <= 0 {
+				if notifies {
+					wantInterval = notifyingServerReadyFallback
+				} else {
+					wantInterval = defaultServerReadyPoll
 				}
-				poll = time.NewTicker(pollInterval)
+			}
+			if notifies && lastLookupErr && wantInterval > defaultServerReadyPoll {
+				wantInterval = defaultServerReadyPoll
+			}
+			if poll == nil {
+				poll = time.NewTicker(wantInterval)
+				pollInterval = wantInterval
+			} else if pollInterval != wantInterval {
+				poll.Reset(wantInterval)
+				pollInterval = wantInterval
 			}
 			tick = poll.C
 		} else if poll != nil {
 			poll.Stop()
 			poll = nil
+			pollInterval = 0
 		}
 		select {
 		case <-ctx.Done():
 			return ErrServerNotReady
 		case <-changed:
+			if peerChanged != nil {
+				select {
+				case <-peerChanged:
+					needPeerCheck = true
+				default:
+				}
+			}
+		case <-peerChanged:
+			needPeerCheck = true
 		case <-tick:
 			needPeerCheck = true
 		}

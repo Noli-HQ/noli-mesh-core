@@ -270,6 +270,9 @@ func (*friendsLifecycleBackend) dial(context.Context, string) (net.Conn, error) 
 	return nil, net.ErrClosed
 }
 func (*friendsLifecycleBackend) peers(context.Context) ([]networkPeer, error) { return nil, nil }
+func (*friendsLifecycleBackend) sameTailnetPeer(context.Context, string) (networkPeer, bool, error) {
+	return networkPeer{}, false, nil
+}
 func (*friendsLifecycleBackend) peerID(context.Context, string, bool) (string, error) {
 	return "", errors.New("unused")
 }

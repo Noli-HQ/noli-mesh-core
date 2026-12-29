@@ -79,6 +79,21 @@ func (b *testBackend) peers(ctx context.Context) ([]networkPeer, error) {
 	}
 	return peers, nil
 }
+func (b *testBackend) sameTailnetPeer(ctx context.Context, peerID string) (networkPeer, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return networkPeer{}, false, err
+	}
+	b.network.mu.Lock()
+	defer b.network.mu.Unlock()
+	if peerID == b.id {
+		return networkPeer{}, false, nil
+	}
+	address, ok := b.network.addresses[peerID]
+	if !ok {
+		return networkPeer{}, false, nil
+	}
+	return networkPeer{ID: peerID, sameTailnet: !b.foreign.Load(), Addresses: []string{address}, Online: !b.network.offline[peerID]}, true, nil
+}
 func (b *testBackend) peerID(_ context.Context, remote string, requireSameTailnet bool) (string, error) {
 	b.network.mu.Lock()
 	defer b.network.mu.Unlock()

@@ -74,10 +74,13 @@ func Open(dir, name string, host Host, options ...Option) (*Node, error) {
 
 // OpenController opens a controller-only node. It never listens on the mesh
 // port, so it accepts no pairing, discovery, RPC, context or SSH connections; it
-// runs no background discovery; it refuses approval, revocation, context reads
-// and SSH. It can discover on request, pair outward with explicit approval on
-// the server and confirmation here, and dial already-paired servers. State that
-// holds incoming controller grants is refused.
+// runs no unsolicited background discovery; it refuses approval, revocation,
+// context reads and SSH. It can discover on request (probing online and known
+// peers first within an 8 s foreground budget, followed by a bounded background
+// check for offline-flagged peers that updates WaitStatus), pair outward with
+// explicit approval on the server and confirmation here, and dial
+// already-paired servers. State that holds incoming controller grants is
+// refused.
 func OpenController(dir, name string, options ...Option) (*Node, error) {
 	return openNode(dir, name, nil, true, options)
 }
@@ -90,8 +93,12 @@ func (h *Node) Logout() error                 { return h.logout() }
 // AcknowledgeStateReset clears Status.StateReset once the user has seen it.
 func (h *Node) AcknowledgeStateReset() error { return h.acknowledgeStateReset() }
 
-// Discover probes tailnet peers once, bounded by an 8 s deadline. Paired
-// servers are probed first.
+// Discover probes tailnet peers on demand, bounded by an 8 s foreground
+// deadline (covering admission and network probing). Paired servers and
+// currently known peers are probed first; offline-flagged peers that were not
+// probed in the foreground are checked by a bounded asynchronous fallback
+// (up to 32 concurrent probes, 60 s wave limit) that updates Status and wakes
+// WaitStatus.
 func (h *Node) Discover() error {
 	r, err := h.currentRun()
 	if err != nil {

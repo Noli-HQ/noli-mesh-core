@@ -149,15 +149,12 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 	stopRun := context.AfterFunc(r.ctx, cancel)
 	defer stopRun()
 	defer cancel()
-	peers, err := r.backend.peers(ctx)
+	peer, found, err := lookupBackendPeer(ctx, r.backend, peerID)
 	if err != nil {
 		return nil, errors.New("context peer unavailable")
 	}
 	var conn *tls.Conn
-	for _, peer := range peers {
-		if peer.ID != peerID {
-			continue
-		}
+	if found {
 		for _, address := range peer.Addresses {
 			raw, dialErr := r.backend.dial(ctx, address)
 			if dialErr != nil {
@@ -188,7 +185,6 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 			conn = candidate
 			break
 		}
-		break
 	}
 	if conn == nil {
 		return nil, errors.New("context peer unavailable or identity changed")
