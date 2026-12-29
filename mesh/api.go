@@ -138,7 +138,8 @@ func (h *Node) DialForwarded(instanceID string) (net.Conn, error) {
 // node's network map and reported online by control. A node reports "online"
 // as soon as it reaches control, which can precede the peer's arrival after a
 // cold start. It is a readiness signal, not a reachability proof: Dial still
-// performs the pinned handshake.
+// performs the pinned handshake. Closing the node while waiting returns
+// ErrClosed.
 func (h *Node) WaitServer(ctx context.Context, instanceID string) error {
 	return h.waitServer(ctx, instanceID)
 }
@@ -147,9 +148,11 @@ func (h *Node) Close() { h.close() }
 // SetNetwork reports the device network from the platform's connectivity
 // callbacks and, while the node runs, makes its network monitor re-read it
 // now (rebinding when the default path changed). Call it before the first
-// Enable on Android (otherwise ErrNetworkUnknown) and on every change. The
-// report is process-wide. Invalid reports return ErrInvalidNetwork and change
-// nothing.
+// Enable on Android (otherwise ErrNetworkUnknown) and on every change. On
+// Android, duplicate reports identical to the currently published report already
+// notified to the active run are suppressed without re-publishing or kicking
+// the network monitor; iOS and desktop never deduplicate. The report is
+// process-wide. Invalid reports return ErrInvalidNetwork and change nothing.
 func (h *Node) SetNetwork(n Network) error { return h.setNetwork(n) }
 
 // Suspend is for an app moving to the background. It closes every stream and

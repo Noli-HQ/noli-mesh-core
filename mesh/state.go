@@ -1,6 +1,7 @@
 package mesh
 
 import (
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -86,11 +87,15 @@ type diskState struct {
 // the same document and tsnet's private state are sealed under a platform-
 // wrapped data key, and no plaintext copy is written.
 type stateStore struct {
-	dir       string
-	lock      *os.File
-	syncFile  func(*os.File) error // nil uses File.Sync; overridden only by persistence tests.
-	protector KeyProtector         // nil: desktop plaintext files.
-	key       *dataKey             // current generation when protector is set.
+	dir          string
+	lock         *os.File
+	syncFile     func(*os.File) error // nil uses File.Sync; overridden only by persistence tests.
+	protector    KeyProtector         // nil: desktop plaintext files.
+	key          *dataKey             // current generation when protector is set.
+	loadedDigest [sha256.Size]byte    // SHA-256 of raw pre-decodeState JSON loaded or initialized on open.
+	hasDigest    bool
+	syncedOnLoad bool
+	migrated     bool
 }
 
 // A successful rename commits the visible state even if directory sync fails.
@@ -164,8 +169,24 @@ func (s *stateStore) loadPlain() (diskState, error) {
 		if err != nil {
 			return diskState{}, ErrStateUnreadable
 		}
-		return state, s.save(state)
+		plain, err := marshalState(state)
+		if err != nil {
+			return diskState{}, err
+		}
+		defer clear(plain)
+		digest := sha256.Sum256(plain)
+		if err := s.commitMarshaled(plain, nil); err != nil {
+			return diskState{}, err
+		}
+		s.loadedDigest = digest
+		s.hasDigest = true
+		s.syncedOnLoad = true
+		return state, nil
 	}
+	defer clear(data)
+	s.loadedDigest = sha256.Sum256(data)
+	s.hasDigest = true
+	s.syncedOnLoad = false
 	return decodeState(data)
 }
 
@@ -217,8 +238,8 @@ func (s *stateStore) loadSealed() (diskState, error) {
 		// evidence of the reinstall until the new state records the reason.
 		// Open prunes them once that state is durable.
 		reason := ""
-		if surviving, err := s.protector.Count(""); err != nil {
-			return diskState{}, keyFailure(err)
+		if surviving, err := s.countKeys(""); err != nil {
+			return diskState{}, err
 		} else if surviving > 0 {
 			reason = StateResetKeyWithoutState
 		}
@@ -233,6 +254,11 @@ func (s *stateStore) loadSealed() (diskState, error) {
 	}
 	key, err := unwrapDataKey(s.protector, envelope.Generation, envelope.WrappedKey)
 	if errors.Is(err, ErrKeyMissing) {
+		// Validate Count before replacing state.sealed so a broken or locked
+		// keystore fails closed without creating a key or replacing identity.
+		if _, err := s.countKeys(""); err != nil {
+			return diskState{}, err
+		}
 		// The container outlived its key: nothing here can be opened again and
 		// no partial identity may survive. Start over with a new one; Open
 		// prunes leftover keys once the new state is durable.
@@ -246,6 +272,9 @@ func (s *stateStore) loadSealed() (diskState, error) {
 		return diskState{}, err
 	}
 	defer clear(plain)
+	s.loadedDigest = sha256.Sum256(plain)
+	s.hasDigest = true
+	s.syncedOnLoad = false
 	state, err := decodeState(plain)
 	if err != nil {
 		return diskState{}, err
@@ -254,8 +283,12 @@ func (s *stateStore) loadSealed() (diskState, error) {
 	// reset whose rename was never synced may still lose it to a crash, and
 	// then the previous document needs its key.
 	s.key = key
-	if err := s.removeUnprotected(); err != nil {
+	removed, err := s.removeUnprotected()
+	if err != nil {
 		return diskState{}, err
+	}
+	if removed {
+		s.migrated = true
 	}
 	return state, nil
 }
@@ -280,22 +313,27 @@ func (s *stateStore) freshSealed(reason string) (diskState, error) {
 	if s.key, err = newDataKey(s.protector); err != nil {
 		return diskState{}, err
 	}
+	s.migrated = true
 	if err := s.save(state); err != nil {
 		return diskState{}, err
 	}
-	return state, s.removeUnprotected()
+	_, err = s.removeUnprotected()
+	return state, err
 }
 
 // removeUnprotected deletes a plaintext state document left by an
 // unprotected build. Plaintext tsnet state is cleared with the reset marker.
-func (s *stateStore) removeUnprotected() error {
+func (s *stateStore) removeUnprotected() (bool, error) {
 	path := filepath.Join(s.dir, "state.json")
 	if err := os.Remove(path); errors.Is(err, os.ErrNotExist) {
-		return nil
+		return false, nil
 	} else if err != nil {
-		return errors.New("cannot remove unprotected mesh state")
+		return false, errors.New("cannot remove unprotected mesh state")
 	}
-	return s.syncDir()
+	if err := s.syncDir(); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // Remove only tsnet's app-owned directory, including all profiles, machine
@@ -352,22 +390,92 @@ func (s *stateStore) prune() error {
 	return nil
 }
 
+func (s *stateStore) countKeys(except string) (int, error) {
+	n, err := s.protector.Count(except)
+	if err != nil {
+		return 0, keyFailure(err)
+	}
+	if n < 0 {
+		return 0, &protectedError{kind: ErrKeyUnavailable, cause: errors.New("negative key count")}
+	}
+	return n, nil
+}
+
+// finalizeOpen skips rewriting an unchanged state document on clean open while
+// preserving the durability-before-prune invariant for protected stores.
+// Protected opens intentionally query protector.Count on every open and fail
+// closed before saving or pruning if the keystore cannot answer.
+func (s *stateStore) finalizeOpen(state diskState, forceSave bool) error {
+	if s.lock == nil {
+		return ErrClosed
+	}
+	var strayKeys int
+	if s.protector != nil {
+		var err error
+		strayKeys, err = s.countKeys(s.key.generation)
+		if err != nil {
+			return err
+		}
+	}
+	plain, err := marshalState(state)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	changed := forceSave || !s.hasDigest || s.migrated || sha256.Sum256(plain) != s.loadedDigest
+	hasStray := s.protector != nil && strayKeys > 0
+	if !changed && !hasStray {
+		if !s.syncedOnLoad {
+			return s.syncDirDurable()
+		}
+		return nil
+	}
+	// Durability-before-prune barrier: even when state is unchanged, stray
+	// generations require a durable commit before pruning recovery keys.
+	if err := s.commitMarshaled(plain, s.key); err != nil {
+		return err
+	}
+	if hasStray {
+		return s.prune()
+	}
+	return nil
+}
+
+func marshalState(state diskState) ([]byte, error) {
+	data, err := json.Marshal(state)
+	if err != nil || len(data) > maxStateBytes {
+		clear(data)
+		return nil, errors.New("mesh state exceeds storage limit")
+	}
+	return data, nil
+}
+
 func (s *stateStore) commit(state diskState, key *dataKey) error {
+	if s.lock == nil {
+		return ErrClosed
+	}
+	plain, err := marshalState(state)
+	if err != nil {
+		return err
+	}
+	defer clear(plain)
+	return s.commitMarshaled(plain, key)
+}
+
+// commitMarshaled persists already-marshaled plaintext state. Callers own
+// plain and are responsible for clearing it after this call returns.
+func (s *stateStore) commitMarshaled(plain []byte, key *dataKey) error {
 	// Without the exclusive lock another process or node may own the
 	// directory; writing would overwrite its state.
 	if s.lock == nil {
 		return ErrClosed
 	}
-	data, err := json.Marshal(state)
-	if err != nil || len(data) > maxStateBytes {
-		return errors.New("mesh state exceeds storage limit")
-	}
 	name := "state.json"
+	data := plain
 	if s.protector != nil {
 		name = sealedStateName
-		plain := data
+		var err error
 		data, err = key.seal(purposeState, plain)
-		clear(plain)
 		if err != nil {
 			return &stateSaveError{cause: err}
 		}
@@ -419,6 +527,18 @@ func (s *stateStore) syncDir() error {
 	defer dir.Close()
 	if err := s.sync(dir); err != nil {
 		return errors.New("cannot sync mesh directory")
+	}
+	return nil
+}
+
+func (s *stateStore) syncDirDurable() error {
+	dir, err := openDir(s.dir)
+	if err != nil {
+		return &stateSaveError{cause: err}
+	}
+	defer dir.Close()
+	if err := s.sync(dir); err != nil {
+		return &stateSaveError{committed: true, cause: err}
 	}
 	return nil
 }

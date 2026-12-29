@@ -64,7 +64,7 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	}
 	h.mu.Lock()
 	if h.closed || h.friends.State == "" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return errors.New("friends unavailable")
 	}
 	rename := name != nil && *name != h.friends.PublicName
@@ -81,8 +81,10 @@ func (h *Node) SetFriends(on bool, name *string) error {
 			}
 		}
 		h.resetFriendsLocked(state)
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
 	}
-	h.mu.Unlock()
 	if !on && !rename {
 		return nil
 	}
@@ -109,9 +111,14 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	restart := on && rename && r != nil
 	if restart {
 		h.run = nil
+		h.replacing = true
 		h.state = "starting"
 	}
-	h.mu.Unlock()
+	if rename || on || restart {
+		h.mu.Unlock()
+	} else {
+		h.mu.unlockQuiet()
+	}
 	if restart {
 		h.stopRun(r)
 		h.startRun(h.newBackend(), false)
@@ -124,11 +131,17 @@ func (h *Node) SetFriends(on bool, name *string) error {
 func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 	defer func() {
 		h.mu.Lock()
-		defer h.mu.Unlock()
+		changed := false
 		if h.run == r && h.friends.State == "stopping" {
 			h.friends.State = "unavailable"
+			changed = true
 		}
 		close(r.friendsDone)
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
 	}()
 	select {
 	case <-r.ctx.Done():
@@ -164,7 +177,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
 		stopping := h.friends.State == "stopping"
 		starting := h.state == "starting" || h.run != r
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		host := ""
 		if online && enabled {
 			st, err := client.StatusWithoutPeers(r.ctx)
@@ -185,14 +198,21 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		if !cleaned || stopping {
 			cleaned = clearFunnel(r.ctx, client) == nil
 			h.mu.Lock()
+			changed := false
 			if h.run == r && revision == h.friendsRevision {
-				if !cleaned {
+				if !cleaned && h.friends.State != "unavailable" {
 					h.friends.State = "unavailable"
-				} else if !enabled {
+					changed = true
+				} else if cleaned && !enabled && h.friends.State != "off" {
 					h.friends.State = "off"
+					changed = true
 				}
 			}
-			h.mu.Unlock()
+			if changed {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
 		}
 		if !online {
 			// Recheck the saved configuration after reconnecting.
@@ -206,20 +226,28 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		ctx, cancel := context.WithCancel(r.ctx)
 		h.mu.Lock()
 		if h.run != r || h.friendsRevision != revision || !h.friendsEnabled || h.state != "online" {
-			h.mu.Unlock()
+			h.mu.unlockQuiet()
 			cancel()
 			continue
 		}
 		h.friendsCancel = cancel
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		stop = cancel
 		done = make(chan struct{})
 		publish := func(s FriendsStatus) {
 			h.mu.Lock()
-			defer h.mu.Unlock()
+			changed := false
 			if h.run == r && ctx.Err() == nil && h.friendsRevision == revision {
 				s.PublicName = h.friends.PublicName
-				h.friends = s
+				if h.friends != s {
+					h.friends = s
+					changed = true
+				}
+			}
+			if changed {
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
 			}
 		}
 		go func() {

@@ -141,7 +141,7 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 			break
 		}
 	}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if peerID == "" {
 		return nil, errors.New("context peer not discovered or offline")
 	}
@@ -209,7 +209,7 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 	h.mu.Lock()
 	current := h.disk.Peers[peerID]
 	online := h.run == r && h.disk.Enabled && h.state == "online" && current.Online && current.InstanceID == instanceID
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !online {
 		return nil, errors.New("context peer unavailable")
 	}
@@ -219,13 +219,13 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Request) {
 	h.mu.Lock()
 	if h.contextActive >= maxContextActive {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		http.Error(w, "active context limit reached", http.StatusServiceUnavailable)
 		return
 	}
 	h.contextActive++
-	h.mu.Unlock()
-	defer func() { h.mu.Lock(); h.contextActive--; h.mu.Unlock() }()
+	h.mu.unlockQuiet()
+	defer func() { h.mu.Lock(); h.contextActive--; h.mu.unlockQuiet() }()
 	ctx, cancel := context.WithTimeout(req.Context(), contextTimeout)
 	defer cancel()
 	deadline, _ := ctx.Deadline()
@@ -259,7 +259,7 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	id := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	h.mu.Lock()
 	if h.run != r || !h.disk.Enabled || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return
 	}
 	// Index by the certificate identity, not any payload/controller claim.
@@ -270,13 +270,13 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	h.inbound[id][conn] = struct{}{}
 	h.inbound[id][ingress] = struct{}{}
 	h.connections[ingress] = struct{}{}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()
 		delete(h.inbound[id], conn)
 		delete(h.inbound[id], ingress)
 		delete(h.connections, ingress)
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 	}()
 	conn.SetDeadline(deadline)
 	ingress.SetDeadline(deadline)

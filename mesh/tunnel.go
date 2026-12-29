@@ -16,7 +16,7 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	grant, granted := h.disk.Incoming[id]
 	granted = granted && bytes.Equal(grant.SPKI, spki)
 	online := h.run == r && h.state == "online"
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	// 403 means exactly "no grant for this key": controllers report it as
 	// ErrDenied and stop retrying. A run that ended or a node going offline
 	// between serveMesh's check and this one is transient: 503.
@@ -53,7 +53,7 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	h.mu.Lock()
 	current, exists := h.disk.Incoming[id]
 	if !exists || !bytes.Equal(current.SPKI, spki) || h.run != r || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return
 	}
 	// Register before writing ingress preface or acknowledging CONNECT. Revoke
@@ -64,13 +64,13 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	h.inbound[id][conn] = struct{}{}
 	h.inbound[id][ingress] = struct{}{}
 	h.connections[ingress] = struct{}{}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()
 		delete(h.inbound[id], conn)
 		delete(h.inbound[id], ingress)
 		delete(h.connections, ingress)
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 	}()
 	ingress.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, forwarded := req.Header[http.CanonicalHeaderKey(forwardedHeader)]
@@ -114,7 +114,7 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 	}
 	h.mu.Lock()
 	grant, exists := h.disk.Outgoing[instanceID]
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	if !exists {
 		return nil, ErrNotPaired
 	}
@@ -161,14 +161,14 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[instanceID]
 	if !exists || !bytes.Equal(current.SPKI, grant.SPKI) || current.PeerID != grant.PeerID || h.run != r || h.state != "online" {
-		h.mu.Unlock()
+		h.mu.unlockQuiet()
 		return fail()
 	}
 	if h.outbound[instanceID] == nil {
 		h.outbound[instanceID] = map[net.Conn]struct{}{}
 	}
 	h.outbound[instanceID][conn] = struct{}{}
-	h.mu.Unlock()
+	h.mu.unlockQuiet()
 	conn.SetDeadline(time.Time{})
 	return &tunnelConn{Conn: &bufferedConn{Conn: conn, reader: reader}, Node: h, raw: conn, id: instanceID}, nil
 }
@@ -176,32 +176,89 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 // Each check reads the local peer list with its own short deadline, tied only
 // to the run: the caller's ctx decides whether to check again, so an expired
 // ctx (a zero timeout) still gets one complete check.
-const serverReadyCheck = 2 * time.Second
+const (
+	serverReadyCheck       = 2 * time.Second
+	defaultServerReadyPoll = 250 * time.Millisecond
+)
 
 func (h *Node) waitServer(ctx context.Context, instanceID string) error {
-	poll := time.NewTicker(250 * time.Millisecond)
-	defer poll.Stop()
+	var poll *time.Ticker
+	defer func() {
+		if poll != nil {
+			poll.Stop()
+		}
+	}()
+	var (
+		checkedRun    *networkRun
+		checkedPeerID string
+		needPeerCheck = true
+	)
 	for {
 		h.mu.Lock()
+		closed := h.closed
 		grant, exists := h.disk.Outgoing[instanceID]
-		enabled, r := h.disk.Enabled, h.run
+		enabled, r, replacing := h.disk.Enabled, h.run, h.replacing
 		online := r != nil && h.state == "online"
-		h.mu.Unlock()
+		pollInterval := h.waitServerPoll
+		var changed <-chan struct{}
+		if !closed && exists && enabled && (r != nil || replacing) && ctx.Err() == nil {
+			changed = h.mu.changedLocked()
+		}
+		h.mu.unlockQuiet()
+
+		if closed {
+			return ErrClosed
+		}
 		if !exists {
 			return ErrNotPaired
 		}
-		if !enabled || r == nil {
+		if !enabled || (r == nil && !replacing) {
 			return ErrOffline
 		}
-		if online {
+		if !online {
+			checkedRun, checkedPeerID, needPeerCheck = nil, "", true
+		} else if needPeerCheck || r != checkedRun || grant.PeerID != checkedPeerID {
+			checkedRun, checkedPeerID, needPeerCheck = r, grant.PeerID, false
 			check, cancel := context.WithTimeout(r.ctx, serverReadyCheck)
 			peers, err := r.backend.peers(check)
 			cancel()
 			if err == nil {
+				found := false
 				for _, peer := range peers {
 					if peer.ID == grant.PeerID && peer.Online {
+						found = true
+						break
+					}
+				}
+				if found {
+					// Revalidate under h.mu so a stale in-flight peer lookup
+					// cannot report readiness after Close, Forget, Disconnect,
+					// Suspend, or outgoing-grant replacement.
+					h.mu.Lock()
+					stillClosed := h.closed
+					current, stillExists := h.disk.Outgoing[instanceID]
+					stillEnabled, stillRun, stillReplacing := h.disk.Enabled, h.run, h.replacing
+					stillValid := !stillClosed && stillExists && stillEnabled &&
+						stillRun == r && h.state == "online" &&
+						current.PeerID == grant.PeerID && bytes.Equal(current.SPKI, grant.SPKI)
+					h.mu.unlockQuiet()
+					if stillValid {
 						return nil
 					}
+					if stillClosed {
+						return ErrClosed
+					}
+					if !stillExists {
+						return ErrNotPaired
+					}
+					if !stillEnabled || (stillRun == nil && !stillReplacing) {
+						return ErrOffline
+					}
+					needPeerCheck = true
+					if ctx.Err() != nil {
+						return ErrServerNotReady
+					}
+					continue
 				}
 			}
 		}
@@ -211,10 +268,25 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		if ctx.Err() != nil {
 			return ErrServerNotReady
 		}
+		var tick <-chan time.Time
+		if online {
+			if poll == nil {
+				if pollInterval <= 0 {
+					pollInterval = defaultServerReadyPoll
+				}
+				poll = time.NewTicker(pollInterval)
+			}
+			tick = poll.C
+		} else if poll != nil {
+			poll.Stop()
+			poll = nil
+		}
 		select {
 		case <-ctx.Done():
 			return ErrServerNotReady
-		case <-poll.C:
+		case <-changed:
+		case <-tick:
+			needPeerCheck = true
 		}
 	}
 }
@@ -231,7 +303,7 @@ func (c *tunnelConn) Close() error {
 	c.Node.mu.Lock()
 	delete(c.Node.connections, c.raw)
 	delete(c.Node.outbound[c.id], c.raw)
-	c.Node.mu.Unlock()
+	c.Node.mu.unlockQuiet()
 	return err
 }
 
@@ -240,7 +312,14 @@ func (h *Node) revoke(id string) error {
 		return ErrControllerOnly
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	old, exists := h.disk.Incoming[id]
 	if !exists {
 		return errors.New("incoming controller not found")
@@ -251,6 +330,7 @@ func (h *Node) revoke(id string) error {
 		h.disk.Incoming[id] = old
 		return err
 	}
+	changed = true
 	for conn := range h.inbound[id] {
 		conn.Close()
 	}
@@ -273,7 +353,14 @@ func (h *Node) setRole(id, role string) error {
 		return ErrInvalidRole
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	old, exists := h.disk.Incoming[id]
 	if !exists {
 		return errors.New("incoming controller not found")
@@ -296,6 +383,7 @@ func (h *Node) setRole(id, role string) error {
 		h.disk.Incoming[id] = old
 		return err
 	}
+	changed = true
 	for conn := range h.inbound[id] {
 		conn.Close()
 	}
@@ -304,7 +392,14 @@ func (h *Node) setRole(id, role string) error {
 
 func (h *Node) forget(id string) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
+	changed := false
+	defer func() {
+		if changed {
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+	}()
 	old, exists := h.disk.Outgoing[id]
 	if !exists {
 		return errors.New("outgoing paired server not found")
@@ -315,6 +410,7 @@ func (h *Node) forget(id string) error {
 		h.disk.Outgoing[id] = old
 		return err
 	}
+	changed = true
 	for conn := range h.outbound[id] {
 		conn.Close()
 	}

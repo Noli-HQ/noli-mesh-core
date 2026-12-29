@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -36,9 +37,15 @@ type testProtector struct {
 	locked      bool
 	unavailable bool
 	// Per-operation faults, for failures after earlier calls succeeded.
-	wrapErr  error
-	pruneErr error
-	dataKeys [][]byte
+	wrapErr       error
+	countErr      error
+	countOverride bool
+	countVal      int
+	pruneErr      error
+	wrapCalls     int
+	countCalls    int
+	pruneCalls    int
+	dataKeys      [][]byte
 }
 
 var errNativeDetail = errors.New("native keystore detail that must stay out of diagnostics")
@@ -58,6 +65,7 @@ func (p *testProtector) fail() error {
 func (p *testProtector) Wrap(generation string, dataKey []byte) ([]byte, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.wrapCalls++
 	if err := p.fail(); err != nil {
 		return nil, err
 	}
@@ -100,8 +108,15 @@ func (p *testProtector) Unwrap(generation string, wrapped []byte) ([]byte, error
 func (p *testProtector) Count(except string) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.countCalls++
 	if err := p.fail(); err != nil {
 		return 0, err
+	}
+	if p.countErr != nil {
+		return 0, p.countErr
+	}
+	if p.countOverride {
+		return p.countVal, nil
 	}
 	count := 0
 	for generation := range p.keys {
@@ -115,6 +130,7 @@ func (p *testProtector) Count(except string) (int, error) {
 func (p *testProtector) Prune(keep string) (int, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	p.pruneCalls++
 	if err := p.fail(); err != nil {
 		return 0, err
 	}
@@ -1085,4 +1101,333 @@ func TestProtectedResetKeyFailureAfterCommit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenSkipsUnchangedSealedRewriteAndDurabilityBarrier(t *testing.T) {
+	t.Run("clean_reopen_skips_save_and_prune", func(t *testing.T) {
+		keys := newTestProtector()
+		dir := protectedDir(t)
+		h := openProtected(t, dir, keys)
+		h.close()
+
+		sealedPath := filepath.Join(dir, sealedStateName)
+		infoBefore, err := os.Stat(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inoBefore := infoBefore.Sys().(*syscall.Stat_t).Ino
+		rawBefore, err := os.ReadFile(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		keys.mu.Lock()
+		keys.wrapCalls, keys.countCalls, keys.pruneCalls = 0, 0, 0
+		keys.mu.Unlock()
+
+		var reopenFileSyncs, reopenDirSyncs int
+		openSyncFile = func(file *os.File) error {
+			info, err := file.Stat()
+			if err != nil {
+				return err
+			}
+			if info.IsDir() {
+				reopenDirSyncs++
+			} else {
+				reopenFileSyncs++
+			}
+			return file.Sync()
+		}
+		t.Cleanup(func() { openSyncFile = nil })
+		h2 := openProtected(t, dir, keys)
+		h2.close()
+		openSyncFile = nil
+
+		infoAfter, err := os.Stat(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rawAfter, err := os.ReadFile(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if infoAfter.Sys().(*syscall.Stat_t).Ino != inoBefore || !infoAfter.ModTime().Equal(infoBefore.ModTime()) || !bytes.Equal(rawAfter, rawBefore) {
+			t.Fatal("clean sealed reopen rewrote unchanged state.sealed")
+		}
+		if reopenFileSyncs != 0 || reopenDirSyncs != 1 {
+			t.Fatalf("clean sealed reopen syncs: file=%d dir=%d, want file=0 dir=1", reopenFileSyncs, reopenDirSyncs)
+		}
+		keys.mu.Lock()
+		w, c, pr := keys.wrapCalls, keys.countCalls, keys.pruneCalls
+		keys.mu.Unlock()
+		if w != 0 || c != 1 || pr != 0 {
+			t.Fatalf("clean sealed reopen protector calls: wrap=%d count=%d prune=%d, want 0/1/0", w, c, pr)
+		}
+
+		// Clean sealed reopen directory sync fault must fail closed preserving cause & committed flag.
+		openSyncFile = persistenceSyncFault(true)
+		_, err = openHelper(dir, "phone", "", WithKeyProtector(keys))
+		openSyncFile = nil
+		if err == nil || !errors.Is(err, errPersistenceFault) || !stateSaveCommitted(err) {
+			t.Fatalf("clean sealed reopen dir sync fault: got %v, want committed errPersistenceFault", err)
+		}
+	})
+
+	t.Run("legacy_sealed_unpaired_and_online_peers_rewrite_on_open", func(t *testing.T) {
+		keys := newTestProtector()
+		dir := protectedDir(t)
+		h := openProtected(t, dir, keys)
+		spki := []byte("sealed-paired-server")
+		serverID := fingerprint(spki)
+		h.disk.Outgoing[serverID] = outgoingGrant{PairedServer: PairedServer{InstanceID: serverID, PeerID: "srv", Name: "Srv"}, SPKI: spki}
+		h.disk.Peers["srv"] = Peer{PeerID: "srv", InstanceID: serverID, Name: "Srv", Online: true}
+		h.disk.Peers["stranger"] = Peer{PeerID: "stranger", InstanceID: fingerprint([]byte("stranger")), Name: "Stranger", Online: true}
+		if err := h.store.save(h.disk); err != nil {
+			t.Fatal(err)
+		}
+		h.close()
+
+		sealedPath := filepath.Join(dir, sealedStateName)
+		rawBefore, err := os.ReadFile(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h2 := openProtected(t, dir, keys)
+		defer h2.close()
+		rawAfter, err := os.ReadFile(sealedPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(rawAfter, rawBefore) {
+			t.Fatal("legacy sealed state with unpaired/online peers was not rewritten on open")
+		}
+		if _, ok := h2.disk.Peers["stranger"]; ok {
+			t.Fatal("stranger peer survived open")
+		}
+		if p, ok := h2.disk.Peers["srv"]; !ok || p.Online {
+			t.Fatalf("paired peer not normalized offline: %+v", p)
+		}
+	})
+
+	t.Run("stray_key_with_unchanged_state_forces_durable_save_before_prune", func(t *testing.T) {
+		for _, afterRename := range []bool{false, true} {
+			name := "before_rename"
+			if afterRename {
+				name = "after_rename"
+			}
+			t.Run(name, func(t *testing.T) {
+				keys := newTestProtector()
+				dir := protectedDir(t)
+				h := openProtected(t, dir, keys)
+				currentGen := h.store.key.generation
+				h.close()
+
+				// Inject a stray alternate wrapping key while sealed state on disk is completely unchanged.
+				strayGen := "00000000000000000000000000000001"
+				keys.mu.Lock()
+				keys.keys[strayGen] = bytes.Repeat([]byte{0x42}, 32)
+				keys.pruneCalls = 0
+				keys.mu.Unlock()
+
+				openSyncFile = persistenceSyncFault(afterRename)
+				t.Cleanup(func() { openSyncFile = nil })
+				_, err := openHelper(dir, "phone", "", WithKeyProtector(keys))
+				openSyncFile = nil
+				if err == nil || !errors.Is(err, errPersistenceFault) || stateSaveCommitted(err) != afterRename {
+					t.Fatalf("stray key open sync fault (afterRename=%v): got %v", afterRename, err)
+				}
+				keys.mu.Lock()
+				pruned := keys.pruneCalls
+				keys.mu.Unlock()
+				if pruned != 0 || !slices.Contains(keys.generations(), strayGen) {
+					t.Fatalf("open pruned stray key before durable save succeeded: pruneCalls=%d gens=%v", pruned, keys.generations())
+				}
+
+				// If Prune itself fails after durable save, retry on next Open completes cleanup.
+				keys.faults(nil, ErrKeyUnavailable)
+				if _, err := openHelper(dir, "phone", "", WithKeyProtector(keys)); !errors.Is(err, ErrKeyUnavailable) {
+					t.Fatalf("expected ErrKeyUnavailable on prune failure, got %v", err)
+				}
+				if !slices.Contains(keys.generations(), strayGen) {
+					t.Fatal("stray key vanished despite prune failure")
+				}
+				keys.faults(nil, nil)
+
+				h2 := openProtected(t, dir, keys)
+				defer h2.close()
+				if !slices.Equal(keys.generations(), []string{currentGen}) {
+					t.Fatalf("durable open did not prune stray key: gens=%v want=[%s]", keys.generations(), currentGen)
+				}
+			})
+		}
+	})
+
+	t.Run("count_error_fails_closed_without_pruning", func(t *testing.T) {
+		for _, fault := range []error{ErrKeyLocked, ErrKeyUnavailable} {
+			keys := newTestProtector()
+			dir := protectedDir(t)
+			h := openProtected(t, dir, keys)
+			h.close()
+
+			strayGen := "00000000000000000000000000000002"
+			keys.mu.Lock()
+			keys.keys[strayGen] = bytes.Repeat([]byte{0x24}, 32)
+			keys.countErr = fault
+			keys.pruneCalls = 0
+			keys.mu.Unlock()
+
+			_, err := openHelper(dir, "phone", "", WithKeyProtector(keys))
+			if !errors.Is(err, fault) {
+				t.Fatalf("Count fault %v: open returned %v", fault, err)
+			}
+			keys.mu.Lock()
+			pruned := keys.pruneCalls
+			keys.countErr = nil
+			keys.mu.Unlock()
+			if pruned != 0 || !slices.Contains(keys.generations(), strayGen) {
+				t.Fatalf("Count failure still pruned keys: pruneCalls=%d gens=%v", pruned, keys.generations())
+			}
+		}
+	})
+
+	t.Run("negative_count_fails_closed_without_writes_or_pruning", func(t *testing.T) {
+		t.Run("absent_sealed_state", func(t *testing.T) {
+			keys := newTestProtector()
+			keys.mu.Lock()
+			keys.countOverride = true
+			keys.countVal = -1
+			keys.mu.Unlock()
+
+			dir := protectedDir(t)
+			_, err := openHelper(dir, "phone", "", WithKeyProtector(keys))
+			if !errors.Is(err, ErrKeyUnavailable) {
+				t.Fatalf("negative Count on absent sealed state: got %v, want ErrKeyUnavailable", err)
+			}
+			keys.mu.Lock()
+			w, pr, nKeys := keys.wrapCalls, keys.pruneCalls, len(keys.keys)
+			keys.mu.Unlock()
+			if w != 0 || pr != 0 || nKeys != 0 {
+				t.Fatalf("negative Count on absent state mutated keystore: wrap=%d prune=%d keys=%d", w, pr, nKeys)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, sealedStateName)); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("negative Count on absent state wrote %s: %v", sealedStateName, statErr)
+			}
+		})
+
+		t.Run("existing_sealed_state", func(t *testing.T) {
+			keys := newTestProtector()
+			dir := protectedDir(t)
+			h := openProtected(t, dir, keys)
+			h.close()
+
+			sealedPath := filepath.Join(dir, sealedStateName)
+			infoBefore, err := os.Stat(sealedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawBefore, err := os.ReadFile(sealedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			strayGen := "00000000000000000000000000000003"
+			keys.mu.Lock()
+			keys.keys[strayGen] = bytes.Repeat([]byte{0x33}, 32)
+			keys.countOverride = true
+			keys.countVal = -1
+			keys.wrapCalls, keys.pruneCalls = 0, 0
+			keys.mu.Unlock()
+
+			_, err = openHelper(dir, "phone", "", WithKeyProtector(keys))
+			if !errors.Is(err, ErrKeyUnavailable) {
+				t.Fatalf("negative Count on existing sealed state: got %v, want ErrKeyUnavailable", err)
+			}
+			keys.mu.Lock()
+			w, pr := keys.wrapCalls, keys.pruneCalls
+			keys.countOverride = false
+			keys.mu.Unlock()
+			if w != 0 || pr != 0 || !slices.Contains(keys.generations(), strayGen) {
+				t.Fatalf("negative Count on existing state mutated keystore: wrap=%d prune=%d gens=%v", w, pr, keys.generations())
+			}
+			infoAfter, err := os.Stat(sealedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rawAfter, err := os.ReadFile(sealedPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if infoAfter.Sys().(*syscall.Stat_t).Ino != infoBefore.Sys().(*syscall.Stat_t).Ino || !bytes.Equal(rawAfter, rawBefore) {
+				t.Fatal("negative Count on existing state rewrote state.sealed")
+			}
+		})
+	})
+
+	t.Run("missing_key_recovery_count_failures_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			countErr error
+			override bool
+			countVal int
+			want     error
+		}{
+			{"negative_count", nil, true, -1, ErrKeyUnavailable},
+			{"count_locked", ErrKeyLocked, false, 0, ErrKeyLocked},
+			{"count_unavailable", ErrKeyUnavailable, false, 0, ErrKeyUnavailable},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				keys := newTestProtector()
+				dir := protectedDir(t)
+				h := openProtected(t, dir, keys)
+				oldGen := h.store.key.generation
+				h.close()
+
+				sealedPath := filepath.Join(dir, sealedStateName)
+				infoBefore, err := os.Stat(sealedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rawBefore, err := os.ReadFile(sealedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+
+				// Delete the wrapping key for state.sealed so Unwrap returns
+				// ErrKeyMissing, while keeping another unrelated key generation.
+				otherGen := "00000000000000000000000000000004"
+				keys.mu.Lock()
+				delete(keys.keys, oldGen)
+				keys.keys[otherGen] = bytes.Repeat([]byte{0x44}, 32)
+				keys.countErr = tc.countErr
+				keys.countOverride = tc.override
+				keys.countVal = tc.countVal
+				keys.wrapCalls, keys.pruneCalls = 0, 0
+				keys.mu.Unlock()
+
+				_, err = openHelper(dir, "phone", "", WithKeyProtector(keys))
+				if !errors.Is(err, tc.want) {
+					t.Fatalf("%s: got %v, want %v", tc.name, err, tc.want)
+				}
+				keys.mu.Lock()
+				w, pr := keys.wrapCalls, keys.pruneCalls
+				keys.countErr = nil
+				keys.countOverride = false
+				keys.mu.Unlock()
+				if w != 0 || pr != 0 || !slices.Equal(keys.generations(), []string{otherGen}) {
+					t.Fatalf("%s mutated keystore: wrap=%d prune=%d gens=%v", tc.name, w, pr, keys.generations())
+				}
+				infoAfter, err := os.Stat(sealedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				rawAfter, err := os.ReadFile(sealedPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if infoAfter.Sys().(*syscall.Stat_t).Ino != infoBefore.Sys().(*syscall.Stat_t).Ino || !bytes.Equal(rawAfter, rawBefore) {
+					t.Fatalf("%s rewrote state.sealed before Count succeeded", tc.name)
+				}
+			})
+		}
+	})
 }

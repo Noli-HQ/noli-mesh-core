@@ -34,7 +34,6 @@ import "C"
 import (
 	"context"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"net"
 	"os"
@@ -183,11 +182,17 @@ func hexID(value *C.noli_mesh_cchar, what string) (string, error) {
 }
 
 func jsonOut(out **C.char, value any) error {
-	data, err := json.Marshal(value)
+	buf, data, err := encodeJSONPooled(value)
 	if err != nil {
 		return abiError{codeInternal, "cannot encode mesh result"}
 	}
-	*out = C.CString(string(data))
+	defer putJSONBuffer(buf)
+	// cgo's C.malloc never returns nil (it aborts on OOM, matching C.CString).
+	ptr := C.malloc(C.size_t(len(data) + 1))
+	dst := unsafe.Slice((*byte)(ptr), len(data)+1)
+	copy(dst, data)
+	dst[len(data)] = 0
+	*out = (*C.char)(ptr)
 	return nil
 }
 
