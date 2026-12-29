@@ -447,7 +447,7 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 		}
 		go func() {
 			defer limits.release(ip)
-			defer c.Close()
+			defer forceCloseConn(c)
 			cancel := context.AfterFunc(ctx, func() { c.NetConn().Close() })
 			defer cancel()
 			deadline := time.Now().Add(10 * time.Second)

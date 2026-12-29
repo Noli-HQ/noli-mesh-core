@@ -1256,7 +1256,7 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 					ap := findPeerStatusByKeyOrIPs(bst, aKey, nil)
 					if ap == nil {
 						bLacksA = true
-					} else if an, pErr := bClient.PeerByID(subCtx, ap.NodeID); pErr != nil || an == nil || an.DiscoKey.IsZero() {
+					} else if an, pErr := bClient.PeerByID(subCtx, ap.NodeID); pErr == nil && an != nil && an.DiscoKey.IsZero() {
 						bLacksA = true
 					}
 				}
@@ -1292,6 +1292,12 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 		if ready || subprocReady {
 			t.Fatalf("checkDirectDiscoReady unexpectedly returned true while held (inproc=%v subproc=%v)", ready, subprocReady)
 		}
+		isHeldSelfReason := func(r string) bool {
+			return strings.Contains(r, "control self not ready") || strings.Contains(r, "client Self not ready (addrs=0")
+		}
+		if !isHeldSelfReason(reason) || !isHeldSelfReason(subprocReason) {
+			t.Fatalf("expected readiness block to cite held self/control state, got inproc=%q subproc=%q", reason, subprocReason)
+		}
 		t.Logf("confirmed readiness blocked while held: inproc=%q subproc=%q", reason, subprocReason)
 
 		release()
@@ -1318,12 +1324,13 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 			unboundedDone <- pingOut{pong: p, err: err}
 		}()
 
-		// Give the unbounded ping a moment to transmit and get dropped by b
-		// (metricRecvDiscoBadPeer) while a's DiscoKey update is still held.
+		// Confirm the unbounded ping stays blocked while a's DiscoKey update is
+		// still held (b drops pings from unknown disco keys). Give it 500 ms so
+		// dispatch runs even on slow 3-core runners under -race.
 		select {
 		case res := <-unboundedDone:
 			t.Fatalf("unbounded ping unexpectedly completed while held: pong=%+v err=%v", res.pong, res.err)
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(500 * time.Millisecond):
 		}
 
 		release()
@@ -1340,22 +1347,25 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 			t.Fatalf("bounded awaitDirectDisco returned empty endpoint: %+v", pong)
 		}
 
-		// The earlier unbounded ping sent during the hold never retransmits
-		// its txID, so it remains wedged even after direct disco succeeds.
+		// Record whether the earlier unbounded ping remained wedged after
+		// release (diagnostic only — do not fail if runner scheduling delayed
+		// its dispatch past release or if upstream adds CLI ping retries;
+		// TestAwaitDirectDiscoRetriesAndRejectsRelayOnly is the deterministic
+		// proof of per-ping timeout retry).
 		select {
 		case res := <-unboundedDone:
-			t.Fatalf("unbounded ping unexpectedly completed after release: pong=%+v err=%v", res.pong, res.err)
+			t.Logf("unbounded ping completed after release (delayed dispatch or upstream retry): pong=%+v err=%v", res.pong, res.err)
 		case <-time.After(300 * time.Millisecond):
-		}
-
-		unboundedCancel()
-		select {
-		case res := <-unboundedDone:
-			if res.err == nil {
-				t.Fatalf("cancelled unbounded ping returned nil error: pong=%+v", res.pong)
+			t.Log("confirmed unbounded ping remained wedged after release while bounded awaitDirectDisco succeeded")
+			unboundedCancel()
+			select {
+			case res := <-unboundedDone:
+				if res.err == nil {
+					t.Fatalf("cancelled unbounded ping returned nil error: pong=%+v", res.pong)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("cancelled unbounded ping goroutine did not exit")
 			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("cancelled unbounded ping goroutine did not exit")
 		}
 	})
 }

@@ -104,7 +104,10 @@ func rawUnderlyingConn(c net.Conn) net.Conn {
 		}
 		c = pc.Conn
 	}
-	if tc, ok := c.(*tls.Conn); ok && tc != nil {
+	if tc, ok := c.(*tls.Conn); ok {
+		if tc == nil {
+			return nil
+		}
 		if raw := tc.NetConn(); raw != nil {
 			return raw
 		}
@@ -116,13 +119,15 @@ func rawUnderlyingConn(c net.Conn) net.Conn {
 // synchronous close_notify alert write.
 //
 // In Go 1.27 (crypto/tls/conn.go:1470-1483), when no Write is actively in
-// flight and the TCP send buffer is full (or under handleKeyUpdate c.out lock
-// contention), (*tls.Conn).Close() sets a 5 s write deadline and blocks trying
-// to send alertCloseNotify before closing the underlying transport. Forced
-// teardown paths that close tracked connections serially while holding Node.mu
-// (and Node.lifecycle) — closeConnectionsLocked, expireLocked, revoke, setRole,
-// forget, and re-pair evictions — would otherwise stall for up to 5 s per
-// connection.
+// flight and the TCP send buffer is full, (*tls.Conn).Close() sets a 5 s write
+// deadline and blocks trying to send alertCloseNotify before closing the
+// underlying transport. Under handleKeyUpdate (crypto/tls/conn.go:1344-1353),
+// c.out is locked without incrementing activeCall or setting a write deadline,
+// so closeNotify can wait indefinitely on c.out.Lock() before the 5 s deadline
+// is even applied. Forced teardown paths that close tracked connections
+// serially while holding Node.mu (and Node.lifecycle) — closeConnectionsLocked,
+// expireLocked, revoke, setRole, forget, and re-pair evictions — would
+// otherwise stall for up to 5 s per connection (or indefinitely on key update).
 //
 // Any *prefixConn wrappers are cleared and peeled before unwrapping *tls.Conn
 // via NetConn(). *tunnelConn intentionally falls through to

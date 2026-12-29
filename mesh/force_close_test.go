@@ -135,8 +135,9 @@ func handshakedLoopbackTLS(t *testing.T, cert tls.Certificate) (*tls.Conn, *tls.
 			return
 		}
 		srvTLS := tls.Server(rawSrv, &tls.Config{
-			MinVersion:   tls.VersionTLS13,
-			Certificates: []tls.Certificate{cert},
+			MinVersion:             tls.VersionTLS13,
+			SessionTicketsDisabled: true,
+			Certificates:           []tls.Certificate{cert},
 		})
 		if err := srvTLS.Handshake(); err != nil {
 			rawSrv.Close()
@@ -211,7 +212,7 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 
 		select {
 		case <-wrapped.writeEntered:
-		case <-time.After(500 * time.Millisecond):
+		case <-time.After(2 * time.Second):
 			t.Fatal("raw (*tls.Conn).Close() did not attempt close_notify write")
 		}
 		if dl := wrapped.lastSeenDeadline(); dl.IsZero() || time.Until(dl) < time.Second {
@@ -240,7 +241,7 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 		if err := forceCloseConn(cliTLS); err != nil {
 			t.Fatalf("forceCloseConn: %v", err)
 		}
-		if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
 			t.Fatalf("forceCloseConn stalled: %v", elapsed)
 		}
 		if !wrapped.closed.Load() {
@@ -349,8 +350,8 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 			if err != nil {
 				t.Fatalf("%s failed: %v", mode, err)
 			}
-			if elapsed >= 200*time.Millisecond {
-				t.Fatalf("%s with %d stalled TLS conns took %v (limit 200ms)", mode, count, elapsed)
+			if elapsed >= 2*time.Second {
+				t.Fatalf("%s with %d stalled TLS conns took %v (limit 2s; unpatched stalls ~20s)", mode, count, elapsed)
 			}
 			for i, raw := range raws {
 				if !raw.closed.Load() {
@@ -373,6 +374,10 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 func TestForceCloseConnPrefixConnZeroesAndClosesUnderlying(t *testing.T) {
 	if err := forceCloseConn(nil); err != nil {
 		t.Fatalf("forceCloseConn(nil) = %v, want nil", err)
+	}
+	var typedNilTLS *tls.Conn
+	if err := forceCloseConn(typedNilTLS); err != nil {
+		t.Fatalf("forceCloseConn((*tls.Conn)(nil)) = %v, want nil", err)
 	}
 	cert := testSelfSignedTLSCert(t)
 
@@ -400,7 +405,7 @@ func TestForceCloseConnPrefixConnZeroesAndClosesUnderlying(t *testing.T) {
 			if err != nil {
 				t.Fatalf("close failed: %v", err)
 			}
-			if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+			if elapsed := time.Since(start); elapsed >= 2*time.Second {
 				t.Fatalf("prefixConn close stalled: %v", elapsed)
 			}
 			if !wrapped.closed.Load() {

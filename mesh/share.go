@@ -131,14 +131,18 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
+	var closeTarget net.Conn = conn
 	if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
 		response, stream, err := request(conn, "CONNECT", "/v1/share", nil)
+		if stream != nil {
+			closeTarget = stream
+		}
 		if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
 			conn.SetDeadline(time.Time{})
 			return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
 		}
 	}
-	_ = forceCloseConn(conn)
+	_ = forceCloseConn(closeTarget)
 	h.untrack(conn)
 	return nil, ErrOffline
 }

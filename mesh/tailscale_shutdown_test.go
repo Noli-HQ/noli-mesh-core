@@ -96,6 +96,7 @@ func runShutdownChild(t *testing.T, caseName string, timeout time.Duration) {
 	defer readyR.Close()
 
 	cmd := exec.Command(binary, "-test.run=^TestTailscaleShutdownChild$", "-test.v")
+	cmd.WaitDelay = 5 * time.Second
 	cmd.Env = append(
 		envWithout("NOLI_TEST_SHUTDOWN_CASE", "GOTRACEBACK"),
 		"NOLI_TEST_SHUTDOWN_CASE="+caseName,
@@ -200,6 +201,12 @@ func runShutdownChild(t *testing.T, caseName string, timeout time.Duration) {
 // TestTailscaleShutdown isolates deadlock-sensitive shutdown and active-load
 // regressions in watchdog-controlled child processes (SIGQUIT on timeout so a
 // wedged closeMu/h.mu dumps all goroutine stacks without hanging t.Cleanup).
+//
+// Note: NodeLifecycleUnderBackpressure exercises active-writer backpressure
+// teardown and postconditions across mux and HTTP/1.1 transports (Go 1.27
+// (*tls.Conn).Close already skips close_notify when Write is in flight).
+// The deterministic proof of the idle-after-fill 5 s/conn close_notify stall
+// fixed by forceCloseConn lives in mesh/force_close_test.go.
 func TestTailscaleShutdown(t *testing.T) {
 	t.Run("NodeLifecycleUnderBackpressure", func(t *testing.T) {
 		runShutdownChild(t, "node_lifecycle_backpressure", 2*time.Minute)
@@ -515,6 +522,18 @@ type stalledClientBundle struct {
 	wg       sync.WaitGroup
 }
 
+func assertTunnelTransport(t *testing.T, label string, c net.Conn, wantMux bool) {
+	t.Helper()
+	tc, ok := c.(*tunnelConn)
+	if !ok {
+		t.Fatalf("%s: expected *tunnelConn, got %T", label, c)
+	}
+	_, isMux := tc.raw.(*muxStream)
+	if isMux != wantMux {
+		t.Fatalf("%s: tunnel raw transport = %T (isMux=%v), want isMux=%v", label, tc.raw, isMux, wantMux)
+	}
+}
+
 func openStalledClientWriters(t *testing.T, client *Node, serverID string, host *shutdownIngressHost) *stalledClientBundle {
 	t.Helper()
 	host.mode.Store(ingressModeStalledReader)
@@ -527,12 +546,13 @@ func openStalledClientWriters(t *testing.T, client *Node, serverID string, host 
 	}
 
 	dialSpecs := []struct {
-		label string
-		dial  func(string) (net.Conn, error)
+		label   string
+		dial    func(string) (net.Conn, error)
+		wantMux bool
 	}{
-		{"mux-control", client.Dial},
-		{"http-bulk", client.DialBulk},
-		{"http-forwarded", client.DialForwarded},
+		{"mux-control", client.Dial, true},
+		{"http-bulk", client.DialBulk, false},
+		{"http-forwarded", client.DialForwarded, false},
 	}
 
 	b := &stalledClientBundle{}
@@ -544,6 +564,7 @@ func openStalledClientWriters(t *testing.T, client *Node, serverID string, host 
 			}
 			t.Fatalf("%s dial failed: %v", spec.label, err)
 		}
+		assertTunnelTransport(t, spec.label, c, spec.wantMux)
 		b.conns = append(b.conns, c)
 		tr := newWriterTracker(spec.label)
 		b.trackers = append(b.trackers, tr)
@@ -670,17 +691,20 @@ func runShutdownNodeLifecycleBackpressure(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s Dial: %v", name, err)
 		}
+		assertTunnelTransport(t, name+"/mux-control", cMux, true)
 		cBulk, err := client.DialBulk(server.id)
 		if err != nil {
 			cMux.Close()
 			t.Fatalf("%s DialBulk: %v", name, err)
 		}
+		assertTunnelTransport(t, name+"/http-bulk", cBulk, false)
 		cFwd, err := client.DialForwarded(server.id)
 		if err != nil {
 			cMux.Close()
 			cBulk.Close()
 			t.Fatalf("%s DialForwarded: %v", name, err)
 		}
+		assertTunnelTransport(t, name+"/http-forwarded", cFwd, false)
 		// Client intentionally does not read from cMux/cBulk/cFwd so server
 		// ingress writers fill gVisor TCP send buffers and the 128 KiB mux window.
 		writers := host.takeWriters(t, 3)
@@ -954,8 +978,8 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 		var (
 			localWg    sync.WaitGroup
 			localConns = make([]net.Conn, 0, streams)
-			wroteFlags = make([]atomic.Bool, streams)
-			readFlags  = make([]atomic.Bool, streams)
+			wroteFlags = make([]atomic.Int64, streams)
+			readFlags  = make([]atomic.Int64, streams)
 			writeErrs  = make([]atomic.Pointer[error], streams)
 			readErrs   = make([]atomic.Pointer[error], streams)
 		)
@@ -976,7 +1000,7 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 				for {
 					n, wErr := conn.Write(payload)
 					if n > 0 {
-						wroteFlags[idx].Store(true)
+						wroteFlags[idx].Add(int64(n))
 					}
 					if wErr != nil {
 						e := wErr
@@ -991,7 +1015,7 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 				for {
 					n, rErr := conn.Read(buf)
 					if n > 0 {
-						readFlags[idx].Store(true)
+						readFlags[idx].Add(int64(n))
 					}
 					if rErr != nil {
 						e := rErr
@@ -1002,13 +1026,17 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 			}(c)
 		}
 
-		// Wait until all 8 streams have active bidirectional flow, then blast
-		// concurrently before abruptly tearing down tailscaleBackend.
+		// Wait until all 8 streams have active bidirectional flow, then verify
+		// continued progress with zero premature exits right before teardown.
 		flowDeadline := time.Now().Add(15 * time.Second)
 		for {
 			allActive := true
 			for i := range streams {
-				if !wroteFlags[i].Load() || !readFlags[i].Load() {
+				if writeErrs[i].Load() != nil || readErrs[i].Load() != nil {
+					t.Fatalf("cycle %d stream %d terminated before active flow (wErr=%v rErr=%v)",
+						cycle+1, i, writeErrs[i].Load(), readErrs[i].Load())
+				}
+				if wroteFlags[i].Load() == 0 || readFlags[i].Load() == 0 {
 					allActive = false
 					break
 				}
@@ -1021,7 +1049,23 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		var totalBefore int64
+		for i := range streams {
+			totalBefore += wroteFlags[i].Load() + readFlags[i].Load()
+		}
 		time.Sleep(150 * time.Millisecond)
+		var totalAfter int64
+		for i := range streams {
+			if writeErrs[i].Load() != nil || readErrs[i].Load() != nil {
+				t.Fatalf("cycle %d stream %d exited prematurely before a.stop() (wErr=%v rErr=%v)",
+					cycle+1, i, writeErrs[i].Load(), readErrs[i].Load())
+			}
+			totalAfter += wroteFlags[i].Load() + readFlags[i].Load()
+		}
+		if totalAfter <= totalBefore {
+			t.Fatalf("cycle %d made no byte progress during 150ms active-load window (before=%d after=%d)",
+				cycle+1, totalBefore, totalAfter)
+		}
 
 		closeStart := time.Now()
 		a.stop()
