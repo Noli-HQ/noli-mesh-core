@@ -524,10 +524,27 @@ func TestDialControlVerifiesPrivateKeyFileAndOwner(t *testing.T) {
 		}
 	}
 
-	// Reject a key file with a non-private (inherited parent) DACL.
+	// Reject a key file whose DACL grants access to Everyone (WD).
 	nonPrivate := filepath.Join(t.TempDir(), "non-private.sock")
-	if err := os.WriteFile(nonPrivate, []byte(readKey(t, path)), 0o600); err != nil {
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;WD)(A;;FA;;;" + userSID(t) + ")")
+	if err != nil {
 		t.Fatal(err)
+	}
+	nonPrivatePath, err := windows.UTF16PtrFromString(nonPrivate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sa := windows.SecurityAttributes{Length: uint32(unsafe.Sizeof(windows.SecurityAttributes{})), SecurityDescriptor: sd}
+	handle, err := windows.CreateFile(nonPrivatePath, windows.GENERIC_WRITE, 0, &sa,
+		windows.CREATE_NEW, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := os.NewFile(uintptr(handle), nonPrivate)
+	_, writeErr := file.WriteString(readKey(t, path))
+	closeErr := file.Close()
+	if writeErr != nil || closeErr != nil {
+		t.Fatalf("write shared key file: %v %v", writeErr, closeErr)
 	}
 	if _, err := dialControl(context.Background(), nonPrivate); !errors.Is(err, winsec.ErrNotPrivate) {
 		t.Fatalf("dialControl on non-private key file: %v, want ErrNotPrivate", err)
