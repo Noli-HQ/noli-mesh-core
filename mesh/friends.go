@@ -471,7 +471,9 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			if err != nil {
 				return
 			}
-			defer local.Close()
+			defer forceCloseConn(local)
+			cancelLocal := context.AfterFunc(connCtx, func() { _ = forceCloseConn(local) })
+			defer cancelLocal()
 			local.SetWriteDeadline(deadline)
 			if writeJSON(local, struct {
 				Address string `json:"address"`
@@ -488,6 +490,13 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 const friendsGracefulCloseTimeout = 500 * time.Millisecond
 
 func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracefulTimeout time.Duration) {
+	if ctx != nil {
+		stopClose := context.AfterFunc(ctx, func() {
+			_ = forceCloseConn(client)
+			_ = forceCloseConn(local)
+		})
+		defer stopClose()
+	}
 	done := make(chan struct{}, 1)
 	_, isUnixIngress := local.(*net.UnixConn)
 
