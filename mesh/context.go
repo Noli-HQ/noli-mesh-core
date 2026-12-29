@@ -820,7 +820,9 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		}
 		var decErr error
 		data, decErr = decompressContextGzip(wire, *outBufP)
-		*outBufP = data
+		if data != nil {
+			*outBufP = data
+		}
 		putContextBuf(wireBufP)
 		if decErr != nil {
 			_ = conn.Close()

@@ -567,9 +567,11 @@ func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki 
 	}
 	defer ingress.Close()
 
-	// Attach onRemoteReset immediately after DialIngress (before preface write)
-	// so a client RST interrupts a stalled preface write immediately.
+	// Attach reset & abrupt-transport-close callbacks immediately after
+	// DialIngress (before preface write) so a client RST or abrupt transport
+	// drop interrupts a stalled preface or bridge ingress.Write immediately.
 	st.setOnRemoteReset(func() { _ = ingress.Close() })
+	st.setOnTransportClose(func() { _ = ingress.Close() })
 
 	h.mu.Lock()
 	current, exists := h.disk.Incoming[id]
@@ -735,6 +737,7 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID string, grant outgoingGrant, globalEpoch, peerEpoch uint64, unsupportedTTL time.Duration) (sess *muxSession, legacyConn *tls.Conn, canRedial bool, err error) {
 	now := time.Now()
 	var staleToClose *muxSession
+	var drainingToMark *muxSession
 	var flight *muxDialFlight
 	var isLeader bool
 
@@ -751,15 +754,22 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 		delete(r.muxUnsupported, instanceID)
 	}
 	if existing := r.outboundMux[instanceID]; existing != nil {
-		if !existing.IsClosed() && !existing.IsDraining() && existing.peerID == grant.PeerID && bytes.Equal(existing.spki, grant.SPKI) {
-			r.muxMu.Unlock()
-			return existing, nil, true, nil
+		if !existing.IsClosed() && existing.peerID == grant.PeerID && bytes.Equal(existing.spki, grant.SPKI) {
+			if !existing.IsDraining() {
+				r.muxMu.Unlock()
+				return existing, nil, true, nil
+			}
+			// Non-destructive handoff: move live draining session (e.g., concurrent
+			// stream-ID rollover) into outboundMuxDraining so live siblings stay intact.
+			r.moveOutboundToDrainingLocked(instanceID, existing)
+			drainingToMark = existing
+		} else {
+			delete(r.outboundMux, instanceID)
+			if r.outboundMuxTotal > 0 {
+				r.outboundMuxTotal--
+			}
+			staleToClose = existing
 		}
-		delete(r.outboundMux, instanceID)
-		if r.outboundMuxTotal > 0 {
-			r.outboundMuxTotal--
-		}
-		staleToClose = existing
 	}
 	if existingFlight := r.outboundMuxDialing[instanceID]; existingFlight != nil &&
 		existingFlight.globalEpoch == globalEpoch && existingFlight.peerEpoch == peerEpoch &&
@@ -805,6 +815,9 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 	}
 	r.muxMu.Unlock()
 
+	if drainingToMark != nil {
+		drainingToMark.MarkDraining()
+	}
 	if staleToClose != nil {
 		_ = staleToClose.Close()
 	}
@@ -1067,13 +1080,15 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
 		}
 
-		// Explicit server ingress/host unavailable on a live healthy session: fail fast.
-		if errors.Is(openErr, errMuxStreamUnavail) {
+		// Explicit server ingress/host unavailable or stream-level RST(0) on a live
+		// healthy session: fail ONLY this stream without destroying live siblings.
+		if errors.Is(openErr, errMuxStreamUnavail) || errors.Is(openErr, errMuxStreamReset) {
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
 
-		// Stream ID rollover: non-destructively drain old session and redial once.
-		if errors.Is(openErr, errMuxStreamRollover) {
+		// Stream ID rollover or already-draining session: non-destructively ensure
+		// old session is in outboundMuxDraining and redial once without closing siblings.
+		if errors.Is(openErr, errMuxStreamRollover) || errors.Is(openErr, errMuxDraining) {
 			r.muxMu.Lock()
 			if r.outboundMux[instanceID] == sess {
 				r.moveOutboundToDrainingLocked(instanceID, sess)

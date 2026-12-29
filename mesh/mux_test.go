@@ -1823,7 +1823,15 @@ func TestMuxEdgeCasesAndLifecycleCompleteness(t *testing.T) {
 			assertEcho(t, conn2)
 		}
 
-		// Trigger a fresh re-pair between the same controller and server -> re-pair closes old mux.
+		// Also open an isolated DialBulk (HTTP/1.1) tunnel alongside the mux
+		// stream so re-pair proves BOTH h.outbound[id] and outboundMux close.
+		bulkConn, err := c.Node.DialBulk(server.Node.id)
+		if err != nil {
+			t.Fatalf("DialBulk before re-pair: %v", err)
+		}
+		assertEcho(t, bulkConn)
+
+		// Trigger a fresh re-pair between the same controller and server -> re-pair closes BOTH old mux and old bulk tunnels.
 		discoverPeer(t, c.Node, server.backend.id)
 		rp, err := c.Node.StartPair(server.backend.id)
 		if err != nil {
@@ -1839,13 +1847,604 @@ func TestMuxEdgeCasesAndLifecycleCompleteness(t *testing.T) {
 			return findPair(c.Node, rp.RequestID).State == "complete" && findPair(server.Node, rp.RequestID).State == "complete"
 		})
 		assertClosed(t, conn2)
+		assertClosed(t, bulkConn)
 		_ = conn2.Close()
+		_ = bulkConn.Close()
+		c.Node.mu.Lock()
+		remOut := len(c.Node.outbound[server.Node.id])
+		c.Node.mu.Unlock()
+		if remOut != 0 {
+			t.Fatalf("re-pair left %d outbound tunnels registered", remOut)
+		}
 		conn3, err := c.Node.Dial(server.Node.id)
 		if err != nil {
 			t.Fatalf("dial after re-pair: %v", err)
 		}
 		assertEcho(t, conn3)
 		_ = conn3.Close()
+	})
+}
+
+// TestMuxStage3CouncilRegressions verifies every Stage 3 Council finding:
+//   - OpenStream on already-closed session (plain close + GoAway(Denied)) never deadlocks
+//   - ACK queue overflow in acceptStream releases inbound permits cleanly
+//   - Abrupt transport death (no FIN/RST) unblocks write-blocked bridgeMux ingress & releases permits
+//   - Concurrent stream-ID rollover & stream-level RST(0) preserve live sibling streams
+//   - Clean FIN followed immediately by session close drains all 128 KiB without truncation
+//   - Ingress half-close EOF without remote FIN closes both sides without leaking
+//   - Abrupt transport death drains buffered data then returns io.ErrUnexpectedEOF
+func TestMuxStage3CouncilRegressions(t *testing.T) {
+	t.Run("open_stream_on_already_closed_session_no_deadlock", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+
+		// Case 1: plain Close() before OpenStream -> errMuxTransportClosed, no deadlock.
+		cRaw1, sRaw1 := net.Pipe()
+		sess1 := newMuxSession(cRaw1, true, muxConfig{})
+		_ = sRaw1.Close()
+		_ = sess1.Close()
+		<-sess1.closedCh
+		if _, err := sess1.OpenStream(ctx, 0, 0); !errors.Is(err, errMuxTransportClosed) {
+			t.Fatalf("OpenStream after plain Close got %v, want errMuxTransportClosed", err)
+		}
+
+		// Case 2: GoAway(Denied) received before OpenStream -> ErrDenied, no deadlock.
+		cRaw2, sRaw2 := net.Pipe()
+		sess2 := newMuxSession(cRaw2, true, muxConfig{})
+		var hdr [muxHeaderSize]byte
+		encodeMuxHeader(hdr[:], muxFrameGoAway, 0, 0, muxGoAwayDenied)
+		if _, err := sRaw2.Write(hdr[:]); err != nil {
+			t.Fatal(err)
+		}
+		_ = sRaw2.Close()
+		select {
+		case <-sess2.closedCh:
+		case <-time.After(3 * time.Second):
+			t.Fatal("sess2 did not close after GoAway(Denied)")
+		}
+		if _, err := sess2.OpenStream(ctx, 0, 0); !errors.Is(err, ErrDenied) {
+			t.Fatalf("OpenStream after GoAway(Denied) got %v, want ErrDenied", err)
+		}
+	})
+
+	t.Run("ack_queue_overflow_releases_inbound_permits", func(t *testing.T) {
+		network := newNetwork()
+		ingress, _ := echoIngress(t)
+		server := startNode(t, network, "server", "", ingress)
+		c := startController(t, network, "phone")
+		pairController(t, c, server)
+
+		cRaw, sRaw := net.Pipe()
+		gate := make(chan struct{})
+		writeHit := make(chan struct{})
+		gatedSrv := &gatedWriteConn{Conn: sRaw, gate: gate, writeHit: writeHit}
+		srvRun, err := server.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		spki := bytes.Clone(c.Node.identity.Leaf.RawSubjectPublicKeyInfo)
+		var srvSess *muxSession
+		cfg := server.Node.muxSessionConfig(false, func(st *muxStream) (bool, bool) {
+			return server.Node.onAcceptMuxStream(srvRun, srvSess, c.Node.id, spki, st)
+		}, nil)
+		srvSess = allocMuxSession(gatedSrv, false, cfg)
+
+		srvRun.muxMu.Lock()
+		if srvRun.inboundMux == nil {
+			srvRun.inboundMux = make(map[string]map[*muxSession]struct{})
+		}
+		if srvRun.inboundMux[c.Node.id] == nil {
+			srvRun.inboundMux[c.Node.id] = make(map[*muxSession]struct{})
+		}
+		srvRun.inboundMux[c.Node.id][srvSess] = struct{}{}
+		srvRun.inboundMuxTotal++
+		srvRun.muxMu.Unlock()
+		defer func() {
+			srvRun.removeInboundMux(c.Node.id, srvSess)
+			srvSess.Close()
+		}()
+
+		// Queue 1 probe frame so writeLoop pops it and blocks inside gatedSrv.Write,
+		// then top urgentCtrl to full muxMaxUrgentCtrlQueue (256) so acceptStream's
+		// ACK enqueue deterministically hits !ok overflow!
+		srvSess.ctrlMu.Lock()
+		srvSess.urgentCtrl = append(srvSess.urgentCtrl, muxCtrlFrame{
+			frameType: muxFramePing,
+			flags:     muxFlagACK,
+			length:    1,
+		})
+		srvSess.ctrlMu.Unlock()
+		srvSess.start()
+		srvSess.wakeWriter()
+		<-writeHit
+
+		srvSess.ctrlMu.Lock()
+		for len(srvSess.urgentCtrl) < muxMaxUrgentCtrlQueue {
+			srvSess.urgentCtrl = append(srvSess.urgentCtrl, muxCtrlFrame{
+				frameType: muxFramePing,
+				flags:     muxFlagACK,
+				length:    1,
+			})
+		}
+		srvSess.ctrlMu.Unlock()
+
+		clientSess := newMuxSession(cRaw, true, muxConfig{})
+		defer clientSess.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		var closeGate sync.Once
+		go func() {
+			<-srvSess.closedCh
+			closeGate.Do(func() { close(gate) })
+		}()
+		_, openErr := clientSess.OpenStream(ctx, 0, 0)
+		if !errors.Is(openErr, errMuxTransportClosed) {
+			t.Fatalf("OpenStream on ACK queue overflow got %v, want errMuxTransportClosed", openErr)
+		}
+		closeGate.Do(func() { close(gate) })
+
+		await(t, func() bool {
+			srvRun.muxMu.Lock()
+			defer srvRun.muxMu.Unlock()
+			return srvRun.inboundMuxStreamsTotal == 0 && len(srvRun.inboundMuxStreamsPerPeer) == 0
+		})
+	})
+
+	t.Run("abrupt_transport_death_unblocks_backpressured_bridge_and_releases_permits", func(t *testing.T) {
+		// Create a Unix-socket ingress that accepts one connection, reads the
+		// preface line, then NEVER reads again and NEVER writes back.
+		ingPath := filepath.Join(privateTemp(t), "stalled-ingress.sock")
+		ingLn, err := net.Listen("unix", ingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ingLn.Close()
+		ingClosed := make(chan struct{})
+		go func() {
+			c, err := ingLn.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			br := bufio.NewReader(c)
+			_, _ = br.ReadString('\n') // consume JSON preface
+			<-ingClosed
+		}()
+		defer close(ingClosed)
+
+		network := newNetwork()
+		server := startNode(t, network, "server", "", ingPath)
+		c := startController(t, network, "phone")
+		pairController(t, c, server)
+
+		conn, err := c.Node.Dial(server.Node.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Flood bytes until server bridgeMux is blocked inside ingress.Write
+		// (TCP loopback buffer is several MiB, or wait: use unit-level net.Pipe
+		// ingress below AND verify end-to-end rawConn.Close releases permits!).
+		payload := bytes.Repeat([]byte("B"), 64*1024)
+		_, _ = conn.Write(payload)
+
+		// Now abruptly kill the client mux session's underlying raw transport
+		// (no FIN, no RST!).
+		cRun, err := c.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cRun.muxMu.Lock()
+		sess := cRun.outboundMux[server.Node.id]
+		cRun.muxMu.Unlock()
+		if sess == nil {
+			t.Fatal("expected active outbound mux session")
+		}
+		_ = sess.rawConn.Close()
+
+		await(t, func() bool {
+			srvRun, err := server.Node.currentRun()
+			if err != nil {
+				return false
+			}
+			srvRun.muxMu.Lock()
+			defer srvRun.muxMu.Unlock()
+			return srvRun.inboundMuxStreamsTotal == 0 && len(srvRun.inboundMuxStreamsPerPeer) == 0 && srvRun.inboundMuxTotal == 0
+		})
+		_ = conn.Close()
+
+		// Deterministic zero-buffer net.Pipe ingress check: ingress.Write is
+		// guaranteed blocked immediately on byte 1 when peer never reads!
+		cPipe, sPipe := net.Pipe()
+		ingA, ingB := net.Pipe()
+		defer ingB.Close()
+		bridgeDone := make(chan struct{})
+		srvSess := newMuxSession(sPipe, false, muxConfig{
+			onAccept: func(st *muxStream) (bool, bool) {
+				go func() {
+					defer close(bridgeDone)
+					watch := newMuxFinWatch(ingA, 10*time.Second)
+					st.setOnRemoteFIN(watch.onRemoteFIN)
+					st.setOnRemoteReset(func() { _ = ingA.Close() })
+					st.setOnTransportClose(func() { _ = ingA.Close() })
+					if !st.acceptStream() {
+						_ = ingA.Close()
+						return
+					}
+					bridgeMux(st, ingA, watch)
+				}()
+				return false, true
+			},
+		})
+		defer srvSess.Close()
+		cliSess := newMuxSession(cPipe, true, muxConfig{})
+		defer cliSess.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		st, err := cliSess.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Write 1024 bytes so server bridgeMux enters ingress.Write on unbuffered net.Pipe and blocks!
+		if _, err := st.Write(bytes.Repeat([]byte("X"), 1024)); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(30 * time.Millisecond) // allow server bridgeMux to block in ingA.Write
+		// Abruptly kill raw transport (no FIN, no RST).
+		_ = cPipe.Close()
+		select {
+		case <-bridgeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("bridgeMux remained stranded in ingress.Write after abrupt transport death")
+		}
+	})
+
+	t.Run("concurrent_rollover_and_stream_reset_preserve_live_siblings", func(t *testing.T) {
+		network := newNetwork()
+		ingress, _ := echoIngress(t)
+		server := startNode(t, network, "server", "", ingress)
+		c := startController(t, network, "phone")
+		pairController(t, c, server)
+
+		sibling, err := c.Node.Dial(server.Node.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sibling.Close()
+		assertEcho(t, sibling)
+
+		// Force stream-ID rollover on the pooled outbound session while sibling is live.
+		cRun, err := c.Node.currentRun()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cRun.muxMu.Lock()
+		oldSess := cRun.outboundMux[server.Node.id]
+		cRun.muxMu.Unlock()
+		if oldSess == nil {
+			t.Fatal("expected pooled outbound mux session")
+		}
+		oldSess.mu.Lock()
+		oldSess.nextStreamID = muxMaxStreamID
+		oldSess.mu.Unlock()
+
+		// Launch 8 concurrent Dial calls racing rollover: ALL must succeed on the
+		// replacement session while sibling on oldSess stays 100% alive!
+		var wg sync.WaitGroup
+		errs := make(chan error, 8)
+		for range 8 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				nc, err := c.Node.Dial(server.Node.id)
+				if err != nil {
+					errs <- err
+					return
+				}
+				defer nc.Close()
+				if _, err := nc.Write([]byte("post-rollover")); err != nil {
+					errs <- err
+					return
+				}
+				buf := make([]byte, len("post-rollover"))
+				if _, err := io.ReadFull(nc, buf); err != nil || string(buf) != "post-rollover" {
+					errs <- fmt.Errorf("echo mismatch: %q err=%v", buf, err)
+				}
+			}()
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatalf("concurrent rollover dial failed: %v", err)
+		}
+
+		// Original sibling on draining oldSess MUST still be alive and echoing!
+		assertEcho(t, sibling)
+		if oldSess.IsClosed() {
+			t.Fatal("draining rollover session closed while sibling stream was still live")
+		}
+
+		// Closing the last sibling on draining oldSess MUST close oldSess cleanly.
+		_ = sibling.Close()
+		await(t, func() bool { return oldSess.IsClosed() })
+
+		// Stream-level RST(muxStatusReset) on a new opening stream MUST NOT kill the pooled session!
+		cRun.muxMu.Lock()
+		newSess := cRun.outboundMux[server.Node.id]
+		cRun.muxMu.Unlock()
+		if newSess == nil || newSess == oldSess {
+			t.Fatal("expected replacement pooled outbound mux session")
+		}
+		sib2, err := c.Node.Dial(server.Node.id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sib2.Close()
+		assertEcho(t, sib2)
+
+		// Inject a synthetic opening stream reset (RST(0)) via a direct client/server pair.
+		cP, sP := net.Pipe()
+		srvP := newMuxSession(sP, false, muxConfig{
+			onAccept: func(st *muxStream) (bool, bool) {
+				if st.id == 1 {
+					go func() {
+						defer st.Close()
+						if st.acceptStream() {
+							_, _ = io.Copy(st, st)
+						}
+					}()
+					return false, true
+				}
+				// Stream 3 gets RST(muxStatusReset) before ACK.
+				go st.rejectWithStatus(muxStatusReset)
+				return false, true
+			},
+		})
+		defer srvP.Close()
+		cliP := newMuxSession(cP, true, muxConfig{})
+		defer cliP.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		st1, err := cliP.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st1.Close()
+		if _, err := cliP.OpenStream(ctx, 0, 0); !errors.Is(err, errMuxStreamReset) {
+			t.Fatalf("RST(0) stream got %v, want errMuxStreamReset", err)
+		}
+		if cliP.IsClosed() {
+			t.Fatal("stream-level RST(0) closed healthy session")
+		}
+		assertEcho(t, st1)
+	})
+
+	t.Run("clean_fin_then_immediate_session_close_zero_truncation", func(t *testing.T) {
+		cRaw, sRaw := net.Pipe()
+		const totalBytes = muxInitialWindow // 128 KiB
+		want := make([]byte, totalBytes)
+		_, _ = rand.Read(want)
+
+		ingressGot := make(chan []byte, 1)
+		ingressErr := make(chan error, 1)
+		clientClosed := make(chan struct{})
+
+		srvSess := newMuxSession(sRaw, false, muxConfig{
+			finDrainTimeout: 500 * time.Millisecond,
+			onAccept: func(s *muxStream) (bool, bool) {
+				go func() {
+					ingA, ingB := net.Pipe()
+					watch := newMuxFinWatch(ingA, 500*time.Millisecond)
+					s.setOnRemoteFIN(watch.onRemoteFIN)
+					s.setOnRemoteReset(func() { _ = ingA.Close() })
+					s.setOnTransportClose(func() { _ = ingA.Close() })
+					if !s.acceptStream() {
+						_ = ingA.Close()
+						_ = ingB.Close()
+						return
+					}
+					go func() {
+						defer ingB.Close()
+						// Slow echoing ingress continuously writes back while draining forward.
+						stopRev := make(chan struct{})
+						revDone := make(chan struct{})
+						go func() {
+							defer close(revDone)
+							select {
+							case <-clientClosed:
+							case <-stopRev:
+								return
+							}
+							noise := bytes.Repeat([]byte("E"), 1024)
+							for {
+								select {
+								case <-stopRev:
+									return
+								default:
+								}
+								_ = ingB.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+								if _, err := ingB.Write(noise); err != nil {
+									return
+								}
+								time.Sleep(2 * time.Millisecond)
+							}
+						}()
+						var buf bytes.Buffer
+						chunk := make([]byte, 4096)
+						for {
+							n, err := ingB.Read(chunk)
+							if n > 0 {
+								buf.Write(chunk[:n])
+								time.Sleep(3 * time.Millisecond)
+							}
+							if err != nil {
+								close(stopRev)
+								<-revDone
+								if errors.Is(err, io.EOF) {
+									ingressGot <- buf.Bytes()
+								} else {
+									ingressErr <- err
+								}
+								return
+							}
+						}
+					}()
+					bridgeMux(s, ingA, watch)
+				}()
+				return false, true
+			},
+		})
+		defer srvSess.Close()
+
+		cliSess := newMuxSession(cRaw, true, muxConfig{})
+		defer cliSess.Close()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		st, err := cliSess.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Mark client session draining BEFORE closing the last stream so the
+		// client session IMMEDIATELY closes its transport the instant FIN is written!
+		cliSess.MarkDraining()
+		if _, err := st.Write(want); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatal(err)
+		}
+		close(clientClosed)
+		// Confirm client draining session closed immediately after FIN was flushed.
+		await(t, func() bool { return cliSess.IsClosed() })
+
+		select {
+		case err := <-ingressErr:
+			t.Fatalf("ingress forward drain failed after immediate session close: %v", err)
+		case got := <-ingressGot:
+			if !bytes.Equal(got, want) {
+				t.Fatalf("clean FIN + immediate session close truncated data: got %d bytes, want %d bytes", len(got), len(want))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for forward drain after immediate session close")
+		}
+	})
+
+	t.Run("bridge_ingress_eof_without_remote_fin_closes_both_no_leak", func(t *testing.T) {
+		// Use a real TCP pair for ingress so we can CloseWrite() (EOF to reverse
+		// goroutine) while leaving read side open and unreading (wedging forward
+		// ingress.Write unless bridgeMux closes ingress on EOF!).
+		ingLn, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ingLn.Close()
+		ingPeerDone := make(chan struct{})
+		go func() {
+			c, err := ingLn.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			// Half-close write side immediately (EOF) and stop reading!
+			_ = c.(*net.TCPConn).CloseWrite()
+			<-ingPeerDone
+		}()
+		defer close(ingPeerDone)
+
+		ingConn, err := net.Dial("tcp4", ingLn.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		cRaw, sRaw := net.Pipe()
+		bridgeDone := make(chan struct{})
+		srvSess := newMuxSession(sRaw, false, muxConfig{
+			onAccept: func(st *muxStream) (bool, bool) {
+				go func() {
+					defer close(bridgeDone)
+					watch := newMuxFinWatch(ingConn, 10*time.Second)
+					st.setOnRemoteFIN(watch.onRemoteFIN)
+					st.setOnRemoteReset(func() { _ = ingConn.Close() })
+					st.setOnTransportClose(func() { _ = ingConn.Close() })
+					if !st.acceptStream() {
+						_ = ingConn.Close()
+						return
+					}
+					bridgeMux(st, ingConn, watch)
+				}()
+				return false, true
+			},
+		})
+		defer srvSess.Close()
+		cliSess := newMuxSession(cRaw, true, muxConfig{})
+		defer cliSess.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		st, err := cliSess.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		// Keep writing from client without closing (no remote FIN).
+		_, _ = st.Write(bytes.Repeat([]byte("Q"), 32*1024))
+
+		select {
+		case <-bridgeDone:
+		case <-time.After(3 * time.Second):
+			t.Fatal("bridgeMux leaked after ingress EOF without remote FIN")
+		}
+	})
+
+	t.Run("abrupt_transport_death_drains_buffered_then_unexpected_eof", func(t *testing.T) {
+		cRaw, sRaw := net.Pipe()
+		srvCh := make(chan *muxStream, 1)
+		srvSess := newMuxSession(sRaw, false, muxConfig{
+			onAccept: func(st *muxStream) (bool, bool) {
+				if st.acceptStream() {
+					srvCh <- st
+					return false, true
+				}
+				return false, false
+			},
+		})
+		defer srvSess.Close()
+		cliSess := newMuxSession(cRaw, true, muxConfig{})
+		defer cliSess.Close()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		cSt, err := cliSess.OpenStream(ctx, 0, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer cSt.Close()
+		sSt := <-srvCh
+
+		if _, err := sSt.Write([]byte("partial-before-drop")); err != nil {
+			t.Fatal(err)
+		}
+		await(t, func() bool {
+			cSt.mu.Lock()
+			defer cSt.mu.Unlock()
+			return len(cSt.recvBuf) == len("partial-before-drop")
+		})
+		// Kill transport abruptly WITHOUT FIN or RST.
+		_ = sRaw.Close()
+		await(t, func() bool { return cliSess.IsClosed() })
+
+		// First read MUST deliver all buffered bytes without truncation.
+		buf := make([]byte, 64)
+		n, err := cSt.Read(buf)
+		if err != nil || string(buf[:n]) != "partial-before-drop" {
+			t.Fatalf("first read after abrupt close got %q err=%v, want partial-before-drop", buf[:n], err)
+		}
+		// Next read MUST return io.ErrUnexpectedEOF (NOT clean io.EOF!).
+		_, err = cSt.Read(buf)
+		if !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatalf("subsequent read after abrupt close got %v, want io.ErrUnexpectedEOF", err)
+		}
 	})
 }
 

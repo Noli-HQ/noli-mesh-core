@@ -71,6 +71,8 @@ var (
 	errMuxStreamBusy      = errors.New("mux stream capacity reached")
 	errMuxStreamUnavail   = errors.New("mux stream unavailable")
 	errMuxStreamRollover  = errors.New("mux stream id rollover")
+	errMuxDraining        = errors.New("mux session draining")
+	errMuxStreamReset     = errors.New("mux stream reset")
 	errMuxTransportClosed = errors.New("mux transport closed")
 	errMuxLivenessTimeout = errors.New("mux liveness ping timed out")
 )
@@ -257,6 +259,7 @@ type muxSession struct {
 	// mu guards session lifecycle, stream registries, IDs, GoAway state, and flushTimer.
 	mu              sync.Mutex
 	closed          bool
+	readExited      bool
 	draining        bool
 	streams         map[uint32]*muxStream
 	flushingStreams map[uint32]*muxStream
@@ -268,6 +271,7 @@ type muxSession struct {
 	goAwayReason    uint32
 	flushTimer      *time.Timer
 	flushTimerAt    time.Time
+	flushTimerGen   uint64
 
 	// ctrlMu is the leaf lock guarding writeLoop queues and ping coordination.
 	ctrlMu            sync.Mutex
@@ -317,6 +321,7 @@ type muxStream struct {
 	sendWindow        uint32
 	onRemoteReset     func()
 	onRemoteFIN       func()
+	onTransportClose  func()
 	onFlushDone       func()
 	flushStartedAt    time.Time
 	flushLastProgress time.Time
@@ -485,6 +490,7 @@ func (sess *muxSession) closeWithReason(reason uint32, hasGoAway bool) {
 			sess.flushTimer = nil
 			sess.flushTimerAt = time.Time{}
 		}
+		sess.flushTimerGen++
 		streams := make([]*muxStream, 0, len(sess.streams)+len(sess.flushingStreams))
 		for _, st := range sess.streams {
 			streams = append(streams, st)
@@ -538,15 +544,18 @@ func (sess *muxSession) sendGoAwayAndClose(reason uint32) {
 	sess.closeWithReason(reason, false)
 }
 
-func (sess *muxSession) goAwayError() error {
-	sess.mu.Lock()
-	has := sess.goAwayReceived
-	reason := sess.goAwayReason
-	sess.mu.Unlock()
-	if has && reason == muxGoAwayDenied {
+func (sess *muxSession) goAwayErrorLocked() error {
+	if sess.goAwayReceived && sess.goAwayReason == muxGoAwayDenied {
 		return ErrDenied
 	}
 	return errMuxTransportClosed
+}
+
+func (sess *muxSession) goAwayError() error {
+	sess.mu.Lock()
+	err := sess.goAwayErrorLocked()
+	sess.mu.Unlock()
+	return err
 }
 
 // enqueueCtrlLocked appends a control frame under sess.ctrlMu. Returns false on
@@ -648,6 +657,7 @@ func (sess *muxSession) rescheduleFlushTimerLocked() {
 			sess.flushTimer = nil
 			sess.flushTimerAt = time.Time{}
 		}
+		sess.flushTimerGen++
 		return
 	}
 	var earliest time.Time
@@ -673,21 +683,23 @@ func (sess *muxSession) rescheduleFlushTimerLocked() {
 	if sess.flushTimer != nil {
 		sess.flushTimer.Stop()
 	}
+	sess.flushTimerGen++
+	gen := sess.flushTimerGen
 	delay := time.Until(earliest)
 	if delay < 0 {
 		delay = 0
 	}
 	sess.flushTimerAt = earliest
-	sess.flushTimer = time.AfterFunc(delay, sess.expireFlushingStreams)
+	sess.flushTimer = time.AfterFunc(delay, func() { sess.expireFlushingStreams(gen) })
 }
 
-func (sess *muxSession) expireFlushingStreams() {
+func (sess *muxSession) expireFlushingStreams(gen uint64) {
 	now := time.Now()
 	var toFinalize []func()
-	var wake, shouldCloseDrained bool
+	var wake, shouldCloseDrained, ctrlOverflow bool
 
 	sess.mu.Lock()
-	if sess.closed {
+	if sess.closed || gen != sess.flushTimerGen {
 		sess.mu.Unlock()
 		return
 	}
@@ -713,12 +725,14 @@ func (sess *muxSession) expireFlushingStreams() {
 		st.writeCancelled = true
 		st.finPending = false
 		drainSendQueueLocked(st)
-		_ = sess.enqueueCtrlLocked(muxCtrlFrame{
+		if !sess.enqueueCtrlLocked(muxCtrlFrame{
 			frameType: muxFrameWindow,
 			flags:     muxFlagRST,
 			streamID:  id,
 			length:    muxStatusReset,
-		})
+		}) {
+			ctrlOverflow = true
+		}
 		sess.ctrlMu.Unlock()
 
 		st.mu.Unlock()
@@ -741,7 +755,7 @@ func (sess *muxSession) expireFlushingStreams() {
 	for _, fn := range toFinalize {
 		fn()
 	}
-	if shouldCloseDrained {
+	if ctrlOverflow || shouldCloseDrained {
 		sess.Close()
 	}
 }
@@ -767,13 +781,13 @@ func (sess *muxSession) OpenStream(ctx context.Context, livenessWindow, liveness
 	}
 	sess.mu.Lock()
 	if sess.closed {
-		err := sess.goAwayError()
+		err := sess.goAwayErrorLocked()
 		sess.mu.Unlock()
 		return nil, err
 	}
 	if sess.draining {
 		sess.mu.Unlock()
-		return nil, errMuxTransportClosed
+		return nil, errMuxDraining
 	}
 	if len(sess.streams)+len(sess.flushingStreams) >= sess.cfg.maxStreams {
 		sess.mu.Unlock()
@@ -852,7 +866,7 @@ func (sess *muxSession) OpenStream(ctx context.Context, livenessWindow, liveness
 				case muxStatusUnavailable:
 					return nil, errMuxStreamUnavail
 				default:
-					return nil, errMuxTransportClosed
+					return nil, errMuxStreamReset
 				}
 			}
 			return nil, sess.goAwayError()
@@ -900,10 +914,24 @@ func (sess *muxSession) OpenStream(ctx context.Context, livenessWindow, liveness
 
 func (sess *muxSession) readLoop() {
 	defer func() {
+		sess.Close()
+		var transportCloseCbs []func()
+		sess.mu.Lock()
+		sess.readExited = true
+		for _, st := range sess.streams {
+			st.mu.Lock()
+			if !st.remoteFIN && st.onTransportClose != nil {
+				transportCloseCbs = append(transportCloseCbs, st.onTransportClose)
+				st.onTransportClose = nil
+			}
+			st.mu.Unlock()
+		}
+		sess.mu.Unlock()
+		for _, cb := range transportCloseCbs {
+			cb()
+		}
 		close(sess.readDone)
 		if sess.cfg.onSessionClose != nil {
-			// Ensure writeLoop has exited or session is closed before reporting close.
-			sess.Close()
 			<-sess.writeDone
 			sess.cfg.onSessionClose(sess)
 		}
@@ -1305,6 +1333,7 @@ func (sess *muxSession) readLoop() {
 func (s *muxStream) appendRecvLocked(p []byte) {
 	avail := len(s.recvBuf) - s.recvHead
 	if avail == 0 {
+		clear(s.recvBuf[:cap(s.recvBuf)])
 		s.recvBuf = s.recvBuf[:0]
 		s.recvHead = 0
 	} else if s.recvHead > 0 && len(s.recvBuf)+len(p) > cap(s.recvBuf) {
@@ -1312,6 +1341,13 @@ func (s *muxStream) appendRecvLocked(p []byte) {
 		clear(s.recvBuf[avail:])
 		s.recvBuf = s.recvBuf[:avail]
 		s.recvHead = 0
+	}
+	if len(s.recvBuf)+len(p) > cap(s.recvBuf) {
+		newCap := max(cap(s.recvBuf)*2, len(s.recvBuf)+len(p))
+		grown := make([]byte, len(s.recvBuf), newCap)
+		copy(grown, s.recvBuf)
+		clear(s.recvBuf[:cap(s.recvBuf)])
+		s.recvBuf = grown
 	}
 	s.recvBuf = append(s.recvBuf, p...)
 }
@@ -1332,6 +1368,7 @@ func (sess *muxSession) writeLoop() {
 			sess.flushTimer = nil
 			sess.flushTimerAt = time.Time{}
 		}
+		sess.flushTimerGen++
 		sess.ctrlMu.Lock()
 		sess.writerExited = true
 		if sess.pingDone != nil {
@@ -1710,6 +1747,24 @@ func (s *muxStream) setOnRemoteFIN(fn func()) {
 	}
 }
 
+// setOnTransportClose registers a callback invoked outside all locks if the
+// underlying transport dies abruptly without the peer sending clean FIN.
+// Streams that already received clean FIN keep draining buffered DATA under
+// muxFinDrainTimeout instead of firing this callback.
+func (s *muxStream) setOnTransportClose(fn func()) {
+	s.sess.mu.Lock()
+	s.mu.Lock()
+	already := (s.sess.closed || s.sess.readExited) && !s.remoteFIN
+	if !already && !s.remoteFIN {
+		s.onTransportClose = fn
+	}
+	s.mu.Unlock()
+	s.sess.mu.Unlock()
+	if already && fn != nil {
+		fn()
+	}
+}
+
 func (s *muxStream) setOnFlushDone(fn func()) {
 	var runNow bool
 	s.sess.mu.Lock()
@@ -1764,10 +1819,22 @@ func (s *muxStream) acceptStream() bool {
 		s.state = muxStreamClosed
 		s.aborted = true
 		s.signalCloseChLocked()
+		fn := s.onFlushDone
+		s.onFlushDone = nil
+		sess.ctrlMu.Lock()
+		s.writeCancelled = true
+		s.finPending = false
+		drainSendQueueLocked(s)
+		sess.ctrlMu.Unlock()
 		s.mu.Unlock()
 		delete(sess.streams, s.id)
 		sess.mu.Unlock()
 		sess.Close()
+		s.wakeRecv()
+		s.wakeSend()
+		if fn != nil {
+			fn()
+		}
 		return false
 	}
 	s.mu.Unlock()
@@ -1780,6 +1847,7 @@ func (s *muxStream) acceptStream() bool {
 func (s *muxStream) rejectWithStatus(code uint32) {
 	sess := s.sess
 	var fn func()
+	var ctrlOverflow bool
 	sess.mu.Lock()
 	s.mu.Lock()
 	if s.state == muxStreamClosed {
@@ -1799,12 +1867,14 @@ func (s *muxStream) rejectWithStatus(code uint32) {
 	s.finPending = false
 	drainSendQueueLocked(s)
 	if !sess.closed && !s.remoteRST {
-		_ = sess.enqueueCtrlLocked(muxCtrlFrame{
+		if !sess.enqueueCtrlLocked(muxCtrlFrame{
 			frameType: muxFrameWindow,
 			flags:     muxFlagRST,
 			streamID:  s.id,
 			length:    code,
-		})
+		}) {
+			ctrlOverflow = true
+		}
 	}
 	sess.ctrlMu.Unlock()
 	s.mu.Unlock()
@@ -1820,10 +1890,14 @@ func (s *muxStream) rejectWithStatus(code uint32) {
 	if fn != nil {
 		fn()
 	}
+	if ctrlOverflow {
+		sess.Close()
+	}
 }
 
 func (s *muxStream) abortReset() {
 	sess := s.sess
+	var ctrlOverflow bool
 	sess.mu.Lock()
 	s.mu.Lock()
 	if s.aborted && s.state == muxStreamClosed {
@@ -1847,12 +1921,14 @@ func (s *muxStream) abortReset() {
 	s.finPending = false
 	drainSendQueueLocked(s)
 	if !sess.closed && !s.remoteRST {
-		_ = sess.enqueueCtrlLocked(muxCtrlFrame{
+		if !sess.enqueueCtrlLocked(muxCtrlFrame{
 			frameType: muxFrameWindow,
 			flags:     muxFlagRST,
 			streamID:  s.id,
 			length:    muxStatusReset,
-		})
+		}) {
+			ctrlOverflow = true
+		}
 	}
 	if fn != nil {
 		sess.enqueueFinalizeLocked(fn)
@@ -1873,7 +1949,7 @@ func (s *muxStream) abortReset() {
 	s.signalOpenDone()
 	s.wakeRecv()
 	s.wakeSend()
-	if shouldCloseDrained {
+	if ctrlOverflow || shouldCloseDrained {
 		sess.Close()
 	}
 }
@@ -1885,12 +1961,19 @@ func (s *muxStream) Read(p []byte) (int, error) {
 		s.mu.Lock()
 		closed := s.localClosed || s.aborted
 		remoteRST := s.remoteRST
+		remoteFIN := s.remoteFIN
 		s.mu.Unlock()
-		if closed || remoteRST {
+		if closed {
 			return 0, net.ErrClosed
 		}
-		if s.sess.IsClosed() {
+		if remoteRST {
+			return 0, io.ErrClosedPipe
+		}
+		if remoteFIN {
 			return 0, io.EOF
+		}
+		if s.sess.IsClosed() {
+			return 0, io.ErrUnexpectedEOF
 		}
 		return 0, nil
 	}
@@ -1948,9 +2031,6 @@ func (s *muxStream) Read(p []byte) (int, error) {
 		}
 		s.mu.Unlock()
 
-		if s.sess.IsClosed() {
-			return 0, io.EOF
-		}
 		select {
 		case <-s.recvWake:
 		case <-s.closeCh:
@@ -1958,14 +2038,26 @@ func (s *muxStream) Read(p []byte) (int, error) {
 		case <-s.readDeadline.wait():
 			return 0, os.ErrDeadlineExceeded
 		case <-s.sess.closedCh:
-			// Recheck once in case buffered data arrived right before close.
+			// Recheck once in case buffered data or FIN/RST arrived right before close.
 			s.mu.Lock()
-			hasData := len(s.recvBuf)-s.recvHead > 0 && !s.localClosed && !s.aborted && !s.remoteRST
+			localClosed := s.localClosed || s.aborted
+			remoteRST := s.remoteRST
+			hasData := len(s.recvBuf)-s.recvHead > 0
+			remoteFIN := s.remoteFIN
 			s.mu.Unlock()
+			if localClosed {
+				return 0, net.ErrClosed
+			}
+			if remoteRST {
+				return 0, io.ErrClosedPipe
+			}
 			if hasData {
 				continue
 			}
-			return 0, io.EOF
+			if remoteFIN {
+				return 0, io.EOF
+			}
+			return 0, io.ErrUnexpectedEOF
 		}
 	}
 }
@@ -1992,9 +2084,6 @@ func (s *muxStream) Write(p []byte) (int, error) {
 		if isClosedChan(s.writeDeadline.wait()) {
 			return written, os.ErrDeadlineExceeded
 		}
-		if s.sess.IsClosed() {
-			return written, net.ErrClosed
-		}
 
 		s.mu.Lock()
 		if err := s.writeStateErrorLocked(); err != nil {
@@ -2005,7 +2094,11 @@ func (s *muxStream) Write(p []byte) (int, error) {
 			s.sess.ctrlMu.Lock()
 			if s.writeCancelled || s.sess.writerExited {
 				s.sess.ctrlMu.Unlock()
+				err := s.writeStateErrorLocked()
 				s.mu.Unlock()
+				if err != nil {
+					return written, err
+				}
 				return written, net.ErrClosed
 			}
 			rem := len(p) - written
@@ -2056,6 +2149,12 @@ func (s *muxStream) Write(p []byte) (int, error) {
 		case <-s.writeDeadline.wait():
 			return written, os.ErrDeadlineExceeded
 		case <-s.sess.closedCh:
+			s.mu.Lock()
+			err := s.writeStateErrorLocked()
+			s.mu.Unlock()
+			if err != nil {
+				return written, err
+			}
 			return written, net.ErrClosed
 		}
 	}
@@ -2132,17 +2231,20 @@ func (s *muxStream) Close() error {
 	fn := s.onFlushDone
 	s.onFlushDone = nil
 
+	var ctrlOverflow bool
 	sess.ctrlMu.Lock()
 	s.writeCancelled = true
 	s.finPending = false
 	drainSendQueueLocked(s)
 	if !sess.closed && !s.remoteRST {
-		_ = sess.enqueueCtrlLocked(muxCtrlFrame{
+		if !sess.enqueueCtrlLocked(muxCtrlFrame{
 			frameType: muxFrameWindow,
 			flags:     muxFlagRST,
 			streamID:  s.id,
 			length:    muxStatusReset,
-		})
+		}) {
+			ctrlOverflow = true
+		}
 	}
 	if fn != nil {
 		sess.enqueueFinalizeLocked(fn)
@@ -2163,7 +2265,7 @@ func (s *muxStream) Close() error {
 	s.signalOpenDone()
 	s.wakeRecv()
 	s.wakeSend()
-	if shouldCloseDrained {
+	if ctrlOverflow || shouldCloseDrained {
 		sess.Close()
 	}
 	return nil
@@ -2246,6 +2348,7 @@ func bridgeMux(stream *muxStream, ingress net.Conn, watch *muxFinWatch) {
 		watch = newMuxFinWatch(ingress, defaultMuxFinDrainTimeout)
 		stream.setOnRemoteFIN(watch.onRemoteFIN)
 	}
+	stream.setOnTransportClose(func() { _ = ingress.Close() })
 
 	reverseDone := make(chan struct{})
 	go func() {
@@ -2260,7 +2363,7 @@ func bridgeMux(stream *muxStream, ingress net.Conn, watch *muxFinWatch) {
 			n, rerr := ingress.Read(buf)
 			if n > 0 {
 				if _, werr := stream.Write(buf[:n]); werr != nil {
-					if errors.Is(werr, errMuxRemoteFIN) {
+					if errors.Is(werr, errMuxRemoteFIN) || stream.isRemoteFIN() {
 						// Client cleanly closed its side; drain/discard remaining
 						// ingress output so a full-duplex ingress blocked on writes
 						// never stalls forward drain, without closing ingress early.
@@ -2278,10 +2381,10 @@ func bridgeMux(stream *muxStream, ingress net.Conn, watch *muxFinWatch) {
 					// do not close stream or ingress prematurely.
 					return
 				}
+				// On ingress error or ingress EOF without remoteFIN, close BOTH
+				// stream and ingress so forward ingress.Write cannot hang forever.
 				_ = stream.Close()
-				if !errors.Is(rerr, io.EOF) {
-					_ = ingress.Close()
-				}
+				_ = ingress.Close()
 				return
 			}
 		}

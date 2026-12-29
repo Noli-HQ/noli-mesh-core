@@ -404,6 +404,10 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 							delete(h.disk.Outgoing, p.view.InstanceID)
 						}
 					} else if exists {
+						for live := range h.outbound[p.view.InstanceID] {
+							live.Close()
+						}
+						delete(h.outbound, p.view.InstanceID)
 						r.closeOutboundMux(p.view.InstanceID)
 					}
 					message := err.Error()
@@ -412,6 +416,10 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 					return
 				}
 				if exists {
+					for live := range h.outbound[p.view.InstanceID] {
+						live.Close()
+					}
+					delete(h.outbound, p.view.InstanceID)
 					r.closeOutboundMux(p.view.InstanceID)
 				}
 				p.view.State, p.view.Code = "complete", ""
