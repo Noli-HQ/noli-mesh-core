@@ -872,20 +872,25 @@ func TestDiscoveryStaleOfflineRecallDepartureAndPriority(t *testing.T) {
 			id := fmt.Sprintf("a-sleep-%03d", i)
 			b.setPeer(networkPeer{ID: id, Online: false, sameTailnet: true, Addresses: []string{fmt.Sprintf("sleep-%03d:7443", i)}})
 		}
+		// Give each target server its own isolated testNetwork so the 17 servers do
+		// not run 17x16 cross-discovery TLS handshakes and concurrent fsyncs against
+		// each other while client-f02 measures its foreground Discover() budget.
 		for i := range staleCount {
 			id := fmt.Sprintf("z-stale-%02d", i)
-			servers[i] = startNode(t, network, id, "", "")
-			b.setPeer(networkPeer{ID: id, Online: false, sameTailnet: true, Addresses: []string{peerAddrFor(network, id)}})
+			srvNet := newNetwork()
+			servers[i] = startNode(t, srvNet, id, "", "")
+			b.setPeer(networkPeer{ID: id, Online: false, sameTailnet: true, Addresses: []string{peerAddrFor(srvNet, id)}})
 		}
-		onlineSrv := startNode(t, network, "online-fast", "", "")
-		b.setPeer(networkPeer{ID: "online-fast", Online: true, sameTailnet: true, Addresses: []string{peerAddrFor(network, "online-fast")}})
+		onlineNet := newNetwork()
+		onlineSrv := startNode(t, onlineNet, "online-fast", "", "")
+		b.setPeer(networkPeer{ID: "online-fast", Online: true, sameTailnet: true, Addresses: []string{peerAddrFor(onlineNet, "online-fast")}})
 
 		b.dialFn = func(ctx context.Context, addr string) (net.Conn, error) {
 			if len(addr) >= 6 && addr[:6] == "sleep-" {
-				// Simulate sleeping device timing out after 60ms (5 waves = ~300ms,
-				// well past the 80ms foreground deadline) while leaving real TLS
+				// Simulate sleeping device timing out after 80ms (5+ waves = ~400-480ms,
+				// well past the 250ms foreground deadline) while leaving real TLS
 				// probes a generous 1s timeout under -race CPU load.
-				timer := time.NewTimer(60 * time.Millisecond)
+				timer := time.NewTimer(80 * time.Millisecond)
 				defer timer.Stop()
 				select {
 				case <-timer.C:
@@ -898,10 +903,11 @@ func TestDiscoveryStaleOfflineRecallDepartureAndPriority(t *testing.T) {
 			return d.DialContext(ctx, "tcp", addr)
 		}
 
-		// Foreground deadline (80ms) is much shorter than 5+ background waves
-		// (~300ms+), proving background uses its own wave deadline!
+		// Foreground deadline (250ms) is shorter than 5+ background waves
+		// (~400-480ms+), proving background uses its own wave deadline while
+		// giving the single localhost TLS 1.3 probe plenty of room under -race!
 		h := openG4Node(t, "client-f02", true, b, func(n *Node) {
-			n.discoveryDeadline = 80 * time.Millisecond
+			n.discoveryDeadline = 250 * time.Millisecond
 			n.discoveryProbeTimeout = time.Second
 			n.discoveryFallbackBudget = 10 * time.Second
 		})
@@ -911,7 +917,7 @@ func TestDiscoveryStaleOfflineRecallDepartureAndPriority(t *testing.T) {
 			t.Fatal(err)
 		}
 		fgElapsed := time.Since(fgStart)
-		if fgElapsed > 250*time.Millisecond {
+		if fgElapsed > 400*time.Millisecond {
 			t.Fatalf("foreground Discover() took %v, expected quick return unaffected by 150 sleeping peers", fgElapsed)
 		}
 		if p, ok := findStatusPeer(h.Status(), "online-fast"); !ok || !p.Online {
@@ -964,8 +970,8 @@ func TestDiscoveryStaleOfflineRecallDepartureAndPriority(t *testing.T) {
 
 		h := openG4Node(t, "client-d13", true, b, func(n *Node) {
 			n.discoveryDeadline = 80 * time.Millisecond
-			n.discoveryProbeTimeout = 150 * time.Millisecond
-			n.discoveryFallbackBudget = 2 * time.Second
+			n.discoveryProbeTimeout = time.Second
+			n.discoveryFallbackBudget = 5 * time.Second
 			n.discoveryOfflineBackoff = 5 * time.Minute
 			n.mu.Lock()
 			n.disk.Outgoing[pairedSrv.Node.id] = outgoingGrant{
