@@ -27,4 +27,15 @@ ip link set dev lo mtu 65536
 ip link set dev eth0 mtu 1500
 unset TS_DEBUG_MTU
 go test ./mesh -run '^TestVPNTunnelLargeTransfer$' -count=1 -v
+ip link set dev lo mtu 65536
+ip link set dev eth0 mtu 1500
+if ! mixed=$(go test ./mesh -run '^TestVPNTunnelMixedMTUTransfer$' -count=1 -v 2>&1); then
+  printf '%s\n' "$mixed"
+  exit 1
+fi
+printf '%s\n' "$mixed"
+if [[ $mixed != *'VPN_MTU_MIXED_TRANSFER_OK'* ]]; then
+  echo 'Mixed-MTU transfer qualification did not emit VPN_MTU_MIXED_TRANSFER_OK.' >&2
+  exit 1
+fi
 echo VPN_MTU_LATE_LINK_QUALIFIED

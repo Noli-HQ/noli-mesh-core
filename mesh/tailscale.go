@@ -11,8 +11,10 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
+	"time"
 
 	"tailscale.com/client/local"
 	"tailscale.com/envknob"
@@ -22,16 +24,53 @@ import (
 	"tailscale.com/net/netns"
 	"tailscale.com/tailcfg"
 	"tailscale.com/tsnet"
+	"tailscale.com/types/key"
 )
 
 const meshPort = "7443"
 
-// tunnelMTUKnob sizes tsnet's netstack once, when the first server starts.
+// tunnelMTUKnob sizes tsnet's netstack link MTU via Tailscale's envknob.
 const tunnelMTUKnob = "TS_DEBUG_MTU"
 
 // vpnTunnelSafeMTU plus Tailscale's worst-case IPv6/UDP/WireGuard overhead (80 bytes)
 // fills, but never exceeds, a 1280-byte VPN tunnel such as Cloudflare WARP.
 const vpnTunnelSafeMTU = "1200"
+
+// friendsGatewayMTU meets RFC 8200's 1280-byte minimum IPv6 link MTU required
+// by gVisor's IPv6 stack so Tailscale Funnel relays (which reach the node over
+// IPv6) can connect. Non-gateway nodes keep vpnTunnelSafeMTU (1200) so TCP
+// transfers with a 1280-byte gateway stay unfragmented via MSS negotiation.
+// Gateway-to-gateway transfers and large Funnel responses from a gateway itself
+// behind a 1280-byte host VPN (such as WARP) remain a known trade-off of 1280.
+const friendsGatewayMTU = "1280"
+
+var (
+	// tunnelMTUOperatorSet and tunnelMTUOperatorValue capture once at package
+	// init whether TS_DEBUG_MTU was explicitly supplied by the operator. An
+	// operator override always takes precedence and is never overwritten.
+	tunnelMTUOperatorSet   bool
+	tunnelMTUOperatorValue string
+
+	// tsnetEnvMu coordinates process-global Tailscale envknob state with active
+	// tsnet.Server instances. tstun.DefaultTUNMTU reads TS_DEBUG_MTU via
+	// os.Getenv at netstack NIC creation and inject buffer allocation, so
+	// TS_DEBUG_MTU is only mutated when activeTsnetServers == 0 to avoid
+	// desynchronizing a running or starting stack (and never mutated at runtime
+	// on mobile CGO builds). Group 2 reuses tsnetEnvMu for protected-store
+	// TS_USE_CACHED_NETMAP coordination.
+	tsnetEnvMu         sync.Mutex
+	activeTsnetServers int
+	activeTsnetMTU     string
+	pendingTsnetRes    []*tsnetMTUReservation
+)
+
+var errConflictingTunnelMTU = errors.New("cannot change embedded Tailscale MTU while another node is running")
+
+type tsnetMTUReservation struct {
+	mtu      string
+	replaced *tailscaleBackend
+	held     bool
+}
 
 func init() {
 	// This userspace node installs no TUN or routes, so socket pinning only bypasses
@@ -41,8 +80,13 @@ func init() {
 	// 1280-byte inner MTU produces 1360-byte datagrams there, which the host must
 	// fragment, while disco path checks use small unpadded pings. Keep full-size TCP
 	// segments unfragmented on such paths; an explicit operator value still wins.
-	if _, set := os.LookupEnv(tunnelMTUKnob); !set {
+	if value, set := os.LookupEnv(tunnelMTUKnob); set {
+		tunnelMTUOperatorSet = true
+		tunnelMTUOperatorValue = value
+		activeTsnetMTU = value
+	} else {
 		envknob.Setenv(tunnelMTUKnob, vpnTunnelSafeMTU)
+		activeTsnetMTU = vpnTunnelSafeMTU
 	}
 	// Never upload Tailscale client logs. tsnet always starts a logtail uploader to
 	// log.tailscale.com and has no opt-out field. logtail.Disable drops new
@@ -52,6 +96,87 @@ func init() {
 	// tsnet.Server exists, independent of the host environment.
 	envknob.SetNoLogsNoSupport()
 	logtail.Disable()
+}
+
+func desiredTunnelMTU(friendsEnabled bool) string {
+	tsnetEnvMu.Lock()
+	defer tsnetEnvMu.Unlock()
+	return desiredTunnelMTULocked(friendsEnabled)
+}
+
+func desiredTunnelMTULocked(friendsEnabled bool) string {
+	return desiredTunnelMTUForPolicy(allowRuntimeTunnelMTUMutation, tunnelMTUOperatorSet, tunnelMTUOperatorValue, activeTsnetMTU, friendsEnabled)
+}
+
+func desiredTunnelMTUForPolicy(allowRuntimeMutation, operatorSet bool, operatorValue, currentMTU string, friendsEnabled bool) string {
+	if !allowRuntimeMutation {
+		return currentMTU
+	}
+	if operatorSet {
+		return operatorValue
+	}
+	if friendsEnabled {
+		return friendsGatewayMTU
+	}
+	return vpnTunnelSafeMTU
+}
+
+// reserveTunnelMTU atomically checks whether this node may transition to mtu
+// (discounting its own currentRun's active tsnet server if any) and records a
+// pending reservation so another independent Node in the same process cannot
+// acquire a conflicting MTU during disk persistence or run teardown/restart.
+func reserveTunnelMTU(currentRun *networkRun, mtu string) (*tsnetMTUReservation, error) {
+	tsnetEnvMu.Lock()
+	defer tsnetEnvMu.Unlock()
+	if !allowRuntimeTunnelMTUMutation || tunnelMTUOperatorSet {
+		return &tsnetMTUReservation{}, nil
+	}
+	var replaced *tailscaleBackend
+	others := activeTsnetServers
+	if currentRun != nil {
+		if b, ok := currentRun.backend.(*tailscaleBackend); ok {
+			replaced = b
+			if b.envHeld {
+				others--
+			}
+		}
+	}
+	if others > 0 && activeTsnetMTU != mtu {
+		return nil, errConflictingTunnelMTU
+	}
+	for _, pending := range pendingTsnetRes {
+		if pending.mtu != mtu {
+			return nil, errConflictingTunnelMTU
+		}
+	}
+	res := &tsnetMTUReservation{mtu: mtu, replaced: replaced, held: true}
+	pendingTsnetRes = append(pendingTsnetRes, res)
+	return res, nil
+}
+
+func (r *tsnetMTUReservation) release() {
+	if r == nil {
+		return
+	}
+	tsnetEnvMu.Lock()
+	releaseReservationLocked(r)
+	tsnetEnvMu.Unlock()
+}
+
+func releaseReservationLocked(r *tsnetMTUReservation) {
+	if r == nil || !r.held {
+		return
+	}
+	r.held = false
+	for i, pending := range pendingTsnetRes {
+		if pending == r {
+			last := len(pendingTsnetRes) - 1
+			pendingTsnetRes[i] = pendingTsnetRes[last]
+			pendingTsnetRes[last] = nil
+			pendingTsnetRes = pendingTsnetRes[:last]
+			break
+		}
+	}
 }
 
 // statePolicyRequiresLogs is terminal for a run: upstream has set
@@ -88,6 +213,9 @@ func tailnetRequiresLogs(status *ipnstate.Status) bool {
 
 type networkPeer struct {
 	sameTailnet bool
+	// funnelRelay marks IPv6-only Tailscale Funnel ingress relay entries so
+	// discovery excludes them from the "no IPv4 address" warning and probes.
+	funnelRelay bool
 	ID          string
 	Addresses   []string
 	// Online is control's view that the peer is connected; it is a readiness
@@ -117,13 +245,93 @@ type tailscaleBackend struct {
 	funnelStart context.Context
 	server      *tsnet.Server
 	protected   *protectedTailscale
+	mtu         string
+	// reservation and envHeld are guarded by tsnetEnvMu.
+	reservation *tsnetMTUReservation
+	envHeld     bool
 	initialized bool
 	// started is set once Start returned: tsnet.Server.Sys is only safe to
 	// read after that. A kick requested during Start is replayed then.
-	started     bool
-	pendingKick bool
-	mu          sync.RWMutex
-	client      *local.Client
+	started       bool
+	pendingKick   bool
+	watchCancel   context.CancelFunc
+	watchDone     chan struct{}
+	closeMu       sync.Mutex
+	mu            sync.RWMutex
+	client        *local.Client
+	unsignedPeers map[peerLookupKey]bool // cached per (StableID, NodePublic) until peer leaves, gains IPv4, or run restarts
+}
+
+func (b *tailscaleBackend) setReservation(res *tsnetMTUReservation) {
+	tsnetEnvMu.Lock()
+	b.reservation = res
+	tsnetEnvMu.Unlock()
+}
+
+func (b *tailscaleBackend) releaseReservation() {
+	tsnetEnvMu.Lock()
+	releaseReservationLocked(b.reservation)
+	b.reservation = nil
+	tsnetEnvMu.Unlock()
+}
+
+func (b *tailscaleBackend) releaseTsnetEnv() {
+	tsnetEnvMu.Lock()
+	if b.envHeld {
+		b.envHeld = false
+		activeTsnetServers--
+	}
+	tsnetEnvMu.Unlock()
+}
+
+func (b *tailscaleBackend) acquireTsnetEnv() error {
+	tsnetEnvMu.Lock()
+	defer tsnetEnvMu.Unlock()
+	mtu := activeTsnetMTU
+	if allowRuntimeTunnelMTUMutation && !tunnelMTUOperatorSet {
+		if b.mtu != "" {
+			mtu = b.mtu
+		} else {
+			mtu = desiredTunnelMTULocked(false)
+		}
+	}
+	res := b.reservation
+	releaseOwn := func() {
+		releaseReservationLocked(res)
+		b.reservation = nil
+	}
+	if allowRuntimeTunnelMTUMutation && !tunnelMTUOperatorSet {
+		for _, pending := range pendingTsnetRes {
+			// Skip this backend's own reservation and any pending replacement
+			// belonging to this node (so an interrupted SetFriends disk write
+			// never breaks this node's already-starting ordinary run).
+			if pending == res || pending.replaced == b {
+				continue
+			}
+			if pending.mtu != mtu {
+				releaseOwn()
+				return errConflictingTunnelMTU
+			}
+		}
+		if activeTsnetServers > 0 && activeTsnetMTU != mtu {
+			releaseOwn()
+			return errConflictingTunnelMTU
+		}
+		if activeTsnetServers == 0 && activeTsnetMTU != mtu {
+			envknob.Setenv(tunnelMTUKnob, mtu)
+			activeTsnetMTU = mtu
+		}
+	}
+	if b.protected != nil && os.Getenv("TS_USE_CACHED_NETMAP") != "false" {
+		// The netmap disk cache is a plaintext file under Dir outside Store.
+		// Protected processes never write it. Serialized under tsnetEnvMu;
+		// Wave 1 Group 2 extends active-server/mobile coordination on this lock.
+		envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
+	}
+	releaseOwn()
+	activeTsnetServers++
+	b.envHeld = true
+	return nil
 }
 
 type protectedTailscale struct {
@@ -150,6 +358,7 @@ func newTailscaleBackend(dir, name string) networkBackend {
 }
 
 func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update func(string, string)) error {
+	defer b.releaseReservation()
 	if err := privateDir(b.server.Dir); err != nil {
 		return err
 	}
@@ -162,13 +371,24 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			return errors.New("cannot read protected Tailscale state")
 		}
 		b.server.Store = store
-		// The netmap disk cache is a plaintext file under Dir outside Store.
-		// Protected processes never write it.
-		envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
+	}
+	if err := b.acquireTsnetEnv(); err != nil {
+		return err
 	}
 	b.mu.Lock()
 	b.initialized = true
 	b.mu.Unlock()
+	// On any startup failure after acquiring the tsnet env slot, tear down the
+	// server (if initialized), cancel and join the status watcher so no late
+	// callback can overwrite runError, and release activeTsnetServers. Leaving
+	// b.client pointing at a closed server means any subsequent best-effort
+	// logout or clearFunnel fails cleanly rather than touching a dead stack.
+	ok := false
+	defer func() {
+		if !ok {
+			b.close()
+		}
+	}()
 	if err := b.server.Start(); err != nil {
 		return errors.New("cannot start embedded Tailscale")
 	}
@@ -204,22 +424,53 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	b.mu.Lock()
 	b.client = client
 	b.mu.Unlock()
+	if err := b.startWatcher(ctx, client, update); err != nil {
+		return err
+	}
+	if interactive {
+		status, err := client.Status(ctx)
+		if err != nil {
+			return errors.New("cannot read Tailscale login status")
+		}
+		// A refused audit-log tailnet is not a sign-in problem; do not prompt.
+		if status.BackendState != "Running" && status.BackendState != "NeedsMachineAuth" && !tailnetRequiresLogs(status) {
+			if err := client.StartLoginInteractive(ctx); err != nil {
+				return errors.New("cannot request Tailscale login")
+			}
+		}
+	}
+	ok = true
+	return nil
+}
+
+func (b *tailscaleBackend) startWatcher(ctx context.Context, client *local.Client, update func(string, string)) error {
+	watchCtx, cancelWatch := context.WithCancel(ctx)
 	// A cached or early netmap can be refused inside Start, before this watcher
 	// exists; that ErrMessage is not replayed, so the first (initial) notification
 	// always reconciles against the node's own capabilities.
-	watcher, err := client.WatchIPNBus(ctx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyNoNetMap)
+	watcher, err := client.WatchIPNBus(watchCtx, ipn.NotifyInitialState|ipn.NotifyInitialPrefs|ipn.NotifyNoNetMap)
 	if err != nil {
+		cancelWatch()
 		return errors.New("cannot watch embedded Tailscale")
 	}
+	watchDone := make(chan struct{})
+	b.mu.Lock()
+	b.watchCancel = cancelWatch
+	b.watchDone = watchDone
+	b.mu.Unlock()
 	go func() {
+		defer close(watchDone)
 		defer watcher.Close()
 		state, authURL, initial := "starting", "", true
 		for {
 			n, err := watcher.Next()
 			if err != nil {
-				if ctx.Err() == nil {
+				if watchCtx.Err() == nil {
 					update("error", "")
 				}
+				return
+			}
+			if watchCtx.Err() != nil {
 				return
 			}
 			if n.SelfChange != nil && b.onSelf != nil {
@@ -246,7 +497,10 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			// Upstream refuses an audit-log tailnet with an ErrMessage and
 			// WantRunning=false; confirm it from the node's own capabilities.
 			if b.onTailnet != nil && (n.SelfChange != nil || n.State != nil) || initial || n.ErrMessage != nil || (n.Prefs != nil && n.Prefs.Valid() && !n.Prefs.WantRunning()) {
-				status, err := client.StatusWithoutPeers(ctx)
+				status, err := client.StatusWithoutPeers(watchCtx)
+				if watchCtx.Err() != nil {
+					return
+				}
 				if b.onTailnet != nil {
 					if err == nil {
 						b.onTailnet(strings.TrimSuffix(status.MagicDNSSuffix, "."))
@@ -258,22 +512,13 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 					state, authURL = statePolicyRequiresLogs, ""
 				}
 			}
+			if watchCtx.Err() != nil {
+				return
+			}
 			initial = false
 			update(state, authURL)
 		}
 	}()
-	if interactive {
-		status, err := client.Status(ctx)
-		if err != nil {
-			return errors.New("cannot read Tailscale login status")
-		}
-		// A refused audit-log tailnet is not a sign-in problem; do not prompt.
-		if status.BackendState != "Running" && status.BackendState != "NeedsMachineAuth" && !tailnetRequiresLogs(status) {
-			if err := client.StartLoginInteractive(ctx); err != nil {
-				return errors.New("cannot request Tailscale login")
-			}
-		}
-	}
 	return nil
 }
 
@@ -297,6 +542,18 @@ func (b *tailscaleBackend) localClient() (*local.Client, error) {
 	}
 	return b.client, nil
 }
+
+const (
+	funnelRelayLookupTimeout    = time.Second
+	maxFunnelRelayLookupsPerRun = 128
+	maxUnsignedPeerCacheEntries = 2048
+)
+
+type peerLookupKey struct {
+	id  tailcfg.StableNodeID
+	key key.NodePublic
+}
+
 func (b *tailscaleBackend) peers(ctx context.Context) ([]networkPeer, error) {
 	client, err := b.localClient()
 	if err != nil {
@@ -306,18 +563,136 @@ func (b *tailscaleBackend) peers(ctx context.Context) ([]networkPeer, error) {
 	if err != nil {
 		return nil, errors.New("cannot read Tailscale peers")
 	}
-	result := make([]networkPeer, 0, len(status.Peer))
-	for _, peer := range status.Peer {
-		if peer.ID == "" {
-			continue
-		}
-		p := networkPeer{ID: string(peer.ID), Online: peer.Online, sameTailnet: sameTailnet(peer.DNSName, status.MagicDNSSuffix)}
-		p.Addresses = meshIPv4Addresses(peer.TailscaleIPs)
-		if len(peer.TailscaleIPs) > 0 {
-			result = append(result, p)
+	return b.tailscalePeers(ctx, client, status), nil
+}
+
+func (b *tailscaleBackend) tailscalePeers(ctx context.Context, client *local.Client, status *ipnstate.Status) []networkPeer {
+	var lookup func(context.Context, key.NodePublic) (*tailcfg.Node, bool)
+	if client != nil {
+		lookup = func(ctx context.Context, k key.NodePublic) (*tailcfg.Node, bool) {
+			who, err := client.WhoIsNodeKey(ctx, k)
+			if err != nil || who == nil || who.Node == nil {
+				return nil, false
+			}
+			return who.Node, true
 		}
 	}
-	return result, nil
+	return b.tailscalePeersWithLookup(ctx, status, lookup)
+}
+
+func (b *tailscaleBackend) tailscalePeersWithLookup(ctx context.Context, status *ipnstate.Status, lookup func(context.Context, key.NodePublic) (*tailcfg.Node, bool)) []networkPeer {
+	if status == nil {
+		return nil
+	}
+	type pendingPeer struct {
+		idx  int
+		lk   peerLookupKey
+		peer *ipnstate.PeerStatus
+	}
+	result := make([]networkPeer, 0, len(status.Peer))
+	var ipv6Peers []pendingPeer
+	var liveIPv6Keys map[peerLookupKey]struct{}
+	for nodeKey, peer := range status.Peer {
+		if peer == nil || peer.ID == "" || len(peer.TailscaleIPs) == 0 {
+			continue
+		}
+		p := networkPeer{
+			ID:          string(peer.ID),
+			Online:      peer.Online,
+			sameTailnet: sameTailnet(peer.DNSName, status.MagicDNSSuffix),
+			Addresses:   meshIPv4Addresses(peer.TailscaleIPs),
+		}
+		idx := len(result)
+		result = append(result, p)
+		if len(p.Addresses) == 0 {
+			pk := peer.PublicKey
+			if pk.IsZero() {
+				pk = nodeKey
+			}
+			lk := peerLookupKey{id: peer.ID, key: pk}
+			ipv6Peers = append(ipv6Peers, pendingPeer{idx: idx, lk: lk, peer: peer})
+			if liveIPv6Keys == nil {
+				liveIPv6Keys = make(map[peerLookupKey]struct{})
+			}
+			liveIPv6Keys[lk] = struct{}{}
+		}
+	}
+	if len(ipv6Peers) == 0 {
+		b.mu.Lock()
+		if len(b.unsignedPeers) > 0 {
+			clear(b.unsignedPeers)
+		}
+		b.mu.Unlock()
+		return result
+	}
+	var toLookup []pendingPeer
+	b.mu.Lock()
+	for k := range b.unsignedPeers {
+		if _, live := liveIPv6Keys[k]; !live {
+			delete(b.unsignedPeers, k)
+		}
+	}
+	for _, item := range ipv6Peers {
+		if cached, ok := b.unsignedPeers[item.lk]; ok {
+			result[item.idx].funnelRelay = cached
+		} else if !item.lk.key.IsZero() {
+			toLookup = append(toLookup, item)
+		}
+	}
+	b.mu.Unlock()
+	if len(toLookup) == 0 || lookup == nil {
+		return result
+	}
+	sort.Slice(toLookup, func(i, j int) bool {
+		if toLookup[i].lk.id != toLookup[j].lk.id {
+			return toLookup[i].lk.id < toLookup[j].lk.id
+		}
+		return toLookup[i].lk.key.Less(toLookup[j].lk.key)
+	})
+	limit := min(len(toLookup), maxFunnelRelayLookupsPerRun)
+	lookupCtx, cancel := context.WithTimeout(ctx, funnelRelayLookupTimeout)
+	defer cancel()
+	resolved := make(map[peerLookupKey]bool, limit)
+	for _, item := range toLookup[:limit] {
+		if lookupCtx.Err() != nil {
+			break
+		}
+		node, ok := lookup(lookupCtx, item.lk.key)
+		if !ok {
+			continue
+		}
+		relay := isFunnelRelayPeer(item.peer, node)
+		result[item.idx].funnelRelay = relay
+		resolved[item.lk] = relay
+	}
+	if len(resolved) > 0 {
+		b.mu.Lock()
+		if b.unsignedPeers == nil {
+			b.unsignedPeers = make(map[peerLookupKey]bool, len(resolved))
+		}
+		for k, v := range resolved {
+			if _, exists := b.unsignedPeers[k]; exists || len(b.unsignedPeers) < maxUnsignedPeerCacheEntries {
+				b.unsignedPeers[k] = v
+			}
+		}
+		b.mu.Unlock()
+	}
+	return result
+}
+
+// isFunnelRelayPeer reports whether peer is an IPv6-only Tailscale Funnel
+// ingress relay (or other unsigned PeerAPI-only service peer) that should be
+// excluded from the "no IPv4 address" discovery warning and discovery probes.
+// Tailscale Funnel ingress nodes appear in the target node's netmap with
+// tailcfg.Node.UnsignedPeerAPIOnly set and receive no network access beyond
+// PeerAPI; genuine user devices never have UnsignedPeerAPIOnly set.
+// Group 4 (WatchIPNBus) preserves this exact UnsignedPeerAPIOnly + no-IPv4
+// predicate directly from netmap node entries without WhoIs lookups.
+func isFunnelRelayPeer(peer *ipnstate.PeerStatus, node *tailcfg.Node) bool {
+	if peer == nil || node == nil || len(meshIPv4Addresses(peer.TailscaleIPs)) > 0 {
+		return false
+	}
+	return node.UnsignedPeerAPIOnly
 }
 
 // Noli uses IPv4 inside the tunnel so its 1200-byte MTU does not rely on
@@ -388,11 +763,28 @@ func (b *tailscaleBackend) networkChanged() error {
 }
 
 func (b *tailscaleBackend) close() {
+	b.closeMu.Lock()
+	defer b.closeMu.Unlock()
 	b.mu.Lock()
 	initialized := b.initialized
+	b.initialized = false
 	b.started = false
+	watchCancel := b.watchCancel
+	b.watchCancel = nil
+	watchDone := b.watchDone
+	b.watchDone = nil
 	b.mu.Unlock()
-	if initialized {
+	defer b.releaseReservation()
+	defer b.releaseTsnetEnv()
+	if watchCancel != nil {
+		watchCancel()
+	}
+	// tsnet.Server.close dereferences s.sys.Bus unconditionally, whereas early
+	// Start errors can return before s.sys is assigned.
+	if initialized && b.server != nil && b.server.Sys() != nil {
 		b.server.Close()
+	}
+	if watchDone != nil {
+		<-watchDone
 	}
 }

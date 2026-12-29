@@ -63,11 +63,32 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		return errors.New("invalid public name")
 	}
 	h.mu.Lock()
+	if on && h.stopping != nil {
+		// Wait once for an overrun Suspend stop on this node to release its
+		// tsnet server slot before checking process-wide MTU conflicts. A
+		// retained sign-in completing concurrently while suspended can still
+		// queue another stop, which yields a retryable conflict error.
+		stopping := h.stopping
+		h.mu.unlockQuiet()
+		<-stopping
+		h.mu.Lock()
+	}
 	if h.closed || h.friends.State == "" {
 		h.mu.unlockQuiet()
 		return errors.New("friends unavailable")
 	}
 	rename := name != nil && *name != h.friends.PublicName
+	desiredMTU := desiredTunnelMTU(on)
+	var res *tsnetMTUReservation
+	if on {
+		var err error
+		res, err = reserveTunnelMTU(h.run, desiredMTU)
+		if err != nil {
+			h.mu.unlockQuiet()
+			return err
+		}
+		defer func() { res.release() }()
+	}
 	if !on {
 		// The old name can be retried. Never keep a public listener alive for a disk write.
 		h.friendsEnabled = false
@@ -106,9 +127,16 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.resetFriendsLocked(state)
 	}
 	r := h.run
-	// Clearing the saved label takes effect on the next run. Reconnecting
-	// here would drop private shares this node serves for other gateways.
-	restart := on && rename && r != nil
+	// Restart on opt-in when renaming the node or when the active run's MTU
+	// differs from the desired gateway MTU (including post-restart opt-in where
+	// public-name was already persisted so rename == false, and including
+	// needs_login runs started at 1200). Operator TS_DEBUG_MTU overrides keep
+	// r.mtu == desiredMTU so repeated opt-in without rename never restarts.
+	// Turning Friends off or clearing the saved label never restarts: keeping
+	// the run alive lets watchFriends finish clearFunnel and avoids dropping
+	// private shares served for other gateways; the next natural run start
+	// reverts to vpnTunnelSafeMTU (1200).
+	restart := on && r != nil && (rename || r.mtu != desiredMTU)
 	if restart {
 		h.run = nil
 		h.replacing = true
@@ -121,7 +149,10 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	}
 	if restart {
 		h.stopRun(r)
-		h.startRun(h.newBackend(), false)
+		backend := h.newBackend()
+		transfer := res
+		res = nil
+		h.startRunWithReservation(backend, false, transfer)
 	}
 	return nil
 }

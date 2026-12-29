@@ -353,11 +353,15 @@ func (h *Node) discoverLocked(r *networkRun) error {
 	withoutIPv4 := 0
 	// Control's online flag for every listed peer, including any past the probe bound.
 	listed := make(map[string]bool, len(peers))
+	probePeers := make([]networkPeer, 0, len(peers))
 	for _, peer := range peers {
-		if len(peer.Addresses) == 0 {
+		if len(peer.Addresses) == 0 && !peer.funnelRelay {
 			withoutIPv4++
 		}
 		listed[peer.ID] = peer.Online
+		if !peer.funnelRelay {
+			probePeers = append(probePeers, peer)
+		}
 	}
 	h.mu.Lock()
 	pins := make(map[string][]byte, len(h.disk.Outgoing))
@@ -365,17 +369,17 @@ func (h *Node) discoverLocked(r *networkRun) error {
 		pins[grant.PeerID] = grant.SPKI
 	}
 	h.mu.unlockQuiet()
-	sort.Slice(peers, func(i, j int) bool { return peers[i].ID < peers[j].ID })
+	sort.Slice(probePeers, func(i, j int) bool { return probePeers[i].ID < probePeers[j].ID })
 	// Paired servers are probed before strangers, so the bounds below never crowd
 	// them out on a large tailnet and the first workers reach them.
-	sort.SliceStable(peers, func(i, j int) bool { return pins[peers[i].ID] != nil && pins[peers[j].ID] == nil })
-	if len(peers) > 512 {
-		peers = peers[:512]
+	sort.SliceStable(probePeers, func(i, j int) bool { return pins[probePeers[i].ID] != nil && pins[probePeers[j].ID] == nil })
+	if len(probePeers) > 512 {
+		probePeers = probePeers[:512]
 	}
-	results := make(chan discoveredPeer, len(peers))
+	results := make(chan discoveredPeer, len(probePeers))
 	// Peers probed in full that did not answer as a Noli application. One the
 	// pass deadline cut short, or never reached, is not among them.
-	failed := make(chan string, len(peers))
+	failed := make(chan string, len(probePeers))
 	jobs := make(chan networkPeer)
 	var workers sync.WaitGroup
 	for range 16 {
@@ -396,7 +400,7 @@ func (h *Node) discoverLocked(r *networkRun) error {
 		}()
 	}
 feed:
-	for _, peer := range peers {
+	for _, peer := range probePeers {
 		select {
 		case jobs <- peer:
 		case <-ctx.Done():
