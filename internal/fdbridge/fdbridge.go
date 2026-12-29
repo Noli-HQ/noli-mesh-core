@@ -23,8 +23,6 @@ const (
 )
 
 var (
-	errInvalidWrite = errors.New("invalid write result")
-
 	smallBufPool = sync.Pool{
 		New: func() any { return new([smallBufSize]byte) },
 	}
@@ -79,9 +77,8 @@ func Bridge(conn net.Conn) (int, error) {
 	}
 	handle, err := watchHangupFn(local, closeConns)
 	if err != nil {
-		local.Close()
+		closeConns()
 		unix.Close(remote)
-		conn.Close()
 		return -1, err
 	}
 	go runBridge(local, conn, handle, closeConns)
@@ -130,16 +127,7 @@ func copyStream(dst io.Writer, src io.Reader) {
 			remaining := buf[:nr]
 			for len(remaining) > 0 {
 				nw, ew := dst.Write(remaining)
-				if nw < 0 || nw > len(remaining) {
-					nw = 0
-					if ew == nil {
-						ew = errInvalidWrite
-					}
-				}
-				if ew != nil {
-					return
-				}
-				if nw == 0 {
+				if nw <= 0 || nw > len(remaining) || ew != nil {
 					return
 				}
 				remaining = remaining[nw:]

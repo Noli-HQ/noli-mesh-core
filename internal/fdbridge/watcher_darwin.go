@@ -21,6 +21,9 @@ const (
 )
 
 var (
+	// errWatcherClosed is returned when a watcher has failed or shut down;
+	// new Bridge calls fail closed until active bridges drain and reset the
+	// manager on 1 -> 0.
 	errWatcherClosed = errors.New("hangup watcher is closed")
 
 	// watcherWakeups counts kernel wait returns that delivered at least one

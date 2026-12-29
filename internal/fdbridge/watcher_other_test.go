@@ -2,4 +2,9 @@
 
 package fdbridge
 
+const (
+	watcherUsesShared = false
+	watcherUsesEpoll  = false
+)
+
 func watcherIsIdle() bool { return true }

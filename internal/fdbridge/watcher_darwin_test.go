@@ -8,11 +8,17 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+)
+
+const (
+	watcherUsesShared = true
+	watcherUsesEpoll  = false
 )
 
 func watcherIsIdle() bool {
@@ -206,16 +212,29 @@ func TestKqueueShutdownWakeFailureStillJoins(t *testing.T) {
 	awaitWatcherIdle(t)
 	baseGoroutines, baseFDs := runtime.NumGoroutine(), openDescriptors(t)
 
+	origWait := kqueueWaitFn
 	origWake := kqueueWakeFn
 	origTimeout := kqueueWaitTimeout
 	t.Cleanup(func() {
+		kqueueWaitFn = origWait
 		kqueueWakeFn = origWake
 		kqueueWaitTimeout = origTimeout
 		awaitWatcherIdle(t)
 	})
 
+	waitEntered := make(chan struct{})
+	var waitOnce sync.Once
+	var wakeCalls atomic.Int64
+
 	kqueueWaitTimeout = 20 * time.Millisecond
-	kqueueWakeFn = func(int) error { return unix.EIO }
+	kqueueWaitFn = func(kq int, changes, events []unix.Kevent_t, timeout *unix.Timespec) (int, error) {
+		waitOnce.Do(func() { close(waitEntered) })
+		return origWait(kq, changes, events, timeout)
+	}
+	kqueueWakeFn = func(int) error {
+		wakeCalls.Add(1)
+		return unix.EIO
+	}
 
 	core, far := net.Pipe()
 	fd, err := Bridge(core)
@@ -223,10 +242,21 @@ func TestKqueueShutdownWakeFailureStillJoins(t *testing.T) {
 		far.Close()
 		t.Fatal(err)
 	}
+	select {
+	case <-waitEntered:
+	case <-time.After(3 * time.Second):
+		_ = unix.Close(fd)
+		_ = far.Close()
+		t.Fatal("kqueue watcher loop never entered kernel wait")
+	}
+
 	_ = unix.Close(fd)
 	_ = far.Close()
 
 	awaitWatcherIdle(t)
+	if wakeCalls.Load() < 1 {
+		t.Fatalf("expected failing wakeFn to be called during shutdown, got %d calls", wakeCalls.Load())
+	}
 	awaitTrue(t, "goroutines back to baseline", func() bool { return runtime.NumGoroutine() <= baseGoroutines })
 	awaitTrue(t, "FDs back to baseline", func() bool { return openDescriptors(t) <= baseFDs })
 }

@@ -55,11 +55,11 @@ func TestWatcherZeroSpinWhileWriteBlocked(t *testing.T) {
 				t.Fatal("forwarding never reached the stream")
 			}
 
-			if runtime.GOOS == "linux" {
-				// Linux registers EPOLLRDHUP|EPOLLONESHOT without EPOLLIN, so
+			if watcherUsesEpoll {
+				// Linux/Android register EPOLLRDHUP|EPOLLONESHOT without EPOLLIN, so
 				// even the 256 KiB write burst must produce 0 watcher wakeups.
 				if got := watcherWakeups.Load(); got != preWriteWakeups {
-					t.Fatalf("Linux epoll watcher woke %d times during write burst (expected 0)", got-preWriteWakeups)
+					t.Fatalf("epoll watcher woke %d times during write burst (expected 0)", got-preWriteWakeups)
 				}
 			} else {
 				// Darwin EVFILT_READ with EV_CLEAR wakes once when unread data
@@ -198,7 +198,7 @@ func TestBridgeFailureClosesStreamAtEveryFDBudget(t *testing.T) {
 				t.Fatalf("restore RLIMIT_NOFILE: %v", err)
 			}
 
-			expectFail := spare <= 2 || (runtime.GOOS == "linux" && spare == 3)
+			expectFail := spare <= 2 || (watcherUsesEpoll && spare == 3)
 			if expectFail {
 				if bridgeErr == nil {
 					_ = unix.Close(fd)

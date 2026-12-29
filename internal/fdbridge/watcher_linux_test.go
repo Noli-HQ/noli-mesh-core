@@ -9,11 +9,17 @@ import (
 	"math"
 	"net"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/unix"
+)
+
+const (
+	watcherUsesShared = true
+	watcherUsesEpoll  = true
 )
 
 func watcherIsIdle() bool {
@@ -226,16 +232,29 @@ func TestEpollShutdownWakeFailureStillJoins(t *testing.T) {
 	awaitWatcherIdle(t)
 	baseGoroutines, baseFDs := runtime.NumGoroutine(), openDescriptors(t)
 
+	origWait := epollWaitFn
 	origWake := epollWakeFn
 	origTimeout := epollWaitTimeout
 	t.Cleanup(func() {
+		epollWaitFn = origWait
 		epollWakeFn = origWake
 		epollWaitTimeout = origTimeout
 		awaitWatcherIdle(t)
 	})
 
+	waitEntered := make(chan struct{})
+	var waitOnce sync.Once
+	var wakeCalls atomic.Int64
+
 	epollWaitTimeout = 20 * time.Millisecond
-	epollWakeFn = func(int) error { return unix.EIO }
+	epollWaitFn = func(epfd int, events []unix.EpollEvent, msec int) (int, error) {
+		waitOnce.Do(func() { close(waitEntered) })
+		return origWait(epfd, events, msec)
+	}
+	epollWakeFn = func(int) error {
+		wakeCalls.Add(1)
+		return unix.EIO
+	}
 
 	core, far := net.Pipe()
 	fd, err := Bridge(core)
@@ -243,10 +262,21 @@ func TestEpollShutdownWakeFailureStillJoins(t *testing.T) {
 		far.Close()
 		t.Fatal(err)
 	}
+	select {
+	case <-waitEntered:
+	case <-time.After(3 * time.Second):
+		_ = unix.Close(fd)
+		_ = far.Close()
+		t.Fatal("epoll watcher loop never entered kernel wait")
+	}
+
 	_ = unix.Close(fd)
 	_ = far.Close()
 
 	awaitWatcherIdle(t)
+	if wakeCalls.Load() < 1 {
+		t.Fatalf("expected failing wakeFn to be called during shutdown, got %d calls", wakeCalls.Load())
+	}
 	awaitTrue(t, "goroutines back to baseline", func() bool { return runtime.NumGoroutine() <= baseGoroutines })
 	awaitTrue(t, "FDs back to baseline", func() bool { return openDescriptors(t) <= baseFDs })
 }

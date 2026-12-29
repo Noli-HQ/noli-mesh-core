@@ -24,6 +24,14 @@ func awaitWatcherIdle(t *testing.T) {
 	awaitTrue(t, "hangup watcher to become idle", watcherIsIdle)
 }
 
+func setTimeoutErr(fd int, d time.Duration) error {
+	tv := unix.NsecToTimeval(d.Nanoseconds())
+	if err := unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_RCVTIMEO, &tv); err != nil {
+		return err
+	}
+	return unix.SetsockoptTimeval(fd, unix.SOL_SOCKET, unix.SO_SNDTIMEO, &tv)
+}
+
 // expectClosed verifies that reading from fd reaches EOF, tolerating a single
 // ECONNRESET first when the peer closed a Unix stream socket with unread data
 // still queued in its receive buffer (standard Linux kernel behavior).
@@ -257,6 +265,8 @@ type discardWriter struct{}
 func (discardWriter) Write(p []byte) (int, error) { return len(p), nil }
 
 func TestGrowingBufferPromotesOnSustainedReads(t *testing.T) {
+	awaitWatcherIdle(t)
+
 	t.Run("promotion_and_reset", func(t *testing.T) {
 		makeChunk := func(n int) []byte {
 			b := make([]byte, n)
@@ -319,7 +329,8 @@ func TestGrowingBufferPromotesOnSustainedReads(t *testing.T) {
 			}
 		}
 
-		// Promoted large buffer path: reader dirties full 32 KiB slice.
+		// Promoted large buffer path: verify both the promoted-away small buffer
+		// and the returned 32 KiB buffer are completely zeroed.
 		rLarge := &scriptedReader{
 			chunks: [][]byte{
 				bytes.Repeat([]byte{0x22}, smallBufSize),
@@ -329,6 +340,14 @@ func TestGrowingBufferPromotesOnSustainedReads(t *testing.T) {
 			scratch: 0xA5,
 		}
 		copyStream(discardWriter{}, rLarge)
+		if len(rLarge.captured) == 0 || len(rLarge.captured[0]) != smallBufSize {
+			t.Fatal("expected small buffer capture prior to promotion")
+		}
+		for i, b := range rLarge.captured[0] {
+			if b != 0 {
+				t.Fatalf("small buffer not zeroed on promotion at byte %d: got 0x%02x", i, b)
+			}
+		}
 		var largeCap []byte
 		for _, c := range rLarge.captured {
 			if len(c) == largeBufSize {
@@ -401,21 +420,24 @@ func TestFDReuseRaceImmunity(t *testing.T) {
 		far net.Conn
 	}
 	canaries := make([]pair, numCanaries)
+	defer func() {
+		for _, c := range canaries {
+			if c.far != nil {
+				_ = unix.Close(c.fd)
+				_ = c.far.Close()
+			}
+		}
+	}()
 	for i := range numCanaries {
 		core, far := net.Pipe()
 		fd, err := Bridge(core)
 		if err != nil {
+			_ = far.Close()
 			t.Fatal(err)
 		}
 		setTimeout(t, fd, 5*time.Second)
 		canaries[i] = pair{fd: fd, far: far}
 	}
-	defer func() {
-		for _, c := range canaries {
-			_ = unix.Close(c.fd)
-			_ = c.far.Close()
-		}
-	}()
 
 	const workers = 16
 	const itersPerWorker = 40
@@ -461,7 +483,12 @@ func TestFDReuseRaceImmunity(t *testing.T) {
 					errCount.Add(1)
 					continue
 				}
-				setTimeout(t, fd2, 5*time.Second)
+				if err := setTimeoutErr(fd2, 5*time.Second); err != nil {
+					_ = unix.Close(fd2)
+					_ = far2.Close()
+					errCount.Add(1)
+					continue
+				}
 				ping := []byte("ok")
 				writeDone := make(chan error, 1)
 				go func() {
@@ -551,41 +578,38 @@ func TestConcurrentStreamsAndSoak(t *testing.T) {
 		var wg sync.WaitGroup
 		errCh := make(chan error, nStreams*2)
 		for i := range nStreams {
-			wg.Add(1)
-			go func(idx int) {
+			wg.Add(2)
+			msg := fmt.Appendf(nil, "stream-%03d-payload", i)
+			go func(idx int, payload []byte) {
 				defer wg.Done()
-				msg := fmt.Appendf(nil, "stream-%03d-payload", idx)
-				done := make(chan error, 1)
-				go func() {
-					got := make([]byte, len(msg))
-					if _, err := io.ReadFull(fars[idx], got); err != nil {
-						done <- err
-						return
-					}
-					if !bytes.Equal(got, msg) {
-						done <- fmt.Errorf("stream %d core mismatch", idx)
-						return
-					}
-					_, err := fars[idx].Write(msg)
-					done <- err
-				}()
-				if _, err := writeAll(fds[idx], msg); err != nil {
+				got := make([]byte, len(payload))
+				if _, err := io.ReadFull(fars[idx], got); err != nil {
 					errCh <- err
 					return
 				}
-				echo := make([]byte, len(msg))
+				if !bytes.Equal(got, payload) {
+					errCh <- fmt.Errorf("stream %d core mismatch", idx)
+					return
+				}
+				if _, err := fars[idx].Write(payload); err != nil {
+					errCh <- err
+				}
+			}(i, msg)
+			go func(idx int, payload []byte) {
+				defer wg.Done()
+				if _, err := writeAll(fds[idx], payload); err != nil {
+					errCh <- err
+					return
+				}
+				echo := make([]byte, len(payload))
 				if err := readFull(fds[idx], echo); err != nil {
 					errCh <- err
 					return
 				}
-				if !bytes.Equal(echo, msg) {
+				if !bytes.Equal(echo, payload) {
 					errCh <- fmt.Errorf("stream %d fd mismatch", idx)
-					return
 				}
-				if err := <-done; err != nil {
-					errCh <- err
-				}
-			}(i)
+			}(i, msg)
 		}
 		wg.Wait()
 		close(errCh)
@@ -593,16 +617,16 @@ func TestConcurrentStreamsAndSoak(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+		if watcherUsesShared {
 			fdDelta := openDescriptors(t) - baseFDs
-			gDelta := runtime.NumGoroutine() - baseGoroutines
-			t.Logf("120 concurrent streams: fdDelta=%d goroutineDelta=%d", fdDelta, gDelta)
 			if fdDelta > nStreams*2+4 {
 				t.Fatalf("FD delta too high for %d streams: got %d, max %d", nStreams, fdDelta, nStreams*2+4)
 			}
-			if gDelta > nStreams*2+3 {
-				t.Fatalf("goroutine delta too high for %d streams: got %d, max %d", nStreams, gDelta, nStreams*2+3)
-			}
+			awaitTrue(t, "120-stream goroutine delta to settle", func() bool {
+				return runtime.NumGoroutine()-baseGoroutines <= nStreams*2+3
+			})
+			gDelta := runtime.NumGoroutine() - baseGoroutines
+			t.Logf("120 concurrent streams: fdDelta=%d goroutineDelta=%d", fdDelta, gDelta)
 		}
 
 		cleanup()
@@ -738,9 +762,9 @@ func Test64StreamResourceBudget(t *testing.T) {
 	t.Logf("64 idle streams: heapDelta=%.2f KiB (%.3f MiB), fdDelta=%d, goroutineDelta=%d (race=%v)",
 		float64(heapDelta)/1024.0, float64(heapDelta)/(1024.0*1024.0), fdDelta, goroutineDelta, raceEnabled)
 
-	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
+	if watcherUsesShared {
 		if fdDelta > 132 {
-			t.Fatalf("64-stream FD delta = %d, want <= 132 (expected 130 Linux / 129 Darwin)", fdDelta)
+			t.Fatalf("64-stream FD delta = %d, want <= 132 (expected 130 Linux/Android / 129 Darwin/iOS)", fdDelta)
 		}
 		if goroutineDelta > 131 {
 			t.Fatalf("64-stream goroutine delta = %d, want <= 131 (expected 129)", goroutineDelta)
