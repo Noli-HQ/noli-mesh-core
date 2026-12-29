@@ -72,6 +72,31 @@ type writeFailConn struct {
 
 func (c *writeFailConn) Write([]byte) (int, error) { return 0, c.writeErr }
 
+type halfCloseEOFConn struct {
+	net.Conn
+	closeWriteCalls atomic.Int32
+}
+
+func (c *halfCloseEOFConn) CloseWrite() error {
+	c.closeWriteCalls.Add(1)
+	return nil
+}
+
+func (c *halfCloseEOFConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if err != nil {
+		// Simulate remote EOF arriving cleanly right as local Close() runs.
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+type failingReader struct {
+	err error
+}
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
 type blockingWriter struct {
 	entered chan struct{}
 	once    sync.Once
@@ -225,6 +250,24 @@ func TestSSHStdioNonHalfCloseFallbackAndWriteError(t *testing.T) {
 		out := &flushSpyWriter{failErr: wantErr}
 		if err := bridgeStdio(context.Background(), stdinR, out, c1); !errors.Is(err, wantErr) {
 			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+	})
+
+	t.Run("stdin_read_error_on_halfclose_conn_is_returned", func(t *testing.T) {
+		c1, c2 := net.Pipe()
+		defer c1.Close()
+		defer c2.Close()
+		go func() { _, _ = io.Copy(io.Discard, c2) }()
+
+		wrapped := &halfCloseEOFConn{Conn: c1}
+		wantErr := errors.New("stdin read failure")
+		var out flushSpyWriter
+		err := bridgeStdio(context.Background(), failingReader{err: wantErr}, &out, wrapped)
+		if !errors.Is(err, wantErr) {
+			t.Fatalf("got %v, want %v", err, wantErr)
+		}
+		if got := wrapped.closeWriteCalls.Load(); got != 0 {
+			t.Fatalf("CloseWrite called %d times on stdin error, want 0", got)
 		}
 	})
 }

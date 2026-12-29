@@ -117,14 +117,21 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		return nil
 	}
 	var localClosed atomic.Bool
+	var remoteClosed atomic.Bool
+	stdinErr := make(chan error, 1)
 	go func() {
 		_, err := copyPooled(stream, stdin)
-		if !closeWrite(stream) {
-			// Only classify a local close as clean on real stdin EOF so transport
-			// write failures on non-half-close pipes are not silently masked.
-			if err == nil {
-				localClosed.Store(true)
+		if err != nil {
+			if !remoteClosed.Load() && !localClosed.Load() {
+				// Record the stdin/write error before closing stream so a
+				// concurrent remote EOF cannot mask a real stdin failure.
+				stdinErr <- err
+				_ = stream.Close()
 			}
+			return
+		}
+		if !closeWrite(stream) {
+			localClosed.Store(true)
 			_ = stream.Close()
 		}
 	}()
@@ -160,6 +167,9 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 				break
 			}
 		}
+		if readErr == nil && writeErr == nil {
+			remoteClosed.Store(true)
+		}
 		_ = stream.Close()
 		if writeErr != nil {
 			readDone <- writeErr
@@ -174,7 +184,15 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 
 	select {
 	case err := <-readDone:
-		return err
+		if err != nil {
+			return err
+		}
+		select {
+		case serr := <-stdinErr:
+			return serr
+		default:
+			return nil
+		}
 	case <-ctx.Done():
 		localClosed.Store(true)
 		_ = stream.Close()

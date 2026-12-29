@@ -191,6 +191,7 @@ func TestRequestWithUnwrapAndHeaderBounds(t *testing.T) {
 	})
 
 	t.Run("bare_lf_header_smuggling_rejected", func(t *testing.T) {
+		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -205,14 +206,7 @@ func TestRequestWithUnwrapAndHeaderBounds(t *testing.T) {
 		if _, _, err := requestWith(client, "CONNECT", "/v1/rpc", nil, ""); err == nil {
 			t.Fatal("accepted bare LF inside response headers")
 		}
-		bufp := meshLinePool.Get().(*[]byte)
-		backing := (*bufp)[:cap(*bufp)]
-		for i, b := range backing {
-			if b != 0 {
-				t.Fatalf("meshLinePool byte %d not cleared after bare LF rejection: %#x", i, b)
-			}
-		}
-		meshLinePool.Put(bufp)
+		assertCapturedPoolBuffersZeroed(t, "meshLinePool after bare LF rejection", usedLineBufs())
 	})
 
 	t.Run("post_pair_piggybacked_json_line_preserved", func(t *testing.T) {
@@ -392,6 +386,7 @@ func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 				_, _ = server.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
 			}()
 
+			usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
 			resp, _, err := request(counted, "POST", "/v1/context", body)
 			client.Close()
 			if err != nil || resp.StatusCode != 200 {
@@ -404,18 +399,12 @@ func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 				t.Fatalf("server received mismatched body len=%d want=%d", len(got), len(body))
 			}
 
-			bufp := meshRequestPool.Get().(*[]byte)
-			backing := (*bufp)[:cap(*bufp)]
-			for i, b := range backing {
-				if b != 0 {
-					t.Fatalf("meshRequestPool byte %d not cleared after write: %#x", i, b)
-				}
-			}
-			meshRequestPool.Put(bufp)
+			assertCapturedPoolBuffersZeroed(t, "meshRequestPool after write", usedReqBufs())
 		}
 	})
 
 	t.Run("request_pool_cleared_on_write_error", func(t *testing.T) {
+		usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -423,14 +412,7 @@ func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 		if _, _, err := request(failing, "POST", "/v1/context", []byte(`{"op":"check","reference_id":"secret-err"}`)); err == nil {
 			t.Fatal("expected write error")
 		}
-		bufp := meshRequestPool.Get().(*[]byte)
-		backing := (*bufp)[:cap(*bufp)]
-		for i, b := range backing {
-			if b != 0 {
-				t.Fatalf("meshRequestPool byte %d not cleared after write error: %#x", i, b)
-			}
-		}
-		meshRequestPool.Put(bufp)
+		assertCapturedPoolBuffersZeroed(t, "meshRequestPool after write error", usedReqBufs())
 	})
 
 	t.Run("single_tls13_record_for_small_context_post", func(t *testing.T) {
@@ -516,7 +498,49 @@ func (c *bypassTrapConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(onlyWriter{c.Conn}, r)
 }
 
+func capturePoolBuffers(t *testing.T, pool *sync.Pool) func() []*[]byte {
+	t.Helper()
+	origNew := pool.New
+	var (
+		mu   sync.Mutex
+		used []*[]byte
+	)
+	*pool = sync.Pool{
+		New: func() any {
+			bp := origNew().(*[]byte)
+			mu.Lock()
+			used = append(used, bp)
+			mu.Unlock()
+			return bp
+		},
+	}
+	t.Cleanup(func() {
+		*pool = sync.Pool{New: origNew}
+	})
+	return func() []*[]byte {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]*[]byte(nil), used...)
+	}
+}
+
+func assertCapturedPoolBuffersZeroed(t *testing.T, label string, bufs []*[]byte) {
+	t.Helper()
+	if len(bufs) == 0 {
+		t.Fatalf("%s: expected at least 1 pooled buffer allocation, got 0", label)
+	}
+	for idx, bufp := range bufs {
+		backing := (*bufp)[:cap(*bufp)]
+		for i, b := range backing {
+			if b != 0 {
+				t.Fatalf("%s: buffer %d byte %d not cleared: %#x", label, idx, i, b)
+			}
+		}
+	}
+}
+
 func TestBridgePooled128KiBExecutesAndClears(t *testing.T) {
+	usedBridgeBufs := capturePoolBuffers(t, &bridgeBufPool)
 	a1, a2 := net.Pipe()
 	b1, b2 := net.Pipe()
 	defer a1.Close()
@@ -554,13 +578,7 @@ func TestBridgePooled128KiBExecutesAndClears(t *testing.T) {
 	if got := leftTrap.maxReadBuf.Load(); got != bridgeBufferSize {
 		t.Fatalf("bridge() read buffer size=%d, want %d", got, bridgeBufferSize)
 	}
-	bufp := bridgeBufPool.Get().(*[]byte)
-	for i, b := range *bufp {
-		if b != 0 {
-			t.Fatalf("bridgeBufPool byte %d not cleared after bridge return: %#x", i, b)
-		}
-	}
-	bridgeBufPool.Put(bufp)
+	assertCapturedPoolBuffersZeroed(t, "bridgeBufPool after bridge return", usedBridgeBufs())
 }
 
 // onlyConn wraps a net.Conn without implementing WriterTo/ReaderFrom (like
