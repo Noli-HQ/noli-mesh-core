@@ -50,13 +50,15 @@ WINDOWS_MINIMUM = {"windows-amd64": "10.0", "windows-arm64": "10.0"}
 PE_MACHINE = {"amd64": 0x8664, "arm64": 0xAA64}
 TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z')
 NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|authors)([._-].*)?$", re.I)
+# desktop_ipc 8 adds opt-in status_stream (NDJSON snapshot + incremental deltas)
+# and dial's optional lane hint ("control" | "bulk").
 # desktop_ipc 7 adds forward_open, forward_close, forward_list and the ssh-stdio subcommand.
 # desktop_ipc 6 adds share_dial, share_api and tailnet.
 # desktop_ipc 5 adds friends_on and friends_off.
 # desktop_ipc 4 and state 2 (0.2.0): the status_wait and set_role ops, dial's
 # forwarded field (rc.8) and the control_no_ssh controller role, which an older
 # core cannot read from state.
-CONTRACTS = {"desktop_ipc": 7, "mesh_wire": 1, "state": 2, "mobile_c_abi": None}
+CONTRACTS = {"desktop_ipc": 8, "mesh_wire": 1, "state": 2, "mobile_c_abi": None}
 
 
 class ReleaseError(Exception):

@@ -133,12 +133,20 @@ func (h *Node) Revoke(id string) error                   { return h.revoke(id) }
 func (h *Node) Forget(id string) error                   { return h.forget(id) }
 func (h *Node) Dial(instanceID string) (net.Conn, error) { return h.dialTunnel(instanceID) }
 
+// DialBulk opens a paired RPC tunnel on an isolated HTTP/1.1 connection off the
+// persistent control mux lane, for large or long-lived transfers that must not
+// share a TCP connection with interactive RPCs.
+func (h *Node) DialBulk(instanceID string) (net.Conn, error) {
+	return h.dialTunnelHTTP(instanceID, "/v1/rpc", false)
+}
+
 // DialForwarded is Dial for a tunnel the caller bridges to something other
 // than itself, such as a loopback port any local program can open. The server
 // learns it in the ingress preface (`"forwarded": true`), so it can refuse to
-// grant anything on this device's identity alone over that tunnel.
+// grant anything on this device's identity alone over that tunnel. Forwarded
+// streams always use an isolated HTTP/1.1 connection off the control mux lane.
 func (h *Node) DialForwarded(instanceID string) (net.Conn, error) {
-	return h.dialTunnelPath(instanceID, "/v1/rpc", true)
+	return h.dialTunnelHTTP(instanceID, "/v1/rpc", true)
 }
 
 // WaitServer returns nil once the paired server's tailnet node is in this
@@ -179,7 +187,8 @@ func (h *Node) Suspend(ctx context.Context) error { return h.suspend(ctx) }
 
 // Resume is for an app returning to the foreground: an enabled node that
 // Suspend stopped starts again from the same state without interactive
-// sign-in, re-reads its IPN state, and every new stream re-verifies the
+// sign-in, re-reads its IPN state, and carries over no prior mux sessions, so
+// the first new control session and every isolated stream re-verify the
 // server's pinned key. A node left running is asked to re-read the network.
 func (h *Node) Resume() error { return h.resume() }
 

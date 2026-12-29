@@ -34,6 +34,12 @@ func TestPiggybackedBannerAcrossDialPaths(t *testing.T) {
 			dial:     func(a *testNode, id string) (net.Conn, error) { return a.Node.Dial(id) },
 		},
 		{
+			name:     "DialBulk",
+			wantPath: "/v1/rpc",
+			wantFwd:  false,
+			dial:     func(a *testNode, id string) (net.Conn, error) { return a.Node.DialBulk(id) },
+		},
+		{
 			name:     "DialForwarded",
 			wantPath: "/v1/rpc",
 			wantFwd:  true,
@@ -97,7 +103,11 @@ func TestPiggybackedBannerAcrossDialPaths(t *testing.T) {
 				}
 				defer raw.Close()
 				srvRun := &networkRun{identity: srvCert}
-				tlsConn := tls.Server(raw, srvRun.serverTLS())
+				// This mock handler speaks raw HTTP/1.1 CONNECT only (legacy peer),
+				// so advertise http/1.1 ALPN rather than noli-mux/1.
+				tlsCfg := srvRun.serverTLS()
+				tlsCfg.NextProtos = []string{"http/1.1"}
+				tlsConn := tls.Server(raw, tlsCfg)
 				if err := tlsConn.Handshake(); err != nil {
 					return
 				}

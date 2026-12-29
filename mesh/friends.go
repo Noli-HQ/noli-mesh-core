@@ -145,6 +145,7 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.run = nil
 		h.replacing = true
 		h.state = "starting"
+		r.closeAllMux(true)
 	}
 	if rename || on || restart {
 		h.mu.Unlock()

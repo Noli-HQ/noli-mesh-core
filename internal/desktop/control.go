@@ -46,6 +46,10 @@ type controlRequest struct {
 	// tunnel to something other than itself, such as a loopback port. The
 	// server is told, so it can refuse to grant anything on identity alone.
 	Forwarded *bool `json:"forwarded,omitempty"`
+	// Lane is dial's optional lane hint ("control" or "bulk") and refused on
+	// any other op. Omitted defaults to "control" when forwarded is false and
+	// "bulk" when forwarded is true. forwarded:true with lane:"control" is refused.
+	Lane *string `json:"lane,omitempty"`
 }
 
 // dialReply is dial's value: whether the tunnel was marked forwarded, so a
@@ -73,6 +77,7 @@ type controlNode interface {
 	DialShare(instanceID string) (net.Conn, error)
 	DialSSH(instanceID string) (net.Conn, error)
 	DialForwarded(instanceID string) (net.Conn, error)
+	DialBulk(instanceID string) (net.Conn, error)
 	Dial(instanceID string) (net.Conn, error)
 }
 
@@ -147,7 +152,19 @@ func validControlRequest(req controlRequest) bool {
 	if req.Forwarded != nil && req.Op != "dial" {
 		return false
 	}
+	if req.Lane != nil {
+		if req.Op != "dial" || (*req.Lane != "control" && *req.Lane != "bulk") {
+			return false
+		}
+		if *req.Lane == "control" && req.Forwarded != nil && *req.Forwarded {
+			return false
+		}
+	}
 	switch req.Op {
+	case "status_stream":
+		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
 	case "forward_open", "forward_close":
 		if !isCanonicalInstanceID(req.InstanceID) || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
 			return false
@@ -201,6 +218,7 @@ func serveControl(h controlNode, listener net.Listener) error {
 	shares := make(chan struct{}, 256)
 	contexts := make(chan struct{}, maxControlContexts)
 	waits := make(chan struct{}, maxControlWaits)
+	statusStreams := make(chan struct{}, maxControlStatusStreams)
 	forwards := newForwardManager(h, tunnels)
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	watchDone := make(chan struct{})
@@ -220,7 +238,7 @@ func serveControl(h controlNode, listener net.Listener) error {
 		}
 		select {
 		case requests <- struct{}{}:
-			go controlConn(h, conn, requests, tunnels, contexts, waits, shares, forwards)
+			go controlConn(h, conn, requests, tunnels, contexts, waits, statusStreams, shares, forwards)
 		default:
 			conn.Close()
 		}
@@ -280,8 +298,8 @@ func (w *limitedBuffer) Write(p []byte) (int, error) {
 	return w.buf.Write(p)
 }
 
-func controlReply(conn net.Conn, value any, err error) error {
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+func encodeControlFrame(buf *bytes.Buffer, value any, err error) bool {
+	buf.Reset()
 	var response any
 	if err == nil {
 		response = controlOKReply{OK: true, Value: value}
@@ -290,26 +308,33 @@ func controlReply(conn net.Conn, value any, err error) error {
 		// provider, JSON parser, peer, path, or certificate contents here.
 		response = controlErrReply{OK: false, Error: err.Error()}
 	}
+	w := limitedBuffer{buf: buf, limit: maxControlLine}
+	encErr := json.NewEncoder(&w).Encode(response)
+	return encErr != nil || w.overflow || buf.Len() > maxControlLine
+}
+
+func controlReply(conn net.Conn, value any, err error) error {
+	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	buf := controlReplyPool.Get().(*bytes.Buffer)
 	buf.Reset()
 	defer func() {
-		clear(buf.Bytes())
 		buf.Reset()
+		raw := buf.Bytes()
+		clear(raw[:cap(raw)])
 		if buf.Cap() <= controlReplyMaxPoolCap {
 			controlReplyPool.Put(buf)
 		}
 	}()
-	w := limitedBuffer{buf: buf, limit: maxControlLine}
-	encErr := json.NewEncoder(&w).Encode(response)
+	overflow := encodeControlFrame(buf, value, err)
 	out := buf.Bytes()
-	if encErr != nil || w.overflow || len(out) > maxControlLine {
+	if overflow {
 		out = controlReplySizeExceeded
 	}
 	_, writeErr := conn.Write(out)
 	return writeErr
 }
 
-func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, waits, shares chan struct{}, forwards *forwardManager) {
+func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, waits, statusStreams, shares chan struct{}, forwards *forwardManager) {
 	defer func() {
 		if requests != nil {
 			<-requests
@@ -335,8 +360,15 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 		eofErr = decoder.Decode(new(any))
 	}
 	valid := decodeErr == nil && eofErr == io.EOF && validControlRequest(req)
-	if valid && isForwardOp(req.Op) {
-		valid = validForwardRequestJSON(line, req.Op)
+	if valid {
+		switch {
+		case isForwardOp(req.Op):
+			valid = validForwardRequestJSON(line, req.Op)
+		case req.Op == "status_stream":
+			valid = validStatusStreamRequestJSON(line)
+		case req.Op == "dial":
+			valid = validDialRequestJSON(line)
+		}
 	}
 	clear(line)
 	if cap(line) <= controlLineMaxPoolCap {
@@ -369,6 +401,20 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 			// The client closed its connection; nobody reads a reply.
 			return
 		}
+	case "status_stream":
+		select {
+		case statusStreams <- struct{}{}:
+			defer func() { <-statusStreams }()
+		default:
+			controlReply(conn, nil, errors.New("active status stream limit reached"))
+			return
+		}
+		// Persistent status streams hold only their own bounded permit pool and
+		// release requests immediately, so they never starve control ops or status_wait.
+		<-requests
+		requests = nil
+		statusStream(h, conn, reader)
+		return
 	case "friends_on", "friends_off":
 		err = h.SetFriends(req.Op == "friends_on", req.PublicName)
 		if err == nil {
@@ -452,6 +498,8 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 			forwarded := req.Forwarded != nil && *req.Forwarded
 			if forwarded {
 				tunnel, err = h.DialForwarded(req.InstanceID)
+			} else if req.Lane != nil && *req.Lane == "bulk" {
+				tunnel, err = h.DialBulk(req.InstanceID)
 			} else {
 				tunnel, err = h.Dial(req.InstanceID)
 			}

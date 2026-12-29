@@ -230,6 +230,11 @@ func (f *fakeControlNode) DialForwarded(instanceID string) (net.Conn, error) {
 	return nil, errors.New("no forward dial hook")
 }
 
+func (f *fakeControlNode) DialBulk(string) (net.Conn, error) {
+	f.dialCalled.Add(1)
+	return nil, errors.New("DialBulk must never be called by loopback forwarder")
+}
+
 func (f *fakeControlNode) Dial(string) (net.Conn, error) {
 	f.dialCalled.Add(1)
 	return nil, errors.New("Dial must never be called by loopback forwarder")
