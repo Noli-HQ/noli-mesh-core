@@ -165,7 +165,10 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 			}
 			config := r.clientTLS(nil)
 			config.VerifyConnection = func(state tls.ConnectionState) error {
-				if len(state.PeerCertificates) != 1 || fingerprint(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != instanceID {
+				if err := verifyConnectionState(state, nil); err != nil {
+					return err
+				}
+				if fingerprint(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != instanceID {
 					return errors.New("context peer identity mismatch")
 				}
 				return nil
@@ -194,9 +197,6 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 	defer h.untrack(conn)
 	deadline, _ := ctx.Deadline()
 	conn.SetDeadline(deadline)
-	if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) != instanceID {
-		return nil, errors.New("context peer identity mismatch")
-	}
 	response, _, err := request(conn, "POST", "/v1/context", payload)
 	if err != nil || response.StatusCode != http.StatusOK {
 		return nil, errors.New("context request denied or peer unavailable")

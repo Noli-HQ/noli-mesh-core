@@ -496,3 +496,40 @@ func TestKeyFileBeingPublishedIsNotStale(t *testing.T) {
 	claim.Close()
 	listen(t, path)
 }
+
+// dialControl verifies the key file is private to the current user (rejecting
+// UNC/traversal paths and non-private key files) and verifies the pipe owner.
+func TestDialControlVerifiesPrivateKeyFileAndOwner(t *testing.T) {
+	path := endpoint(t)
+	listener := listen(t, path)
+	accepted := acceptOne(listener)
+	conn, err := dialControl(context.Background(), path)
+	if err != nil {
+		t.Fatalf("dialControl on private control endpoint failed: %v", err)
+	}
+	defer conn.Close()
+	server := received(t, accepted)
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(server, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("server read %q, %v", buf, err)
+	}
+
+	// Reject UNC / mixed-separator / traversal paths before touching the filesystem.
+	for _, bad := range []string{`\\server\share\control.sock`, `\/server/share/control.sock`, filepath.Dir(path) + `\..\run\control.sock`} {
+		if _, err := dialControl(context.Background(), bad); err == nil {
+			t.Fatalf("dialControl accepted unsafe path %q", bad)
+		}
+	}
+
+	// Reject a key file with a non-private (inherited parent) DACL.
+	nonPrivate := filepath.Join(t.TempDir(), "non-private.sock")
+	if err := os.WriteFile(nonPrivate, []byte(readKey(t, path)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dialControl(context.Background(), nonPrivate); !errors.Is(err, winsec.ErrNotPrivate) {
+		t.Fatalf("dialControl on non-private key file: %v, want ErrNotPrivate", err)
+	}
+}

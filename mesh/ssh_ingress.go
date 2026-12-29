@@ -94,5 +94,5 @@ func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request
 	if _, err := rw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n"); err != nil || rw.Flush() != nil {
 		return
 	}
-	h.host.ServeSSH(r.ctx, &bufferedConn{Conn: conn, reader: rw.Reader}, r.identity.PrivateKey)
+	h.host.ServeSSH(r.ctx, unwrapBufferedConn(conn, rw.Reader), r.identity.PrivateKey)
 }

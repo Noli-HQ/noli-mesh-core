@@ -89,7 +89,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	bridge(&bufferedConn{Conn: conn, reader: rw.Reader}, local)
+	bridge(unwrapBufferedConn(conn, rw.Reader), local)
 }
 
 // DialShare checks current Tailscale membership independently of discovery.
@@ -136,10 +136,10 @@ func (h *Node) DialShare(id string) (net.Conn, error) {
 			return nil, err
 		}
 		if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) == id {
-			response, reader, err := request(conn, "CONNECT", "/v1/share", nil)
+			response, stream, err := request(conn, "CONNECT", "/v1/share", nil)
 			if err == nil && response.StatusCode == http.StatusOK && ctx.Err() == nil {
 				conn.SetDeadline(time.Time{})
-				return &tunnelConn{Conn: &bufferedConn{Conn: conn, reader: reader}, Node: h, raw: conn, id: id}, nil
+				return &tunnelConn{Conn: stream, Node: h, raw: conn, id: id}, nil
 			}
 		}
 		conn.Close()

@@ -211,7 +211,7 @@ Assets: `manifest.json`, plus each pair below:
 - `manifest-ios.json`, `noli-mesh-ios.tar.gz`
 - `manifest-android.json`, `noli-mesh-android.tar.gz`
 
-`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 6`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; 0.2.0 and 0.2.1 published `desktop_ipc: 4`, 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged.
+`manifest.json` has exactly `schema_version: 1`, `version`, `tag`, `source_commit`, `contracts` (`desktop_ipc: 7`, `mesh_wire: 1`, `state: 2`, `mobile_c_abi: 2`; earlier releases published `desktop_ipc: 6` for share_dial/tailnet, `desktop_ipc: 5` for friends, 0.2.0 and 0.2.1 published `desktop_ipc: 4`, 0.2.0-rc.9 and earlier published `mobile_c_abi: 1`, 0.2.0-rc.2 to rc.7 `desktop_ipc: 3`, 0.2.0-rc.1 `desktop_ipc: 2`, 0.1.0 `desktop_ipc: 1`, `state: 1`) and `artifacts` containing every target's manifest. The manifest schema and asset names are unchanged. `desktop_ipc: 7` adds backward-compatible loopback port-forwarding control operations (`forward_open`, `forward_close`, `forward_list` — binding `127.0.0.1:0` and dialing exclusively via `DialForwarded`) and the `noli-mesh ssh-stdio --control SOCKET INSTANCE_ID` subcommand (connecting directly to the running helper's verified control endpoint without opening `state-dir`).
 
 ### Desktop helpers
 

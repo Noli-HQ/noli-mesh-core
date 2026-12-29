@@ -54,6 +54,85 @@ type dialReply struct {
 	Forwarded bool `json:"forwarded"`
 }
 
+type controlNode interface {
+	Status() mesh.Status
+	WaitStatus(ctx context.Context, after uint64) (mesh.Status, uint64, error)
+	SetFriends(enabled bool, publicName *string) error
+	Enable(interactive bool) error
+	Disconnect() error
+	Logout() error
+	Discover() error
+	StartPair(peerID string) (mesh.Pairing, error)
+	DecidePair(requestID, decision string) error
+	ApprovePair(requestID, role string) error
+	SetRole(id, role string) error
+	Revoke(id string) error
+	Forget(id string) error
+	SSHInfo(instanceID string) (mesh.SSHInfo, error)
+	ContextRequest(ctx context.Context, instanceID string, payload json.RawMessage) (json.RawMessage, error)
+	DialShare(instanceID string) (net.Conn, error)
+	DialSSH(instanceID string) (net.Conn, error)
+	DialForwarded(instanceID string) (net.Conn, error)
+	Dial(instanceID string) (net.Conn, error)
+}
+
+var _ controlNode = (*mesh.Node)(nil)
+
+func isForwardOp(op string) bool {
+	return op == "forward_open" || op == "forward_close" || op == "forward_list"
+}
+
+// validForwardRequestJSON enforces exact JSON keys (no duplicates, case
+// variants, null or empty unexpected fields) for forward_* operations.
+func validForwardRequestJSON(line []byte, op string) bool {
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	start, err := decoder.Token()
+	if err != nil || start != json.Delim('{') {
+		return false
+	}
+	seen := make(map[string]bool, 2)
+	for decoder.More() {
+		tok, err := decoder.Token()
+		key, ok := tok.(string)
+		if err != nil || !ok || seen[key] {
+			return false
+		}
+		seen[key] = true
+		var raw json.RawMessage
+		if decoder.Decode(&raw) != nil {
+			return false
+		}
+		switch key {
+		case "op":
+			var got string
+			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &got) != nil || got != op {
+				return false
+			}
+		case "instance_id":
+			if op != "forward_open" && op != "forward_close" {
+				return false
+			}
+			var id string
+			if len(raw) == 0 || raw[0] != '"' || json.Unmarshal(raw, &id) != nil || !isCanonicalInstanceID(id) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	end, err := decoder.Token()
+	if err != nil || end != json.Delim('}') || decoder.Decode(new(any)) != io.EOF {
+		return false
+	}
+	if !seen["op"] {
+		return false
+	}
+	if op == "forward_open" || op == "forward_close" {
+		return seen["instance_id"]
+	}
+	return true
+}
+
 // validControlRequest refuses fields that belong to another op.
 func validControlRequest(req controlRequest) bool {
 	if req.PublicName != nil && req.Op != "friends_on" && req.Op != "friends_off" {
@@ -68,6 +147,16 @@ func validControlRequest(req controlRequest) bool {
 	if req.Forwarded != nil && req.Op != "dial" {
 		return false
 	}
+	switch req.Op {
+	case "forward_open", "forward_close":
+		if !isCanonicalInstanceID(req.InstanceID) || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "forward_list":
+		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	}
 	return req.TimeoutMS == nil || *req.TimeoutMS >= 0
 }
 
@@ -80,7 +169,7 @@ type statusWaitReply struct {
 
 // statusWait waits for a status that differs from snapshot req.AfterSeq. The
 // client closing its connection cancels the wait with context.Canceled.
-func statusWait(h *mesh.Node, reader *bufio.Reader, req controlRequest) (statusWaitReply, error) {
+func statusWait(h controlNode, reader *bufio.Reader, req controlRequest) (statusWaitReply, error) {
 	var after uint64
 	if req.AfterSeq != nil {
 		after = *req.AfterSeq
@@ -103,11 +192,27 @@ func statusWait(h *mesh.Node, reader *bufio.Reader, req controlRequest) (statusW
 }
 
 func ServeControl(h *mesh.Node, listener net.Listener) error {
+	return serveControl(h, listener)
+}
+
+func serveControl(h controlNode, listener net.Listener) error {
 	requests := make(chan struct{}, maxControlRequests)
 	tunnels := make(chan struct{}, maxControlTunnels)
 	shares := make(chan struct{}, 256)
 	contexts := make(chan struct{}, maxControlContexts)
 	waits := make(chan struct{}, maxControlWaits)
+	forwards := newForwardManager(h, tunnels)
+	watchCtx, cancelWatch := context.WithCancel(context.Background())
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		forwards.watchStatus(watchCtx)
+	}()
+	defer func() {
+		cancelWatch()
+		forwards.closePermanent()
+		<-watchDone
+	}()
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -115,7 +220,7 @@ func ServeControl(h *mesh.Node, listener net.Listener) error {
 		}
 		select {
 		case requests <- struct{}{}:
-			go controlConn(h, conn, requests, tunnels, contexts, waits, shares)
+			go controlConn(h, conn, requests, tunnels, contexts, waits, shares, forwards)
 		default:
 			conn.Close()
 		}
@@ -204,7 +309,7 @@ func controlReply(conn net.Conn, value any, err error) error {
 	return writeErr
 }
 
-func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits, shares chan struct{}) {
+func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, waits, shares chan struct{}, forwards *forwardManager) {
 	defer func() {
 		if requests != nil {
 			<-requests
@@ -229,12 +334,16 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 	if decodeErr == nil {
 		eofErr = decoder.Decode(new(any))
 	}
+	valid := decodeErr == nil && eofErr == io.EOF && validControlRequest(req)
+	if valid && isForwardOp(req.Op) {
+		valid = validForwardRequestJSON(line, req.Op)
+	}
 	clear(line)
 	if cap(line) <= controlLineMaxPoolCap {
 		*bufp = line[:0]
 		controlLinePool.Put(bufp)
 	}
-	if decodeErr != nil || eofErr != io.EOF || !validControlRequest(req) {
+	if !valid {
 		controlReply(conn, nil, errors.New("invalid control request"))
 		return
 	}
@@ -271,9 +380,9 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 			value = h.Status()
 		}
 	case "disconnect":
-		err = h.Disconnect()
+		err = forwards.runDestructive("", true, h.Disconnect)
 	case "logout":
-		err = h.Logout()
+		err = forwards.runDestructive("", true, h.Logout)
 	case "discover":
 		err = h.Discover()
 		if err == nil {
@@ -296,7 +405,13 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 	case "revoke":
 		err = h.Revoke(req.ControllerID)
 	case "forget":
-		err = h.Forget(req.InstanceID)
+		err = forwards.runDestructive(req.InstanceID, false, func() error { return h.Forget(req.InstanceID) })
+	case "forward_open":
+		value, err = forwards.open(req.InstanceID)
+	case "forward_close":
+		forwards.closeInstance(req.InstanceID)
+	case "forward_list":
+		value = forwards.list()
 	case "ssh_info":
 		value, err = h.SSHInfo(req.InstanceID)
 	case "context_request":
@@ -357,7 +472,7 @@ func controlConn(h *mesh.Node, conn net.Conn, requests, tunnels, contexts, waits
 		requests = nil
 		// SSH stdin EOF is a framed channel message, not transport EOF. A raw
 		// control/tunnel EOF is a disconnect and actively tears down sessions.
-		bridge(&bufferedConn{Conn: conn, reader: reader}, tunnel)
+		bridge(unwrapBufferedConn(conn, reader), tunnel)
 		return
 	default:
 		err = errors.New("unknown control operation")

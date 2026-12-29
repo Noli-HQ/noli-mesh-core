@@ -96,7 +96,7 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 		return
 	}
 	conn.SetDeadline(time.Time{})
-	bridge(&bufferedConn{Conn: conn, reader: rw.Reader}, ingress)
+	bridge(unwrapBufferedConn(conn, rw.Reader), ingress)
 }
 
 func (h *Node) dialTunnel(instanceID string) (net.Conn, error) {
@@ -139,7 +139,7 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 	if forwarded && path == "/v1/rpc" {
 		extra = forwardedHeader + ": 1\r\n"
 	}
-	response, reader, err := requestWith(conn, "CONNECT", path, nil, extra)
+	response, stream, err := requestWith(conn, "CONNECT", path, nil, extra)
 	if err == nil && path == "/v1/ssh" && (response.StatusCode == http.StatusNotImplemented || response.StatusCode == sshRoleRefusal) {
 		conn.Close()
 		h.untrack(conn)
@@ -170,7 +170,7 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 	h.outbound[instanceID][conn] = struct{}{}
 	h.mu.unlockQuiet()
 	conn.SetDeadline(time.Time{})
-	return &tunnelConn{Conn: &bufferedConn{Conn: conn, reader: reader}, Node: h, raw: conn, id: instanceID}, nil
+	return &tunnelConn{Conn: stream, Node: h, raw: conn, id: instanceID}, nil
 }
 
 // Each check reads the local peer list with its own short deadline, tied only

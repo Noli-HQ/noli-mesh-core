@@ -12,30 +12,77 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
 
 const (
-	maxWireLine       = 4096
-	maxPooledMeshLine = 64 << 10
+	maxWireLine           = 4096
+	maxPooledMeshLine     = 64 << 10
+	maxMeshResponseHeader = 8192
+	bridgeBufferSize      = 128 << 10
 )
 
-var meshLinePool = sync.Pool{
-	New: func() any {
-		buf := make([]byte, 0, maxWireLine)
-		return &buf
-	},
-}
+var (
+	meshLinePool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, maxWireLine)
+			return &buf
+		},
+	}
+	meshRequestPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, 0, maxWireLine)
+			return &buf
+		},
+	}
+	bridgeBufPool = sync.Pool{
+		New: func() any {
+			buf := make([]byte, bridgeBufferSize)
+			return &buf
+		},
+	}
+)
 
-type bufferedConn struct {
+type prefixConn struct {
 	net.Conn
-	reader *bufio.Reader
+	drained atomic.Bool
+	mu      sync.Mutex
+	prefix  []byte
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if !c.drained.Load() {
+		c.mu.Lock()
+		if len(c.prefix) > 0 {
+			n := copy(p, c.prefix)
+			clear(c.prefix[:n])
+			c.prefix = c.prefix[n:]
+			if len(c.prefix) == 0 {
+				c.prefix = nil
+				c.drained.Store(true)
+			}
+			c.mu.Unlock()
+			return n, nil
+		}
+		c.drained.Store(true)
+		c.mu.Unlock()
+	}
+	return c.Conn.Read(p)
+}
+
+func unwrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
+	if reader == nil || reader.Buffered() == 0 {
+		return conn
+	}
+	prefix := make([]byte, reader.Buffered())
+	_, _ = io.ReadFull(reader, prefix)
+	return &prefixConn{Conn: conn, prefix: prefix}
+}
 
 func cleanName(value string) string {
 	value = strings.Map(func(r rune) rune {
@@ -170,44 +217,91 @@ func (h *Node) dialAddresses(ctx context.Context, r *networkRun, addresses []str
 	return nil, errors.New("Noli peer unavailable or application key changed")
 }
 
-func request(conn net.Conn, method, path string, body []byte) (*http.Response, *bufio.Reader, error) {
+func request(conn net.Conn, method, path string, body []byte) (*http.Response, net.Conn, error) {
 	return requestWith(conn, method, path, body, "")
 }
 
 // requestWith sends extra, a block of complete "Name: value\r\n" header lines.
-func requestWith(conn net.Conn, method, path string, body []byte, extra string) (*http.Response, *bufio.Reader, error) {
-	if _, err := fmt.Fprintf(conn, "%s %s HTTP/1.1\r\nHost: noli.mesh\r\nContent-Length: %d\r\n%sConnection: close\r\n\r\n", method, path, len(body), extra); err != nil {
-		return nil, nil, err
-	}
-	if len(body) != 0 {
-		if _, err := conn.Write(body); err != nil {
-			return nil, nil, err
+// For CONNECT requests it returns the unwrapped post-header stream (either raw
+// conn directly or a prefixConn holding any piggybacked bytes). For non-CONNECT
+// requests callers read from response.Body and the returned net.Conn is nil.
+func requestWith(conn net.Conn, method, path string, body []byte, extra string) (*http.Response, net.Conn, error) {
+	need := len(method) + 1 + len(path) + len(" HTTP/1.1\r\nHost: noli.mesh\r\nContent-Length: ") + 20 + len("\r\n") + len(extra) + len("Connection: close\r\n\r\n") + len(body)
+	var (
+		reqBufP *[]byte
+		reqBuf  []byte
+	)
+	if need <= maxPooledMeshLine {
+		reqBufP = meshRequestPool.Get().(*[]byte)
+		reqBuf = (*reqBufP)[:0]
+		if cap(reqBuf) < need {
+			reqBuf = make([]byte, 0, need)
 		}
+	} else {
+		reqBuf = make([]byte, 0, need)
 	}
-	// Bound the response header separately without consuming tunnel bytes.
+	reqBuf = append(reqBuf, method...)
+	reqBuf = append(reqBuf, ' ')
+	reqBuf = append(reqBuf, path...)
+	reqBuf = append(reqBuf, " HTTP/1.1\r\nHost: noli.mesh\r\nContent-Length: "...)
+	reqBuf = strconv.AppendInt(reqBuf, int64(len(body)), 10)
+	reqBuf = append(reqBuf, "\r\n"...)
+	reqBuf = append(reqBuf, extra...)
+	reqBuf = append(reqBuf, "Connection: close\r\n\r\n"...)
+	reqBuf = append(reqBuf, body...)
+	_, writeErr := conn.Write(reqBuf)
+	clear(reqBuf)
+	if reqBufP != nil && cap(reqBuf) <= maxPooledMeshLine {
+		*reqBufP = reqBuf[:0]
+		meshRequestPool.Put(reqBufP)
+	}
+	if writeErr != nil {
+		return nil, nil, writeErr
+	}
+	// Bound the response header independently without consuming tunnel bytes.
 	reader := bufio.NewReaderSize(conn, 4096)
 	bufp := meshLinePool.Get().(*[]byte)
 	scratch := (*bufp)[:0]
 	defer func() {
+		clear(scratch)
 		if cap(scratch) <= maxPooledMeshLine {
 			*bufp = scratch[:0]
 			meshLinePool.Put(bufp)
 		}
 	}()
-	var header bytes.Buffer
-	for header.Len() <= 8192 {
-		line, err := readLineInto(reader, scratch, 8192-header.Len())
+	headerBuf := make([]byte, 0, maxMeshResponseHeader)
+	defer func() { clear(headerBuf) }()
+	for len(headerBuf) < maxMeshResponseHeader {
+		line, err := readLineInto(reader, scratch, maxMeshResponseHeader-len(headerBuf))
 		if err != nil {
 			return nil, nil, errors.New("invalid mesh response")
 		}
-		header.Write(line)
-		last := bytes.Equal(line, []byte("\r\n"))
+		if len(line) < 2 || line[len(line)-2] != '\r' {
+			clear(line)
+			scratch = line[:0]
+			return nil, nil, errors.New("invalid mesh response")
+		}
+		headerBuf = append(headerBuf, line...)
+		last := len(line) == 2
 		clear(line)
 		scratch = line[:0]
 		if last {
-			stream := bufio.NewReader(io.MultiReader(bytes.NewReader(header.Bytes()), reader))
+			tail := unwrapBufferedConn(conn, reader)
+			hr := bytes.NewReader(headerBuf)
+			if method == "CONNECT" {
+				hdrReader := bufio.NewReader(hr)
+				response, err := http.ReadResponse(hdrReader, &http.Request{Method: method})
+				if err != nil || hr.Len() != 0 || hdrReader.Buffered() != 0 {
+					return nil, nil, errors.New("invalid mesh response")
+				}
+				return response, tail, nil
+			}
+			stream := bufio.NewReader(io.MultiReader(hr, tail))
 			response, err := http.ReadResponse(stream, &http.Request{Method: method})
-			return response, stream, err
+			if err != nil || hr.Len() != 0 {
+				return nil, nil, errors.New("invalid mesh response")
+			}
+			return response, nil, nil
 		}
 	}
 	return nil, nil, errors.New("mesh response header too large")
@@ -589,10 +683,23 @@ func (h *Node) listPairedOnline(r *networkRun, found discoveredPeer) {
 	h.mu.Unlock()
 }
 
+type onlyReader struct{ io.Reader }
+type onlyWriter struct{ io.Writer }
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bufp := bridgeBufPool.Get().(*[]byte)
+	buf := *bufp
+	defer func() {
+		clear(buf)
+		bridgeBufPool.Put(bufp)
+	}()
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, buf)
+}
+
 func bridge(left net.Conn, right net.Conn) {
 	done := make(chan struct{}, 1)
-	go func() { io.Copy(left, right); left.Close(); right.Close(); done <- struct{}{} }()
-	io.Copy(right, left)
+	go func() { copyPooled(left, right); left.Close(); right.Close(); done <- struct{}{} }()
+	copyPooled(right, left)
 	left.Close()
 	right.Close()
 	<-done

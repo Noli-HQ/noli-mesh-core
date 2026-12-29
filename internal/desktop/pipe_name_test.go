@@ -43,3 +43,38 @@ func TestPipeKeysAreThirtyTwoLowercaseHexDigits(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateWindowsControlPath(t *testing.T) {
+	valid := []string{
+		`C:\Users\noli\AppData\Local\Noli\control.sock`,
+		`c:/Users/noli/AppData/Local/Noli/control.sock`,
+		`D:\run\noli.sock`,
+	}
+	for _, p := range valid {
+		if err := validateWindowsControlPath(p); err != nil {
+			t.Fatalf("validateWindowsControlPath(%q) failed: %v", p, err)
+		}
+	}
+	invalid := []string{
+		"",
+		`relative\control.sock`,
+		`C:relative\control.sock`,
+		`\drive-relative\control.sock`,
+		`/drive-relative/control.sock`,
+		`\\server\share\control.sock`,
+		`//server/share/control.sock`,
+		`\/server/share/control.sock`,
+		`/\server\share\control.sock`,
+		`\\.\pipe\noli-test`,
+		`\\?\C:\Users\noli\control.sock`,
+		`C:\Users\..\noli\control.sock`,
+		`C:/Users/../noli/control.sock`,
+		`C:\Users\noli\`,
+		`C:/Users/noli/`,
+	}
+	for _, p := range invalid {
+		if err := validateWindowsControlPath(p); err == nil {
+			t.Fatalf("validateWindowsControlPath(%q) unexpectedly succeeded", p)
+		}
+	}
+}

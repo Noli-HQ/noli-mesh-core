@@ -103,12 +103,12 @@ func validCertificate(cert *x509.Certificate) error {
 	return nil
 }
 
-func verifyCertificate(raw [][]byte, pin []byte) error {
-	if len(raw) != 1 {
+func verifyConnectionState(state tls.ConnectionState, pin []byte) error {
+	if len(state.PeerCertificates) != 1 {
 		return errors.New("one application certificate required")
 	}
-	cert, err := x509.ParseCertificate(raw[0])
-	if err != nil {
+	cert := state.PeerCertificates[0]
+	if cert == nil {
 		return errors.New("invalid application certificate")
 	}
 	if err := validCertificate(cert); err != nil {
@@ -125,7 +125,7 @@ func (r *networkRun) serverTLS() *tls.Config {
 		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13,
 		Certificates: []tls.Certificate{r.identity}, ClientAuth: tls.RequireAnyClientCert,
 		NextProtos: []string{"http/1.1"}, SessionTicketsDisabled: true,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error { return verifyCertificate(raw, nil) },
+		VerifyConnection: func(state tls.ConnectionState) error { return verifyConnectionState(state, nil) },
 	}
 }
 
@@ -135,7 +135,7 @@ func (r *networkRun) clientTLS(pin []byte) *tls.Config {
 		Certificates: []tls.Certificate{r.identity}, NextProtos: []string{"http/1.1"},
 		// Application SPKI pins replace public CA/DNS trust. Initial pairing is
 		// provisional until both humans confirm a channel-bound compare code.
-		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error { return verifyCertificate(raw, pin) },
+		InsecureSkipVerify: true,
+		VerifyConnection:   func(state tls.ConnectionState) error { return verifyConnectionState(state, pin) },
 	}
 }
