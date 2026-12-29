@@ -29,25 +29,32 @@ const (
 	bridgeBufferSize      = 128 << 10
 )
 
+type bufPool struct {
+	p atomic.Pointer[sync.Pool]
+}
+
+func newBufPool(newFn func() any) *bufPool {
+	bp := new(bufPool)
+	bp.p.Store(&sync.Pool{New: newFn})
+	return bp
+}
+
+func (b *bufPool) Get() any  { return b.p.Load().Get() }
+func (b *bufPool) Put(x any) { b.p.Load().Put(x) }
+
 var (
-	meshLinePool = &sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, maxWireLine)
-			return &buf
-		},
-	}
-	meshRequestPool = &sync.Pool{
-		New: func() any {
-			buf := make([]byte, 0, maxWireLine)
-			return &buf
-		},
-	}
-	bridgeBufPool = &sync.Pool{
-		New: func() any {
-			buf := make([]byte, bridgeBufferSize)
-			return &buf
-		},
-	}
+	meshLinePool = newBufPool(func() any {
+		buf := make([]byte, 0, maxWireLine)
+		return &buf
+	})
+	meshRequestPool = newBufPool(func() any {
+		buf := make([]byte, 0, maxWireLine)
+		return &buf
+	})
+	bridgeBufPool = newBufPool(func() any {
+		buf := make([]byte, bridgeBufferSize)
+		return &buf
+	})
 )
 
 type prefixConn struct {

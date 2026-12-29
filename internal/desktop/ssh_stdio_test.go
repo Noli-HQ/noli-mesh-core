@@ -395,7 +395,9 @@ func TestSSHStdioNonHalfCloseFallbackAndWriteError(t *testing.T) {
 		}
 		defer ln.Close()
 
-		payload := bytes.Repeat([]byte("SSH-DISCONNECT-FINAL-OUTPUT\n"), 512)
+		// Keep payload under macOS's 8 KiB default AF_UNIX socket buffer so
+		// srv.Write completes before bridgeStdio starts reading.
+		payload := bytes.Repeat([]byte("SSH-DISCONNECT-FINAL-OUTPUT\n"), 64)
 		srvDone := make(chan error, 1)
 		go func() {
 			srv, err := ln.Accept()

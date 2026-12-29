@@ -427,8 +427,14 @@ func (l *friendLimits) release(ip netip.Addr) {
 }
 
 func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
+	connCtx, cancelConns := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer func() {
+		cancelConns()
+		wg.Wait()
+	}()
 	limits := friendLimits{callers: make(map[netip.Addr]int), rate: rate.NewLimiter(20, 20)}
-	for ctx.Err() == nil {
+	for connCtx.Err() == nil {
 		raw, err := ln.Accept()
 		if err != nil {
 			return
@@ -447,17 +453,19 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			c.NetConn().Close()
 			continue
 		}
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			defer limits.release(ip)
 			defer forceCloseConn(c)
-			cancel := context.AfterFunc(ctx, func() { c.NetConn().Close() })
+			cancel := context.AfterFunc(connCtx, func() { c.NetConn().Close() })
 			defer cancel()
 			deadline := time.Now().Add(10 * time.Second)
 			c.SetDeadline(deadline)
-			if c.HandshakeContext(ctx) != nil {
+			if c.HandshakeContext(connCtx) != nil {
 				return
 			}
-			dial, finish := context.WithDeadline(ctx, deadline)
+			dial, finish := context.WithDeadline(connCtx, deadline)
 			local, err := host.DialFriendsIngress(dial)
 			finish()
 			if err != nil {
@@ -472,7 +480,7 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			}
 			local.SetWriteDeadline(time.Time{})
 			c.SetDeadline(time.Time{})
-			bridgeFriends(ctx, c, local, friendsGracefulCloseTimeout)
+			bridgeFriends(connCtx, c, local, friendsGracefulCloseTimeout)
 		}()
 	}
 }

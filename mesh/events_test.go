@@ -587,7 +587,7 @@ func (*testFriendsHost) DialFriendsIngress(context.Context) (net.Conn, error) {
 // both success and later-line failure.
 func TestRequestWithHeaderAndPayloadSameRead(t *testing.T) {
 	t.Run("long_header_and_payload_in_single_read", func(t *testing.T) {
-		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
+		usedLineBufs := capturePoolBuffers(t, meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -622,7 +622,7 @@ func TestRequestWithHeaderAndPayloadSameRead(t *testing.T) {
 	})
 
 	t.Run("long_header_followed_by_truncated_line_error", func(t *testing.T) {
-		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
+		usedLineBufs := capturePoolBuffers(t, meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()

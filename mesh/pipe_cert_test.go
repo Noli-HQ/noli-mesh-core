@@ -191,7 +191,7 @@ func TestRequestWithUnwrapAndHeaderBounds(t *testing.T) {
 	})
 
 	t.Run("bare_lf_header_smuggling_rejected", func(t *testing.T) {
-		usedLineBufs := capturePoolBuffers(t, &meshLinePool)
+		usedLineBufs := capturePoolBuffers(t, meshLinePool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -392,7 +392,7 @@ func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 					_, _ = server.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}"))
 				}()
 
-				usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
+				usedReqBufs := capturePoolBuffers(t, meshRequestPool)
 				resp, _, err := request(counted, "POST", "/v1/context", body)
 				client.Close()
 				if err != nil || resp.StatusCode != 200 {
@@ -411,7 +411,7 @@ func TestRequestWithCoalescedSingleWriteAndSingleTLSRecord(t *testing.T) {
 	})
 
 	t.Run("request_pool_cleared_on_write_error", func(t *testing.T) {
-		usedReqBufs := capturePoolBuffers(t, &meshRequestPool)
+		usedReqBufs := capturePoolBuffers(t, meshRequestPool)
 		client, server := net.Pipe()
 		defer client.Close()
 		defer server.Close()
@@ -505,15 +505,15 @@ func (c *bypassTrapConn) ReadFrom(r io.Reader) (int64, error) {
 	return io.Copy(onlyWriter{c.Conn}, r)
 }
 
-func capturePoolBuffers(t *testing.T, pool **sync.Pool) func() []*[]byte {
+func capturePoolBuffers(t *testing.T, pool *bufPool) func() []*[]byte {
 	t.Helper()
-	orig := *pool
+	orig := pool.p.Load()
 	origNew := orig.New
 	var (
 		mu   sync.Mutex
 		used []*[]byte
 	)
-	*pool = &sync.Pool{
+	pool.p.Store(&sync.Pool{
 		New: func() any {
 			bp := origNew().(*[]byte)
 			mu.Lock()
@@ -521,9 +521,9 @@ func capturePoolBuffers(t *testing.T, pool **sync.Pool) func() []*[]byte {
 			mu.Unlock()
 			return bp
 		},
-	}
+	})
 	t.Cleanup(func() {
-		*pool = orig
+		pool.p.Store(orig)
 	})
 	return func() []*[]byte {
 		mu.Lock()
@@ -548,7 +548,7 @@ func assertCapturedPoolBuffersZeroed(t *testing.T, label string, bufs []*[]byte)
 }
 
 func TestBridgePooled128KiBExecutesAndClears(t *testing.T) {
-	usedBridgeBufs := capturePoolBuffers(t, &bridgeBufPool)
+	usedBridgeBufs := capturePoolBuffers(t, bridgeBufPool)
 	a1, a2 := net.Pipe()
 	b1, b2 := net.Pipe()
 	defer a1.Close()
