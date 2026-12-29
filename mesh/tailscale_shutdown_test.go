@@ -1026,6 +1026,13 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 			}(c)
 		}
 
+		errVal := func(p *atomic.Pointer[error]) error {
+			if ep := p.Load(); ep != nil {
+				return *ep
+			}
+			return nil
+		}
+
 		// Wait until all 8 streams have active bidirectional flow, then verify
 		// continued progress with zero premature exits right before teardown.
 		flowDeadline := time.Now().Add(15 * time.Second)
@@ -1034,7 +1041,7 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 			for i := range streams {
 				if writeErrs[i].Load() != nil || readErrs[i].Load() != nil {
 					t.Fatalf("cycle %d stream %d terminated before active flow (wErr=%v rErr=%v)",
-						cycle+1, i, writeErrs[i].Load(), readErrs[i].Load())
+						cycle+1, i, errVal(&writeErrs[i]), errVal(&readErrs[i]))
 				}
 				if wroteFlags[i].Load() == 0 || readFlags[i].Load() == 0 {
 					allActive = false
@@ -1058,7 +1065,7 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 		for i := range streams {
 			if writeErrs[i].Load() != nil || readErrs[i].Load() != nil {
 				t.Fatalf("cycle %d stream %d exited prematurely before a.stop() (wErr=%v rErr=%v)",
-					cycle+1, i, writeErrs[i].Load(), readErrs[i].Load())
+					cycle+1, i, errVal(&writeErrs[i]), errVal(&readErrs[i]))
 			}
 			totalAfter += wroteFlags[i].Load() + readFlags[i].Load()
 		}
@@ -1085,7 +1092,7 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 		for i := range streams {
 			if writeErrs[i].Load() == nil || readErrs[i].Load() == nil {
 				t.Fatalf("cycle %d stream %d exited without error (wErr=%v rErr=%v)",
-					cycle+1, i, writeErrs[i].Load(), readErrs[i].Load())
+					cycle+1, i, errVal(&writeErrs[i]), errVal(&readErrs[i]))
 			}
 		}
 		for _, c := range localConns {
