@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -1303,4 +1304,292 @@ type enotconnCloseWriteConn struct {
 func (c *enotconnCloseWriteConn) CloseWrite() error {
 	c.calls.Add(1)
 	return syscall.ENOTCONN
+}
+
+type notifyOnWriteConn struct {
+	net.Conn
+	match   []byte
+	once    sync.Once
+	entered chan struct{}
+}
+
+func (c *notifyOnWriteConn) Write(p []byte) (int, error) {
+	if len(c.match) == 0 || bytes.Contains(p, c.match) {
+		c.once.Do(func() { close(c.entered) })
+	}
+	return c.Conn.Write(p)
+}
+
+func TestAcceptFriendsCancelUnblocksStalledIngress(t *testing.T) {
+	cert := testSelfSignedTLSCert(t)
+
+	t.Run("stalled_in_writeJSON_preface", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		})
+		defer tlsLn.Close()
+
+		writeEntered := make(chan struct{})
+		a, b := net.Pipe()
+		defer b.Close()
+		defer a.Close()
+
+		host := &funcFriendsHost{
+			dial: func(context.Context) (net.Conn, error) {
+				return &notifyOnWriteConn{Conn: a, entered: writeEntered}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			acceptFriends(ctx, tlsLn, host)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = tlsLn.Close()
+			_ = b.Close()
+			select {
+			case <-acceptDone:
+			case <-time.After(5 * time.Second):
+				t.Error("acceptFriends did not exit on cleanup")
+			}
+		})
+
+		cliTLS, err := tls.Dial("tcp", rawLn.Addr().String(), &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		defer cliTLS.Close()
+
+		select {
+		case <-writeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for handler to enter writeJSON(local)")
+		}
+
+		cancel()
+		_ = tlsLn.Close()
+
+		select {
+		case <-acceptDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("acceptFriends blocked on stalled writeJSON(local) after cancel")
+		}
+	})
+
+	t.Run("stalled_in_bridgeFriends_local_write", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		tlsLn := tls.NewListener(rawLn, &tls.Config{
+			MinVersion:   tls.VersionTLS13,
+			Certificates: []tls.Certificate{cert},
+		})
+		defer tlsLn.Close()
+
+		writeEntered := make(chan struct{})
+		prefaceRead := make(chan error, 1)
+		a, b := net.Pipe()
+		defer b.Close()
+		defer a.Close()
+
+		go func() {
+			var line []byte
+			var ch [1]byte
+			for {
+				n, err := b.Read(ch[:])
+				if n > 0 {
+					line = append(line, ch[0])
+					if ch[0] == '\n' {
+						break
+					}
+				}
+				if err != nil {
+					prefaceRead <- err
+					return
+				}
+			}
+			var preface struct {
+				Address string `json:"address"`
+			}
+			if err := json.Unmarshal(line, &preface); err != nil {
+				prefaceRead <- err
+				return
+			}
+			if preface.Address == "" {
+				prefaceRead <- errors.New("missing friends preface address")
+				return
+			}
+			// Intentionally stop reading without closing b so bridgeFriends's
+			// local.Write blocks indefinitely unless cancellation closes local.
+			prefaceRead <- nil
+		}()
+
+		host := &funcFriendsHost{
+			dial: func(context.Context) (net.Conn, error) {
+				return &notifyOnWriteConn{
+					Conn:    a,
+					match:   []byte("POST /upload"),
+					entered: writeEntered,
+				}, nil
+			},
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		acceptDone := make(chan struct{})
+		go func() {
+			defer close(acceptDone)
+			acceptFriends(ctx, tlsLn, host)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = tlsLn.Close()
+			_ = b.Close()
+			select {
+			case <-acceptDone:
+			case <-time.After(5 * time.Second):
+				t.Error("acceptFriends did not exit on cleanup")
+			}
+		})
+
+		cliTLS, err := tls.Dial("tcp", rawLn.Addr().String(), &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		defer cliTLS.Close()
+
+		select {
+		case err := <-prefaceRead:
+			if err != nil {
+				t.Fatalf("read friends preface: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for ingress to consume preface")
+		}
+
+		upload := "POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 64\r\n\r\n" + strings.Repeat("u", 64)
+		if _, err := io.WriteString(cliTLS, upload); err != nil {
+			t.Fatalf("write upload: %v", err)
+		}
+
+		select {
+		case <-writeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for bridgeFriends to enter local.Write")
+		}
+
+		cancel()
+		_ = tlsLn.Close()
+
+		select {
+		case <-acceptDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("acceptFriends blocked on stalled bridgeFriends local.Write after cancel")
+		}
+	})
+
+	t.Run("direct_bridgeFriends_cancel_unblocks_stalled_local_write", func(t *testing.T) {
+		rawLn, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer rawLn.Close()
+
+		srvCh := make(chan *tls.Conn, 1)
+		srvErr := make(chan error, 1)
+		go func() {
+			rawSrv, err := rawLn.Accept()
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			srvTLS := tls.Server(rawSrv, &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+			})
+			if err := srvTLS.Handshake(); err != nil {
+				_ = rawSrv.Close()
+				srvErr <- err
+				return
+			}
+			srvCh <- srvTLS
+		}()
+
+		cliTLS, err := tls.Dial("tcp", rawLn.Addr().String(), &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		if err != nil {
+			t.Fatalf("tls.Dial: %v", err)
+		}
+		defer cliTLS.Close()
+
+		var srvTLS *tls.Conn
+		select {
+		case err := <-srvErr:
+			t.Fatalf("server handshake: %v", err)
+		case srvTLS = <-srvCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server TLS handshake")
+		}
+		defer forceCloseConn(srvTLS)
+
+		writeEntered := make(chan struct{})
+		a, b := net.Pipe()
+		defer b.Close()
+		defer a.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		bridgeDone := make(chan struct{})
+		go func() {
+			defer close(bridgeDone)
+			bridgeFriends(ctx, srvTLS, &notifyOnWriteConn{
+				Conn:    a,
+				match:   []byte("POST /direct"),
+				entered: writeEntered,
+			}, friendsGracefulCloseTimeout)
+		}()
+		t.Cleanup(func() {
+			cancel()
+			_ = b.Close()
+			select {
+			case <-bridgeDone:
+			case <-time.After(5 * time.Second):
+				t.Error("bridgeFriends did not exit on cleanup")
+			}
+		})
+
+		upload := "POST /direct HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 64\r\n\r\n" + strings.Repeat("d", 64)
+		if _, err := io.WriteString(cliTLS, upload); err != nil {
+			t.Fatalf("write upload: %v", err)
+		}
+
+		select {
+		case <-writeEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for direct bridgeFriends to enter local.Write")
+		}
+
+		cancel()
+
+		select {
+		case <-bridgeDone:
+		case <-time.After(2 * time.Second):
+			t.Fatal("direct bridgeFriends blocked on stalled local.Write after cancel")
+		}
+	})
 }
