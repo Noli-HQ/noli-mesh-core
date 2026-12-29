@@ -101,12 +101,19 @@ func handshakeSSHStdio(ctx context.Context, conn net.Conn, instanceID string) (n
 	return unwrapBufferedConn(conn, reader), nil
 }
 
+// closeWrite half-closes conn's write side if the underlying transport supports
+// CloseWrite. It returns true whenever CloseWrite is implemented (even if
+// CloseWrite returns ENOTCONN on macOS after the peer already closed with
+// unread bytes buffered, or net.ErrClosed if the reader already closed the
+// socket), so callers do not fall back to Close() and destroy unread receive
+// buffers.
 func closeWrite(conn net.Conn) bool {
 	if pc, ok := conn.(*prefixConn); ok {
 		conn = pc.Conn
 	}
 	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite() == nil
+		_ = cw.CloseWrite()
+		return true
 	}
 	return false
 }
@@ -117,14 +124,54 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		return nil
 	}
 	var localClosed atomic.Bool
+	var remoteClosed atomic.Bool
+	stdinErr := make(chan error, 1)
 	go func() {
-		_, err := copyPooled(stream, stdin)
-		if !closeWrite(stream) {
-			// Only classify a local close as clean on real stdin EOF so transport
-			// write failures on non-half-close pipes are not silently masked.
-			if err == nil {
-				localClosed.Store(true)
+		bufp := bridgeBufPool.Get().(*[]byte)
+		buf := *bufp
+		defer func() {
+			clear(buf)
+			bridgeBufPool.Put(bufp)
+		}()
+		var inErr, outErr error
+		for {
+			n, rerr := stdin.Read(buf)
+			if n > 0 {
+				if _, werr := stream.Write(buf[:n]); werr != nil {
+					outErr = werr
+					break
+				}
 			}
+			if rerr != nil {
+				if !errors.Is(rerr, io.EOF) {
+					inErr = rerr
+				}
+				break
+			}
+		}
+		if inErr != nil {
+			if !remoteClosed.Load() && !localClosed.Load() {
+				// Record the stdin read error and mark localClosed before closing
+				// stream so the reader ignores self-induced net.ErrClosed and the
+				// caller receives the original stdin failure.
+				stdinErr <- inErr
+				localClosed.Store(true)
+				_ = stream.Close()
+			}
+			return
+		}
+		if outErr != nil {
+			// Stream write error (for example EPIPE during clean remote exit):
+			// half-close when supported so unread remote output can still drain
+			// to EOF; on non-half-close streams close without localClosed so the
+			// transport failure is not masked.
+			if !closeWrite(stream) {
+				_ = stream.Close()
+			}
+			return
+		}
+		if !closeWrite(stream) {
+			localClosed.Store(true)
 			_ = stream.Close()
 		}
 	}()
@@ -139,8 +186,16 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		}()
 		flusher, _ := stdout.(interface{ Flush() error })
 		var readErr, writeErr error
+		var wasLocalClosed bool
 		for {
 			n, rerr := stream.Read(buf)
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				// Sample immediately after stream.Read (before stdout.Write/Flush
+				// can block and before stream.Close()); we cannot match only
+				// net.ErrClosed because Windows go-winio returns a distinct
+				// winio.ErrFileClosed on local pipe closure.
+				wasLocalClosed = localClosed.Load()
+			}
 			if n > 0 {
 				if _, werr := stdout.Write(buf[:n]); werr != nil {
 					writeErr = werr
@@ -160,12 +215,15 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 				break
 			}
 		}
+		if readErr == nil && writeErr == nil {
+			remoteClosed.Store(true)
+		}
 		_ = stream.Close()
 		if writeErr != nil {
 			readDone <- writeErr
 			return
 		}
-		if readErr != nil && !localClosed.Load() {
+		if readErr != nil && !wasLocalClosed {
 			readDone <- readErr
 			return
 		}
@@ -174,7 +232,15 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 
 	select {
 	case err := <-readDone:
-		return err
+		if err != nil {
+			return err
+		}
+		select {
+		case serr := <-stdinErr:
+			return serr
+		default:
+			return nil
+		}
 	case <-ctx.Done():
 		localClosed.Store(true)
 		_ = stream.Close()
