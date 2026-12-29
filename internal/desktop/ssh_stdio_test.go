@@ -104,6 +104,8 @@ type gatedHalfCloseConn struct {
 	writeErrOnce    sync.Once
 	writeErrSeen    chan struct{}
 	closeWriteCalls atomic.Int32
+	closeWriteDone  chan struct{}
+	closeWriteOnce  sync.Once
 	closeWriteErr   error
 }
 
@@ -122,6 +124,11 @@ func (c *gatedHalfCloseConn) Write(p []byte) (int, error) {
 
 func (c *gatedHalfCloseConn) CloseWrite() error {
 	c.closeWriteCalls.Add(1)
+	defer func() {
+		if c.closeWriteDone != nil {
+			c.closeWriteOnce.Do(func() { close(c.closeWriteDone) })
+		}
+	}()
 	if c.closeWriteErr != nil {
 		return c.closeWriteErr
 	}
@@ -454,51 +461,68 @@ func TestSSHStdioNonHalfCloseFallbackAndWriteError(t *testing.T) {
 
 	t.Run("close_write_enotconn_preserves_buffered_remote_output", func(t *testing.T) {
 		// Deterministically reproduce macOS XNU shutdown(SHUT_WR) -> ENOTCONN
-		// after peer close on every OS (including Linux/Windows).
-		c1, c2 := net.Pipe()
-		defer c1.Close()
-		defer c2.Close()
+		// after peer close on every OS (including Linux/Windows) for both clean
+		// stdin EOF and stream write failures.
+		for _, tc := range []struct {
+			name      string
+			writeFail bool
+		}{
+			{name: "clean_stdin_eof", writeFail: false},
+			{name: "stream_write_error", writeFail: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c1, c2 := net.Pipe()
+				defer c1.Close()
+				defer c2.Close()
 
-		payload := []byte("trailing-output-before-peer-close")
-		allowRead := make(chan struct{})
-		writeErrSeen := make(chan struct{})
-		gated := &gatedHalfCloseConn{
-			Conn:          c1,
-			allowRead:     allowRead,
-			writeErrSeen:  writeErrSeen,
-			closeWriteErr: syscall.ENOTCONN,
-		}
+				payload := []byte("trailing-output-before-peer-close")
+				allowRead := make(chan struct{})
+				cwDone := make(chan struct{})
+				var base net.Conn = c1
+				var stdin io.Reader = strings.NewReader("")
+				if tc.writeFail {
+					base = &writeFailConn{Conn: c1, writeErr: syscall.EPIPE}
+					stdin = strings.NewReader("client-bytes")
+				}
+				gated := &gatedHalfCloseConn{
+					Conn:           base,
+					allowRead:      allowRead,
+					writeErrSeen:   make(chan struct{}),
+					closeWriteDone: cwDone,
+					closeWriteErr:  syscall.ENOTCONN,
+				}
 
-		// Feed a clean stdin EOF on one subcase and a write failure on another.
-		var out flushSpyWriter
-		bridgeDone := make(chan error, 1)
-		go func() {
-			bridgeDone <- bridgeStdio(context.Background(), strings.NewReader(""), &out, gated)
-		}()
+				var out flushSpyWriter
+				bridgeDone := make(chan error, 1)
+				go func() {
+					bridgeDone <- bridgeStdio(context.Background(), stdin, &out, gated)
+				}()
 
-		for deadline := time.Now().Add(2 * time.Second); gated.closeWriteCalls.Load() == 0; time.Sleep(2 * time.Millisecond) {
-			if time.Now().After(deadline) {
+				select {
+				case <-cwDone:
+				case <-time.After(2 * time.Second):
+					close(allowRead)
+					t.Fatal("CloseWrite did not return")
+				}
+				// Release reader after CloseWrite returned ENOTCONN; c1 must still be open.
 				close(allowRead)
-				t.Fatal("CloseWrite was not invoked on clean stdin EOF")
-			}
-		}
-		// Release reader after CloseWrite returned ENOTCONN; c1 must still be open.
-		close(allowRead)
-		go func() {
-			_, _ = c2.Write(payload)
-			_ = c2.Close()
-		}()
+				go func() {
+					_, _ = c2.Write(payload)
+					_ = c2.Close()
+				}()
 
-		select {
-		case err := <-bridgeDone:
-			if err != nil {
-				t.Fatalf("bridgeStdio failed after CloseWrite ENOTCONN: %v", err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("bridgeStdio did not finish after CloseWrite ENOTCONN")
-		}
-		if !bytes.Equal(out.buf.Bytes(), payload) {
-			t.Fatalf("stdout = %q, want %q", out.buf.Bytes(), payload)
+				select {
+				case err := <-bridgeDone:
+					if err != nil {
+						t.Fatalf("bridgeStdio failed after CloseWrite ENOTCONN: %v", err)
+					}
+				case <-time.After(5 * time.Second):
+					t.Fatal("bridgeStdio did not finish after CloseWrite ENOTCONN")
+				}
+				if !bytes.Equal(out.buf.Bytes(), payload) {
+					t.Fatalf("stdout = %q, want %q", out.buf.Bytes(), payload)
+				}
+			})
 		}
 	})
 

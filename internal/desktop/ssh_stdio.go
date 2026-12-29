@@ -186,6 +186,7 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		}()
 		flusher, _ := stdout.(interface{ Flush() error })
 		var readErr, writeErr error
+		var wasLocalClosed bool
 		for {
 			n, rerr := stream.Read(buf)
 			if n > 0 {
@@ -203,6 +204,10 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 			if rerr != nil {
 				if !errors.Is(rerr, io.EOF) {
 					readErr = rerr
+					// Sample immediately before stream.Close(); we cannot match
+					// only net.ErrClosed because Windows go-winio returns a
+					// distinct winio.ErrFileClosed on local pipe closure.
+					wasLocalClosed = localClosed.Load()
 				}
 				break
 			}
@@ -210,7 +215,6 @@ func bridgeStdio(ctx context.Context, stdin io.Reader, stdout io.Writer, stream 
 		if readErr == nil && writeErr == nil {
 			remoteClosed.Store(true)
 		}
-		wasLocalClosed := localClosed.Load()
 		_ = stream.Close()
 		if writeErr != nil {
 			readDone <- writeErr

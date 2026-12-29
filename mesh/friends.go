@@ -13,7 +13,6 @@ import (
 	"regexp"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -482,15 +481,7 @@ const friendsGracefulCloseTimeout = 500 * time.Millisecond
 
 func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracefulTimeout time.Duration) {
 	done := make(chan struct{}, 1)
-	var (
-		localWriteFailed atomic.Bool
-		localWriteFailCh = make(chan struct{})
-		localWriteOnce   sync.Once
-	)
-	markLocalWriteFailed := func() {
-		localWriteFailed.Store(true)
-		localWriteOnce.Do(func() { close(localWriteFailCh) })
-	}
+	_, isUnixIngress := local.(*net.UnixConn)
 
 	go func() {
 		bufp := bridgeBufPool.Get().(*[]byte)
@@ -523,28 +514,14 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 		if clientWriteErr == nil && (ctx == nil || ctx.Err() == nil) {
 			if localReadErr == nil {
 				graceful = true
-			} else if respBytes > 0 && errors.Is(localReadErr, syscall.ECONNRESET) {
-				// On Linux AF_UNIX, closing an ingress socket after writing an
-				// early HTTP response (e.g., 413/403) while client upload bytes
-				// remain unread produces ECONNRESET after draining the response.
-				// Treat that reset as end-of-response only when correlated with
-				// a local write failure, so mid-response crashes are not masked.
-				if localWriteFailed.Load() {
-					graceful = true
-				} else {
-					var ctxDone <-chan struct{}
-					if ctx != nil {
-						ctxDone = ctx.Done()
-					}
-					timer := time.NewTimer(20 * time.Millisecond)
-					select {
-					case <-localWriteFailCh:
-						graceful = true
-					case <-ctxDone:
-					case <-timer.C:
-					}
-					timer.Stop()
-				}
+			} else if isUnixIngress && respBytes > 0 && errors.Is(localReadErr, syscall.ECONNRESET) {
+				// On Linux AF_UNIX, SO_LINGER(0) does not exist; unix_release_sock
+				// converts close() into ECONNRESET after draining queued response
+				// bytes whenever any unread request body remains in ingress's
+				// receive queue (for example an early HTTP 400/403/413 rejection,
+				// even for small bodies where local.Write already succeeded).
+				// Non-Unix transports (e.g., TCP resets) stay on forceCloseConn.
+				graceful = true
 			}
 		}
 		if graceful {
@@ -564,7 +541,6 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 		if n > 0 {
 			if _, werr := local.Write(buf[:n]); werr != nil {
 				writeErr = werr
-				markLocalWriteFailed()
 				break
 			}
 		}
