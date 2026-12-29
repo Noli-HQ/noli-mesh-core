@@ -1,17 +1,39 @@
 package mesh
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 )
+
+var errUnexpectedTCPFin = errors.New("strict TLS: TCP EOF without TLS close_notify")
+
+// strictTLSCloseNotifyConn emulates strict RFC 8446 / OpenSSL 3.x TLS clients
+// that fail with an unexpected-EOF truncation error when TCP closes without a
+// preceding TLS close_notify alert. When the peer sends alertCloseNotify before
+// TCP FIN, (*tls.Conn).Read observes the alert record and returns io.EOF before
+// reading raw (0, io.EOF) from the underlying transport.
+type strictTLSCloseNotifyConn struct {
+	net.Conn
+}
+
+func (c *strictTLSCloseNotifyConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n == 0 && errors.Is(err, io.EOF) {
+		return 0, errUnexpectedTCPFin
+	}
+	return n, err
+}
 
 // blockingCloseNotifyConn delegates normally while unarmed so a real TLS 1.3
 // handshake and initial application traffic succeed with c.out.err == nil.
@@ -600,6 +622,179 @@ func TestForceCloseConnDeliversFinalPayloadAndCleanEOF(t *testing.T) {
 		// Verify (*tunnelConn).Close() is safe if called again after bridge().
 		if err := tc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 			t.Fatalf("second tunnelConn.Close unexpected error: %v", err)
+		}
+	})
+}
+
+func TestCloseTLSGracefullyStrictClientAndBoundedFallback(t *testing.T) {
+	cert := testSelfSignedTLSCert(t)
+	body := bytes.Repeat([]byte("close-delimited-friends-body\n"), 256)
+	rawHTTPResp := append([]byte("HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\n"), body...)
+
+	runStrictCloseDelimited := func(t *testing.T, closeFn func(*tls.Conn) error) ([]byte, error) {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ln.Close()
+
+		srvErr := make(chan error, 1)
+		go func() {
+			rawSrv, err := ln.Accept()
+			if err != nil {
+				srvErr <- err
+				return
+			}
+			srvTLS := tls.Server(rawSrv, &tls.Config{
+				MinVersion:   tls.VersionTLS13,
+				Certificates: []tls.Certificate{cert},
+			})
+			if err := srvTLS.Handshake(); err != nil {
+				_ = rawSrv.Close()
+				srvErr <- err
+				return
+			}
+			req, err := http.ReadRequest(bufio.NewReader(srvTLS))
+			if err != nil {
+				_ = rawSrv.Close()
+				srvErr <- err
+				return
+			}
+			_ = req.Body.Close()
+			if _, err := srvTLS.Write(rawHTTPResp); err != nil {
+				_ = rawSrv.Close()
+				srvErr <- err
+				return
+			}
+			srvErr <- closeFn(srvTLS)
+		}()
+
+		rawCli, err := net.Dial("tcp", ln.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
+		cliTLS := tls.Client(strictCli, &tls.Config{
+			MinVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+		})
+		defer cliTLS.Close()
+		if err := cliTLS.Handshake(); err != nil {
+			t.Fatalf("client handshake: %v", err)
+		}
+		req, err := http.NewRequest(http.MethodGet, "https://friends.invalid/join", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := req.Write(cliTLS); err != nil {
+			t.Fatalf("write request: %v", err)
+		}
+		resp, err := http.ReadResponse(bufio.NewReader(cliTLS), req)
+		if err != nil {
+			return nil, err
+		}
+		got, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		select {
+		case err := <-srvErr:
+			if err != nil {
+				t.Fatalf("server close returned error: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for server close")
+		}
+		return got, readErr
+	}
+
+	t.Run("negative_control_force_close_triggers_strict_truncation_error", func(t *testing.T) {
+		_, err := runStrictCloseDelimited(t, func(c *tls.Conn) error {
+			return forceCloseConn(c)
+		})
+		if !errors.Is(err, errUnexpectedTCPFin) {
+			t.Fatalf("forceCloseConn read err = %v, want %v", err, errUnexpectedTCPFin)
+		}
+	})
+
+	t.Run("graceful_close_delivers_close_notify_for_close_delimited_http", func(t *testing.T) {
+		got, err := runStrictCloseDelimited(t, func(c *tls.Conn) error {
+			return closeTLSGracefully(context.Background(), c, time.Second)
+		})
+		if err != nil {
+			t.Fatalf("strict TLS client failed on graceful close: %v", err)
+		}
+		if !bytes.Equal(got, body) {
+			t.Fatalf("body length = %d, want %d", len(got), len(body))
+		}
+	})
+
+	t.Run("stalled_close_notify_falls_back_within_timeout", func(t *testing.T) {
+		cliTLS, _, wrapped := handshakedLoopbackTLS(t, cert)
+		wrapped.arm()
+
+		start := time.Now()
+		_ = closeTLSGracefully(context.Background(), cliTLS, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("closeTLSGracefully stalled past bound: %v", elapsed)
+		}
+		if !wrapped.closed.Load() {
+			t.Fatal("underlying transport was not closed after graceful timeout")
+		}
+	})
+
+	t.Run("internal_out_lock_contention_falls_back_within_timeout", func(t *testing.T) {
+		cliTLS, _, wrapped := handshakedLoopbackTLS(t, cert)
+		wrapped.arm()
+
+		// Hold cliTLS.out.Lock() inside closeNotify() without incrementing
+		// activeCall, reproducing the same internal TLS lock contention as
+		// handleKeyUpdate where a write deadline alone cannot unblock Close().
+		holderDone := make(chan error, 1)
+		go func() {
+			holderDone <- cliTLS.CloseWrite()
+		}()
+		select {
+		case <-wrapped.writeEntered:
+		case <-time.After(time.Second):
+			t.Fatal("CloseWrite did not enter blocked transport write")
+		}
+
+		start := time.Now()
+		_ = closeTLSGracefully(context.Background(), cliTLS, 50*time.Millisecond)
+		elapsed := time.Since(start)
+		if elapsed >= 2*time.Second {
+			t.Fatalf("closeTLSGracefully stalled on c.out lock contention: %v", elapsed)
+		}
+		if !wrapped.closed.Load() {
+			t.Fatal("underlying transport was not closed under c.out lock contention")
+		}
+		select {
+		case <-holderDone:
+		case <-time.After(time.Second):
+			t.Fatal("c.out lock holder did not unblock after raw.Close()")
+		}
+	})
+
+	t.Run("canceled_context_aborts_immediately_without_close_notify", func(t *testing.T) {
+		cliTLS, _, wrapped := handshakedLoopbackTLS(t, cert)
+		wrapped.arm()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		start := time.Now()
+		if err := closeTLSGracefully(ctx, cliTLS, time.Second); err != nil {
+			t.Fatalf("closeTLSGracefully with canceled ctx: %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 2*time.Second {
+			t.Fatalf("closeTLSGracefully with canceled ctx stalled: %v", elapsed)
+		}
+		if !wrapped.closed.Load() {
+			t.Fatal("underlying transport was not closed")
+		}
+		if got := wrapped.writeCallsAfterArm.Load(); got != 0 {
+			t.Fatalf("canceled ctx attempted %d close_notify writes, want 0", got)
 		}
 	})
 }

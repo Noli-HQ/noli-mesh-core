@@ -384,6 +384,8 @@ func TestPersistedUDPPortFastRestart(t *testing.T) {
 	awaitDirectDisco(t, ctx, directDiscoOpts{
 		client:     firstClient,
 		peerClient: peerClient,
+		server:     first.backend.server,
+		peerServer: peer.backend.server,
 		control:    control,
 		peerIP:     peerV4,
 	})

@@ -916,6 +916,8 @@ func runShutdownRawBackendUnderLoad(t *testing.T) {
 		awaitDirectDisco(t, discoCtx, directDiscoOpts{
 			client:     aClient,
 			peerClient: bClient,
+			server:     a.backend.server,
+			peerServer: b.backend.server,
 			control:    control,
 			peerIP:     bV4,
 		})

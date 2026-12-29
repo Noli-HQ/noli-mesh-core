@@ -470,9 +470,29 @@ func acceptFriends(ctx context.Context, ln net.Listener, host FriendsHost) {
 			}
 			local.SetWriteDeadline(time.Time{})
 			c.SetDeadline(time.Time{})
-			bridge(c, local)
+			bridgeFriends(ctx, c, local, friendsGracefulCloseTimeout)
 		}()
 	}
+}
+
+const friendsGracefulCloseTimeout = 500 * time.Millisecond
+
+func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracefulTimeout time.Duration) {
+	done := make(chan struct{}, 1)
+	go func() {
+		_, err := copyPooled(client, local)
+		if err == nil && (ctx == nil || ctx.Err() == nil) {
+			_ = closeTLSGracefully(ctx, client, gracefulTimeout)
+		} else {
+			_ = forceCloseConn(client)
+		}
+		_ = forceCloseConn(local)
+		done <- struct{}{}
+	}()
+	copyPooled(local, client)
+	_ = forceCloseConn(client)
+	_ = forceCloseConn(local)
+	<-done
 }
 
 func checkFriends(ctx context.Context, address string, publish func(FriendsStatus)) {

@@ -156,6 +156,51 @@ func forceCloseConn(c net.Conn) error {
 	return raw.Close()
 }
 
+// closeTLSGracefully attempts a bounded graceful TLS shutdown (sending
+// alertCloseNotify before closing the underlying transport) for external TLS
+// clients such as Friends Funnel callers completing a normal response.
+//
+// If ctx is already canceled, or if (*tls.Conn).Close() does not finish within
+// timeout (for example under TCP send-buffer backpressure or internal c.out
+// mutex contention during handleKeyUpdate), it closes the underlying NetConn
+// directly so teardown and caller-limit release stay bounded without leaking
+// the helper goroutine.
+func closeTLSGracefully(ctx context.Context, c *tls.Conn, timeout time.Duration) error {
+	if c == nil {
+		return nil
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return forceCloseConn(c)
+	}
+	raw := c.NetConn()
+	if raw == nil {
+		return c.Close()
+	}
+	if timeout <= 0 {
+		return raw.Close()
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- c.Close()
+	}()
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctxDone:
+		_ = raw.Close()
+		return <-done
+	case <-timer.C:
+		_ = raw.Close()
+		return <-done
+	}
+}
+
 func unwrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
 	if reader == nil || reader.Buffered() == 0 {
 		return conn

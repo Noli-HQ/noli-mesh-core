@@ -22,8 +22,11 @@ import (
 
 	"tailscale.com/client/local"
 	"tailscale.com/ipn/ipnstate"
+	"tailscale.com/net/netcheck"
+	"tailscale.com/net/netmon"
 	"tailscale.com/net/tstun"
 	"tailscale.com/tailcfg"
+	"tailscale.com/tsnet"
 	"tailscale.com/tstest/integration/testcontrol"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
@@ -172,6 +175,8 @@ func TestDiscoveryIPv4WarningLifecycle(t *testing.T) {
 type directDiscoOpts struct {
 	client       *local.Client
 	peerClient   *local.Client
+	server       *tsnet.Server
+	peerServer   *tsnet.Server
 	control      *testcontrol.Server
 	peerIP       netip.Addr
 	selfKey      key.NodePublic
@@ -181,6 +186,7 @@ type directDiscoOpts struct {
 	perPing      time.Duration
 	pollInterval time.Duration
 	pingFn       func(context.Context, netip.Addr, tailcfg.PingType) (*ipnstate.PingResult, error)
+	netcheckFn   func(context.Context) (*netcheck.Report, error)
 }
 
 const (
@@ -369,6 +375,52 @@ func checkDirectDiscoReady(ctx context.Context, opts directDiscoOpts) (bool, str
 	return true, ""
 }
 
+func formatNetcheckReport(rep *netcheck.Report) string {
+	if rep == nil {
+		return "<nil>"
+	}
+	return fmt.Sprintf("{UDP:%v IPv4:%v IPv6:%v PreferredDERP:%d GlobalV4:%v GlobalV6:%v RegionLatency:%v}",
+		rep.UDP, rep.IPv4, rep.IPv6, rep.PreferredDERP, rep.GlobalV4, rep.GlobalV6, rep.RegionLatency)
+}
+
+func collectBoundedNetcheck(ctx context.Context, client *local.Client, srv *tsnet.Server, override func(context.Context) (*netcheck.Report, error)) (*netcheck.Report, string, error) {
+	if override != nil {
+		rep, err := override(ctx)
+		return rep, "override", err
+	}
+	if srv != nil {
+		if sys := srv.Sys(); sys != nil {
+			if mc, ok := sys.MagicSock.GetOK(); ok && mc != nil {
+				if rep := mc.GetLastNetcheckReport(ctx); rep != nil {
+					return rep, "magicsock", nil
+				}
+			}
+		}
+	}
+	if client == nil {
+		return nil, "none", nil
+	}
+	dm, err := client.CurrentDERPMap(ctx)
+	if err != nil {
+		return nil, "standalone", fmt.Errorf("CurrentDERPMap: %w", err)
+	}
+	nc := &netcheck.Client{
+		NetMon:              netmon.NewStatic(),
+		SkipExternalNetwork: true,
+		Logf:                logger.Discard,
+	}
+	ncCtx, ncCancel := context.WithCancel(ctx)
+	defer ncCancel()
+	if err := nc.Standalone(ncCtx, ""); err != nil {
+		return nil, "standalone", fmt.Errorf("netcheck.Standalone: %w", err)
+	}
+	rep, err := nc.GetReport(ncCtx, dm, nil)
+	if err != nil {
+		return nil, "standalone", fmt.Errorf("netcheck.GetReport: %w", err)
+	}
+	return rep, "standalone", nil
+}
+
 func formatDirectDiscoDiagnostics(opts directDiscoOpts, phase, reason string, attempts int, lastPong *ipnstate.PingResult, lastErr error) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "phase=%s reason=%q peerIP=%v attempts=%d lastErr=%v", phase, reason, opts.peerIP, attempts, lastErr)
@@ -431,13 +483,30 @@ func formatDirectDiscoDiagnostics(opts directDiscoOpts, phase, reason string, at
 		fmt.Fprintf(&b, " PeerByID={DiscoKey:%s Endpoints:%v}", node.DiscoKey.ShortString(), node.Endpoints)
 	}
 
+	dumpNetcheck := func(label string, c *local.Client, srv *tsnet.Server, override func(context.Context) (*netcheck.Report, error)) {
+		ncCtx, ncCancel := context.WithTimeout(diagCtx, time.Second)
+		rep, source, err := collectBoundedNetcheck(ncCtx, c, srv, override)
+		ncCancel()
+		if err != nil {
+			fmt.Fprintf(&b, "\n  %s.netcheck(%s): err=%v", label, source, err)
+			return
+		}
+		if rep == nil {
+			fmt.Fprintf(&b, "\n  %s.netcheck(%s): <unavailable>", label, source)
+			return
+		}
+		fmt.Fprintf(&b, "\n  %s.netcheck(%s): %s", label, source, formatNetcheckReport(rep))
+	}
+
 	dumpClient("client", opts.client, func(st *ipnstate.Status) *ipnstate.PeerStatus {
 		return findPeerStatusByIP(st, opts.peerIP)
 	})
-	if opts.peerClient != nil {
+	dumpNetcheck("client", opts.client, opts.server, opts.netcheckFn)
+	if opts.peerClient != nil || opts.peerServer != nil {
 		dumpClient("peerClient", opts.peerClient, func(st *ipnstate.Status) *ipnstate.PeerStatus {
 			return findPeerStatusByKeyOrIPs(st, selfKey, selfIPs)
 		})
+		dumpNetcheck("peerClient", opts.peerClient, opts.peerServer, nil)
 	}
 	if opts.control != nil {
 		if peerKey.IsZero() {
@@ -585,6 +654,8 @@ func TestVPNTunnelLargeTransfer(t *testing.T) {
 	awaitDirectDisco(t, ctx, directDiscoOpts{
 		client:     client,
 		peerClient: peerClient,
+		server:     a.backend.server,
+		peerServer: b.backend.server,
 		control:    control,
 		peerIP:     v4,
 	})
@@ -667,40 +738,24 @@ func TestVPNTunnelLargeTransfer(t *testing.T) {
 	if !bytes.Equal(got, payload) {
 		t.Fatal("bidirectional transfer corrupted data")
 	}
+	// Preserve the completion-time no-DERP assertion in both privileged and
+	// generic CI runs: magicsock's populatePeerStatus computes CurAddr directly
+	// from the current sending path, so polling after completion could let a
+	// post-transfer direct recovery mask a DERP fallback.
+	status, err := client.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, peer := range status.Peer {
+		if slices.Contains(peer.TailscaleIPs, v4) && peer.CurAddr != "" {
+			t.Logf("VPN_MTU_TRANSFER_OK: %d bytes in each direction, direct path %s", len(payload), peer.CurAddr)
+			return
+		}
+	}
 	if privileged {
-		status, err := client.Status(ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, peer := range status.Peer {
-			if slices.Contains(peer.TailscaleIPs, v4) && peer.CurAddr != "" {
-				t.Logf("VPN_MTU_TRANSFER_OK: %d bytes in each direction, direct path %s", len(payload), peer.CurAddr)
-				return
-			}
-		}
 		t.Fatal("transfer fell back to DERP instead of using the constrained direct path")
 	}
-	// Under generic -race CI, magicsock's CurAddr status projection can lag
-	// behind the 3 s heartbeatInterval without issuing a post-transfer ping.
-	pollDeadline := time.Now().Add(6 * time.Second)
-	for {
-		subCtx, subCancel := context.WithTimeout(ctx, 2*time.Second)
-		status, err := client.Status(subCtx)
-		subCancel()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, peer := range status.Peer {
-			if slices.Contains(peer.TailscaleIPs, v4) && peer.CurAddr != "" {
-				t.Logf("VPN_MTU_TRANSFER_OK: %d bytes in each direction, direct path %s", len(payload), peer.CurAddr)
-				return
-			}
-		}
-		if time.Now().After(pollDeadline) {
-			t.Fatal("transfer fell back to DERP instead of using the direct path")
-		}
-		time.Sleep(50 * time.Millisecond)
-	}
+	t.Fatal("transfer fell back to DERP instead of using the direct path")
 }
 
 func TestDiscoveryIgnoresFunnelRelayWithoutIPv4(t *testing.T) {
@@ -929,6 +984,7 @@ func TestVPNTunnelMixedMTUTransfer(t *testing.T) {
 	}
 	if _, err := awaitDirectDiscoErr(ctx, directDiscoOpts{
 		client:  client,
+		server:  a.backend.server,
 		control: control,
 		peerIP:  v4,
 	}); err != nil {
@@ -1117,6 +1173,9 @@ func TestAwaitDirectDiscoRetriesAndRejectsRelayOnly(t *testing.T) {
 				attempts.Add(1)
 				return &ipnstate.PingResult{DERPRegionID: 1, Endpoint: ""}, nil
 			},
+			netcheckFn: func(context.Context) (*netcheck.Report, error) {
+				return &netcheck.Report{UDP: true, IPv4: true, PreferredDERP: 1}, nil
+			},
 		})
 		if err == nil || pong != nil {
 			t.Fatalf("expected relay-only exhaustion failure, got pong=%+v err=%v", pong, err)
@@ -1125,10 +1184,22 @@ func TestAwaitDirectDiscoRetriesAndRejectsRelayOnly(t *testing.T) {
 			t.Fatalf("expected multiple retry attempts before budget exhaustion, got %d", got)
 		}
 		msg := err.Error()
-		for _, want := range []string{"phase=phase2_ping", "DERPRegionID:1", `Endpoint:""`, "attempts="} {
+		for _, want := range []string{"phase=phase2_ping", "DERPRegionID:1", `Endpoint:""`, "attempts=", "client.netcheck(override):", "UDP:true", "PreferredDERP:1"} {
 			if !strings.Contains(msg, want) {
 				t.Fatalf("diagnostics missing %q:\n%s", want, msg)
 			}
+		}
+
+		// Collection errors must also be surfaced cleanly without masking the
+		// primary readiness/ping failure.
+		errDiag := formatDirectDiscoDiagnostics(directDiscoOpts{
+			peerIP: peerIP,
+			netcheckFn: func(context.Context) (*netcheck.Report, error) {
+				return nil, io.ErrUnexpectedEOF
+			},
+		}, "phase1_readiness", "mock failure", 0, nil, context.DeadlineExceeded)
+		if !strings.Contains(errDiag, "client.netcheck(override): err=unexpected EOF") {
+			t.Fatalf("diagnostics missing netcheck collection error:\n%s", errDiag)
 		}
 	})
 }
@@ -1274,10 +1345,12 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 	}
 
 	t.Run("readiness_blocks_while_held_and_recovers_after_release", func(t *testing.T) {
-		control, _, _, aClient, bClient, bV4, release := setupHeldUpdate(t)
+		control, a, b, aClient, bClient, bV4, release := setupHeldUpdate(t)
 		opts := directDiscoOpts{
 			client:     aClient,
 			peerClient: bClient,
+			server:     a.backend.server,
+			peerServer: b.backend.server,
 			control:    control,
 			peerIP:     bV4,
 		}
@@ -1285,6 +1358,7 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 		ready, reason := checkDirectDiscoReady(checkCtx, opts)
 		subprocReady, subprocReason := checkDirectDiscoReady(checkCtx, directDiscoOpts{
 			client:  aClient,
+			server:  a.backend.server,
 			control: control,
 			peerIP:  bV4,
 		})
@@ -1299,6 +1373,10 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 			t.Fatalf("expected readiness block to cite held self/control state, got inproc=%q subproc=%q", reason, subprocReason)
 		}
 		t.Logf("confirmed readiness blocked while held: inproc=%q subproc=%q", reason, subprocReason)
+		diag := formatDirectDiscoDiagnostics(opts, "phase1_readiness", reason, 0, nil, context.DeadlineExceeded)
+		if !strings.Contains(diag, "client.netcheck(") || !strings.Contains(diag, "peerClient.netcheck(") {
+			t.Fatalf("live diagnostics missing netcheck report:\n%s", diag)
+		}
 
 		release()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -1310,7 +1388,7 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 	})
 
 	t.Run("unbounded_ping_during_hold_stalls_while_bounded_ping_succeeds", func(t *testing.T) {
-		control, _, _, aClient, bClient, bV4, release := setupHeldUpdate(t)
+		control, a, b, aClient, bClient, bV4, release := setupHeldUpdate(t)
 
 		unboundedCtx, unboundedCancel := context.WithCancel(context.Background())
 		defer unboundedCancel()
@@ -1340,6 +1418,8 @@ func TestDirectDiscoRecoversAfterHeldEndpointUpdate(t *testing.T) {
 		pong := awaitDirectDisco(t, ctx, directDiscoOpts{
 			client:     aClient,
 			peerClient: bClient,
+			server:     a.backend.server,
+			peerServer: b.backend.server,
 			control:    control,
 			peerIP:     bV4,
 		})
