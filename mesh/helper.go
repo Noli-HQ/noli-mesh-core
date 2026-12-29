@@ -66,6 +66,7 @@ type Status struct {
 
 type networkRun struct {
 	tailnet        string
+	mtu            string
 	friendsChanged chan struct{}
 	friendsDone    chan struct{}
 	backend        networkBackend
@@ -363,15 +364,28 @@ func (h *Node) enable(interactive bool) error {
 }
 
 func (h *Node) startRun(backend networkBackend, interactive bool) {
+	h.startRunWithReservation(backend, interactive, nil)
+}
+
+func (h *Node) startRunWithReservation(backend networkBackend, interactive bool, reservation *tsnetMTUReservation) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.mu.Lock()
-	r := &networkRun{backend: backend, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1)}
+	mtu := desiredTunnelMTU(h.friendsEnabled)
+	r := &networkRun{backend: backend, mtu: mtu, identity: h.identity, id: h.id, ctx: ctx, cancel: cancel, started: make(chan struct{}), online: make(chan struct{}, 1)}
 	controller := h.controller
-	if b, ok := backend.(*tailscaleBackend); ok && h.friends.State != "" {
-		r.friendsChanged = make(chan struct{}, 1)
-		r.friendsDone = make(chan struct{})
-		b.onSelf = r.wakeFriends
-		go h.watchFriends(r, b)
+	if b, ok := backend.(*tailscaleBackend); ok {
+		b.mtu = mtu
+		b.setReservation(reservation)
+		reservation = nil
+		if h.friends.State != "" {
+			r.friendsChanged = make(chan struct{}, 1)
+			r.friendsDone = make(chan struct{})
+			b.onSelf = r.wakeFriends
+			go h.watchFriends(r, b)
+		}
+	} else {
+		reservation.release()
+		reservation = nil
 	}
 	_, shares := h.host.(ShareHost)
 	if b, ok := backend.(*tailscaleBackend); ok && shares && !controller {
@@ -457,7 +471,11 @@ func (h *Node) startRun(backend networkBackend, interactive bool) {
 		})
 		close(r.started)
 		if err != nil {
-			h.runError(r, "cannot start embedded Tailscale")
+			message := "cannot start embedded Tailscale"
+			if errors.Is(err, errConflictingTunnelMTU) {
+				message = errConflictingTunnelMTU.Error()
+			}
+			h.runError(r, message)
 			return
 		}
 		// A controller-only node never calls listen: no socket exists on the mesh
