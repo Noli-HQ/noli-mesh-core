@@ -3,12 +3,29 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"sync"
 
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
 	"tailscale.com/envknob"
 	"tailscale.com/feature/buildfeatures"
 )
+
+// defaultMobileGOGC trims peak RSS proportionally to live heap without a
+// fixed-ceiling GOMEMLIMIT GC death spiral.
+const defaultMobileGOGC = 50
+
+// applyMobileRuntimeTuning applies the mobile C ABI library's default GC target
+// at library load. Unset or empty GOGC is treated as unset, matching Go's
+// runtime; any non-empty value (including GOGC=off, numeric overrides, or
+// malformed values) suppresses tuning so hosts and tests retain full control.
+// Never alter GOMAXPROCS in the mobile library; the host app owns scheduler
+// parallelism.
+func applyMobileRuntimeTuning() {
+	if v, ok := os.LookupEnv("GOGC"); !ok || v == "" {
+		debug.SetGCPercent(defaultMobileGOGC)
+	}
+}
 
 func init() {
 	// The phone enrols only through the system browser. Ambient credentials or
@@ -31,6 +48,7 @@ func init() {
 	if v, ok := os.LookupEnv("TS_USE_CACHED_NETMAP"); !ok || v != "false" {
 		envknob.Setenv("TS_USE_CACHED_NETMAP", "false")
 	}
+	applyMobileRuntimeTuning()
 }
 
 // handleTable owns the process's single node slot. Every export leases its
