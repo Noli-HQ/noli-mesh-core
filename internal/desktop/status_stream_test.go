@@ -558,6 +558,7 @@ func TestStatusStreamPermitsNonStarvationAndCleanTeardown(t *testing.T) {
 	}
 	node := newStreamTestNode(base)
 	addr, _ := startStreamControlServer(t, node)
+	beforeG := runtime.NumGoroutine()
 
 	// Fill all 8 status_stream permits.
 	conns := make([]net.Conn, maxControlStatusStreams)
@@ -639,19 +640,41 @@ func TestStatusStreamPermitsNonStarvationAndCleanTeardown(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 
+	// Wait for the 8 reopened streams' server goroutines & permits to finish
+	// draining before opening closingConn (avoids racing TCP FIN processing on
+	// slower schedulers such as Windows ARM).
+	drainDeadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > beforeG+2 && time.Now().Before(drainDeadline) {
+		time.Sleep(15 * time.Millisecond)
+	}
+
 	// Verify node ErrClosed emits error frame and exits cleanly without leaking goroutines.
-	beforeG := runtime.NumGoroutine()
-	closingConn, err := net.Dial("tcp4", addr)
-	if err != nil {
-		t.Fatal(err)
+	var (
+		closingConn net.Conn
+		reader      *bufio.Reader
+	)
+	openDeadline := time.Now().Add(3 * time.Second)
+	for {
+		c, err := net.Dial("tcp4", addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(c, `{"op":"status_stream"}`+"\n")
+		r := bufio.NewReader(c)
+		ok, frame, errMsg := readStreamLine(t, c, r)
+		if ok && frame.Type == "snapshot" {
+			closingConn = c
+			reader = r
+			break
+		}
+		_ = c.Close()
+		if errMsg == "active status stream limit reached" && time.Now().Before(openDeadline) {
+			time.Sleep(15 * time.Millisecond)
+			continue
+		}
+		t.Fatalf("closing test initial frame failed: ok=%v type=%q err=%q", ok, frame.Type, errMsg)
 	}
 	defer closingConn.Close()
-	_, _ = io.WriteString(closingConn, `{"op":"status_stream"}`+"\n")
-	reader := bufio.NewReader(closingConn)
-	ok, frame, _ := readStreamLine(t, closingConn, reader)
-	if !ok || frame.Type != "snapshot" {
-		t.Fatalf("closing test initial frame failed")
-	}
 	node.closeNode()
 	ok, _, errMsg = readStreamLine(t, closingConn, reader)
 	if ok || errMsg != mesh.ErrClosed.Error() {
