@@ -69,15 +69,8 @@ func privateDir(path string) error {
 	return nil
 }
 
-// currentPipeName is the pipe the listener bound at endpoint publishes. The
-// key file read is bounded and, should the path name a pipe, identification-only.
-func currentPipeName(endpoint string) (string, error) {
-	file, err := winsec.Open(endpoint, windows.GENERIC_READ, windows.OPEN_EXISTING, 0, nil)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	data, err := io.ReadAll(io.LimitReader(file, 64))
+func readPipeName(r io.Reader, endpoint string) (string, error) {
+	data, err := io.ReadAll(io.LimitReader(r, 64))
 	if err != nil {
 		return "", err
 	}
@@ -89,6 +82,17 @@ func currentPipeName(endpoint string) (string, error) {
 		return "", errMalformedKey
 	}
 	return pipeName(endpoint, key), nil
+}
+
+// currentPipeName is the pipe the listener bound at endpoint publishes. The
+// key file read is bounded and, should the path name a pipe, identification-only.
+func currentPipeName(endpoint string) (string, error) {
+	file, err := winsec.Open(endpoint, windows.GENERIC_READ, windows.OPEN_EXISTING, 0, nil)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	return readPipeName(file, endpoint)
 }
 
 func pipeHandle(conn net.Conn) (windows.Handle, error) {
@@ -153,6 +157,34 @@ func pipeExists(name string) bool {
 // ingress or its scoped context endpoint.
 func dialLocal(ctx context.Context, path string) (net.Conn, error) {
 	name, err := currentPipeName(path)
+	if err != nil {
+		return nil, err
+	}
+	return dialPipe(ctx, name)
+}
+
+func isTemporaryAcceptError(err error) bool {
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	return errors.Is(err, windows.WSAEMFILE)
+}
+
+// dialControl verifies that the control key file at path is a private regular
+// file owned by the current user before reading the pipe key and verifying the
+// named pipe's owner SID. The exact unmodified path bytes are passed to
+// pipeName to match listenControl.
+func dialControl(ctx context.Context, path string) (net.Conn, error) {
+	if err := validateWindowsControlPath(path); err != nil {
+		return nil, err
+	}
+	file, err := winsec.OpenPrivateFile(path, windows.GENERIC_READ, windows.OPEN_EXISTING)
+	if err != nil {
+		return nil, err
+	}
+	name, err := readPipeName(file, path)
+	file.Close()
 	if err != nil {
 		return nil, err
 	}

@@ -20,6 +20,13 @@ const (
 	maxStatusWait      = 25 * time.Second
 )
 
+type bufferedConn struct {
+	net.Conn
+	reader *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
 type controlRequest struct {
 	Op           string          `json:"op"`
 	PeerID       string          `json:"peer_id,omitempty"`

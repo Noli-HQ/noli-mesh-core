@@ -5,14 +5,67 @@ import (
 	"errors"
 	"io"
 	"net"
+	"sync"
+	"sync/atomic"
 )
 
-type bufferedConn struct {
-	net.Conn
-	reader *bufio.Reader
+const bridgeBufferSize = 128 << 10
+
+var bridgeBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, bridgeBufferSize)
+		return &buf
+	},
 }
 
-func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+type prefixConn struct {
+	net.Conn
+	drained atomic.Bool
+	mu      sync.Mutex
+	prefix  []byte
+}
+
+func (c *prefixConn) Read(p []byte) (int, error) {
+	if !c.drained.Load() {
+		c.mu.Lock()
+		if len(c.prefix) > 0 {
+			n := copy(p, c.prefix)
+			clear(c.prefix[:n])
+			c.prefix = c.prefix[n:]
+			if len(c.prefix) == 0 {
+				c.prefix = nil
+				c.drained.Store(true)
+			}
+			c.mu.Unlock()
+			return n, nil
+		}
+		c.drained.Store(true)
+		c.mu.Unlock()
+	}
+	return c.Conn.Read(p)
+}
+
+func unwrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
+	if reader == nil || reader.Buffered() == 0 {
+		return conn
+	}
+	prefix := make([]byte, reader.Buffered())
+	_, _ = io.ReadFull(reader, prefix)
+	return &prefixConn{Conn: conn, prefix: prefix}
+}
+
+func isCanonicalInstanceID(id string) bool {
+	if len(id) != 64 {
+		return false
+	}
+	for i := range len(id) {
+		c := id[i]
+		if !('0' <= c && c <= '9' || 'a' <= c && c <= 'f') {
+			return false
+		}
+	}
+	return true
+}
 
 func readLine(reader *bufio.Reader, limit int) ([]byte, error) {
 	return readLineInto(reader, nil, limit)
@@ -53,10 +106,23 @@ func readLineInto(reader *bufio.Reader, dst []byte, limit int) ([]byte, error) {
 	}
 }
 
+type onlyReader struct{ io.Reader }
+type onlyWriter struct{ io.Writer }
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	bufp := bridgeBufPool.Get().(*[]byte)
+	buf := *bufp
+	defer func() {
+		clear(buf)
+		bridgeBufPool.Put(bufp)
+	}()
+	return io.CopyBuffer(onlyWriter{dst}, onlyReader{src}, buf)
+}
+
 func bridge(left net.Conn, right net.Conn) {
 	done := make(chan struct{}, 1)
-	go func() { io.Copy(left, right); left.Close(); right.Close(); done <- struct{}{} }()
-	io.Copy(right, left)
+	go func() { copyPooled(left, right); left.Close(); right.Close(); done <- struct{}{} }()
+	copyPooled(right, left)
 	left.Close()
 	right.Close()
 	<-done

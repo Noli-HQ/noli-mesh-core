@@ -139,7 +139,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	}
 	offer, _ := json.Marshal(pairOffer{1, requestID, r.id, peer.InstanceID, h.name})
 	sent := time.Now()
-	response, reader, err := request(conn, "POST", "/v1/pair", offer)
+	response, _, err := request(conn, "POST", "/v1/pair", offer)
 	if err != nil || response.StatusCode != 200 {
 		return Pairing{}, errors.New("peer refused pairing request")
 	}
@@ -166,7 +166,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	view := p.view
 	h.mu.Unlock()
 	keep = true
-	go h.finishOutgoing(r, p, reader)
+	go h.finishOutgoing(r, p, bufio.NewReader(response.Body))
 	return view, nil
 }
 
