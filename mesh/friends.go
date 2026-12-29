@@ -520,7 +520,11 @@ func bridgeFriends(ctx context.Context, client *tls.Conn, local net.Conn, gracef
 				// bytes whenever any unread request body remains in ingress's
 				// receive queue (for example an early HTTP 400/403/413 rejection,
 				// even for small bodies where local.Write already succeeded).
-				// Non-Unix transports (e.g., TCP resets) stay on forceCloseConn.
+				// Tradeoff: an ingress crash mid-response with unread request bytes
+				// on a close-delimited body also delivers close_notify (same as an
+				// empty-queue crash delivering io.EOF); Content-Length/chunked
+				// framing still detects truncation, and non-Unix resets stay on
+				// forceCloseConn.
 				graceful = true
 			}
 		}

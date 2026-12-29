@@ -924,22 +924,23 @@ func TestAcceptFriendsGracefulCloseNotifyAndStalledFallback(t *testing.T) {
 		}
 		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
 		cliTLS := tls.Client(strictCli, &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true,
+			MinVersion:                  tls.VersionTLS13,
+			InsecureSkipVerify:          true,
+			DynamicRecordSizingDisabled: true,
 		})
 		defer cliTLS.Close()
 		if err := cliTLS.Handshake(); err != nil {
 			t.Fatalf("strict client TLS handshake: %v", err)
 		}
 
-		// Write headers + a 16 KiB body in one shot: larger than ingress's 4 KiB
-		// bufio.Reader so local.Write blocks on the unbuffered net.Pipe and hits
-		// io.ErrClosedPipe when ingress closes early, while small enough that
-		// bridgeFriends drains the server's TCP receive buffer completely (so
-		// Windows TCP sends a clean FIN rather than RST on socket close).
+		// Write headers + an 8 KiB body in a single TLS record (> 4 KiB
+		// bufio.Reader buffer so local.Write blocks on the unbuffered net.Pipe
+		// and hits io.ErrClosedPipe on early close, and <= 16 KiB max TLS record
+		// so bridgeFriends drains the server's TCP receive buffer in one read
+		// and Windows TCP sends a clean FIN rather than RST on socket close).
 		upload := append(
-			[]byte("POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 16384\r\nConnection: close\r\n\r\n"),
-			bytes.Repeat([]byte("U"), 16384)...,
+			[]byte("POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"),
+			bytes.Repeat([]byte("U"), 8192)...,
 		)
 		if _, err := cliTLS.Write(upload); err != nil {
 			t.Fatalf("write upload request: %v", err)
@@ -1053,21 +1054,23 @@ func TestAcceptFriendsGracefulCloseNotifyAndStalledFallback(t *testing.T) {
 		}
 		strictCli := &strictTLSCloseNotifyConn{Conn: rawCli}
 		cliTLS := tls.Client(strictCli, &tls.Config{
-			MinVersion:         tls.VersionTLS13,
-			InsecureSkipVerify: true,
+			MinVersion:                  tls.VersionTLS13,
+			InsecureSkipVerify:          true,
+			DynamicRecordSizingDisabled: true,
 		})
 		defer cliTLS.Close()
 		if err := cliTLS.Handshake(); err != nil {
 			t.Fatalf("strict client TLS handshake: %v", err)
 		}
 
-		// Send a small 4 KiB unread POST body that fits completely inside Linux's
-		// AF_UNIX socket buffer so local.Write succeeds and never returns EPIPE,
-		// while Linux unix_release_sock still delivers ECONNRESET after draining
+		// Send an 8 KiB unread POST body in a single TLS record (> 4 KiB ingress
+		// bufio.Reader buffer, <= 16 KiB TLS max record, and well inside Linux's
+		// AF_UNIX socket buffer) so local.Write succeeds in one write and Linux
+		// unix_release_sock deterministically delivers ECONNRESET after draining
 		// the 413 response.
 		upload := append(
-			[]byte("POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n"),
-			bytes.Repeat([]byte("U"), 4096)...,
+			[]byte("POST /upload HTTP/1.1\r\nHost: friends.invalid\r\nContent-Length: 8192\r\nConnection: close\r\n\r\n"),
+			bytes.Repeat([]byte("U"), 8192)...,
 		)
 		if _, err := cliTLS.Write(upload); err != nil {
 			t.Fatalf("write small upload request: %v", err)

@@ -481,7 +481,10 @@ func TestSSHStdioNonHalfCloseFallbackAndWriteError(t *testing.T) {
 				var base net.Conn = c1
 				var stdin io.Reader = strings.NewReader("")
 				if tc.writeFail {
-					base = &writeFailConn{Conn: c1, writeErr: syscall.EPIPE}
+					base = &writeFailConn{
+						customCloseErrConn: customCloseErrConn{Conn: c1, closeErr: net.ErrClosed},
+						writeErr:           syscall.EPIPE,
+					}
 					stdin = strings.NewReader("client-bytes")
 				}
 				gated := &gatedHalfCloseConn{
