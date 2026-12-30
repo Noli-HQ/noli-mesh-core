@@ -85,7 +85,11 @@ func TestPiggybackedBannerAcrossDialPaths(t *testing.T) {
 				PairedServer: PairedServer{InstanceID: srvID, PeerID: "piggy-srv", Name: "piggy"},
 				SPKI:         bytes.Clone(srvCert.Leaf.RawSubjectPublicKeyInfo),
 			}
-			a.Node.disk.Peers["piggy-srv"] = Peer{PeerID: "piggy-srv", InstanceID: srvID, Name: "piggy", Online: true, Paired: true}
+			a.Node.disk.Peers[srvID] = Peer{PeerID: "piggy-srv", InstanceID: srvID, Name: "piggy", Online: true, Paired: true}
+			if a.Node.run.tsPeers == nil {
+				a.Node.run.tsPeers = map[string]Peer{}
+			}
+			a.Node.run.tsPeers["piggy-srv"] = Peer{PeerID: "piggy-srv", InstanceID: srvID, Name: "piggy", Online: true, Paired: true}
 			if a.Node.run.sharePeers == nil {
 				a.Node.run.sharePeers = map[string]string{}
 			}
@@ -200,6 +204,7 @@ func TestServerSideHijackUnwrapPipelinedBytes(t *testing.T) {
 			Role         string `json:"role"`
 			Generation   string `json:"generation"`
 			Forwarded    bool   `json:"forwarded"`
+			Transport    string `json:"transport,omitempty"`
 		}
 		if readJSON(r, &preface) != nil {
 			return
@@ -376,7 +381,7 @@ func TestContextRequestCertificateValidationParity(t *testing.T) {
 		network.mu.Unlock()
 
 		a.Node.mu.Lock()
-		a.Node.disk.Peers["ctx-peer"] = Peer{
+		a.Node.disk.Peers[queryID] = Peer{
 			PeerID:     "ctx-peer",
 			InstanceID: queryID,
 			Name:       "ctx-peer",

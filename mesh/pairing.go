@@ -63,32 +63,67 @@ func compareCode(state tls.ConnectionState, requestID, controllerID, serverID st
 	return code[:4] + "-" + code[4:8] + "-" + code[8:12] + "-" + code[12:], nil
 }
 
-func (h *Node) pairSlotLocked(direction string) (bool, error) {
+func (h *Node) pairSlotLocked(direction string, transport TransportKind) (bool, error) {
 	expired := h.expireLocked()
 	count := 0
+	lanCount := 0
 	for _, p := range h.pairs {
 		if p.view.Direction == direction && (p.view.State == "pending" || p.view.State == "approved") {
 			count++
+			if p.transport == TransportLAN {
+				lanCount++
+			}
 		}
 	}
 	if count >= 8 || len(h.pairs) >= 128 {
 		return expired, ErrPairingLimit
 	}
+	if direction == "incoming" && transport == TransportLAN && lanCount >= maxLANPendingPairs {
+		return expired, ErrPairingLimit
+	}
 	return expired, nil
 }
 
-func (h *Node) startPair(peerID string) (Pairing, error) {
+// resolvePeerLocked finds a peer by canonical InstanceID first, falling back to
+// matching a non-empty legacy PeerID (preferring an online peer over an offline
+// remembered entry, with deterministic tie-breaking by InstanceID).
+func (h *Node) resolvePeerLocked(targetID string) (Peer, bool) {
+	if targetID == "" {
+		return Peer{}, false
+	}
+	if peer, ok := h.disk.Peers[targetID]; ok {
+		return peer, true
+	}
+	var fallback Peer
+	var found bool
+	for _, peer := range h.disk.Peers {
+		if peer.PeerID != "" && peer.PeerID == targetID {
+			if peer.Online {
+				if !found || !fallback.Online || peer.InstanceID < fallback.InstanceID {
+					fallback = peer
+					found = true
+				}
+			} else if !found || (!fallback.Online && peer.InstanceID < fallback.InstanceID) {
+				fallback = peer
+				found = true
+			}
+		}
+	}
+	return fallback, found
+}
+
+func (h *Node) startPair(targetID string) (Pairing, error) {
 	r, err := h.currentRun()
 	if err != nil {
 		return Pairing{}, err
 	}
 	h.mu.Lock()
-	peer, exists := h.disk.Peers[peerID]
+	peer, exists := h.resolvePeerLocked(targetID)
 	if !exists || !peer.Online {
 		h.mu.unlockQuiet()
 		return Pairing{}, ErrPeerNotFound
 	}
-	expired, err := h.pairSlotLocked("outgoing")
+	expired, err := h.pairSlotLocked("outgoing", TransportTailscale)
 	if err != nil {
 		if expired {
 			h.mu.Unlock()
@@ -97,11 +132,10 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 		}
 		return Pairing{}, err
 	}
+	// Pin lookup strictly by canonical InstanceID (never PeerID, avoiding "" == "" collisions).
 	var pin []byte
-	for _, grant := range h.disk.Outgoing {
-		if grant.PeerID == peerID {
-			pin = grant.SPKI
-		}
+	if grant, ok := h.disk.Outgoing[peer.InstanceID]; ok {
+		pin = grant.SPKI
 	}
 	if expired {
 		h.mu.Unlock()
@@ -110,7 +144,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
-	conn, err := h.dialPeer(ctx, r, peerID, pin)
+	conn, transport, slotGen, err := h.dialCandidateRoutes(ctx, r, peer.InstanceID, peer.PeerID, pin, false)
 	if err != nil {
 		return Pairing{}, err
 	}
@@ -145,16 +179,30 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 	}
 	expires := time.Now().Add(pairLifetime)
 	conn.SetDeadline(expires)
-	p := &pendingPair{view: Pairing{RequestID: requestID, PeerID: peerID, InstanceID: peer.InstanceID,
-		Name: peer.Name, Direction: "outgoing", Code: code, State: "pending", ExpiresMS: expires.UnixMilli()},
-		spki: bytes.Clone(cert.RawSubjectPublicKeyInfo), conn: conn, decision: make(chan string, 1),
-		peerExpiresMS: sent.Add(pairLifetime).UnixMilli()}
-	h.mu.Lock()
-	if h.run != r {
-		h.mu.unlockQuiet()
-		return Pairing{}, errors.New("Tailscale disconnected")
+	p := &pendingPair{
+		view: Pairing{
+			RequestID:  requestID,
+			PeerID:     peer.PeerID,
+			InstanceID: peer.InstanceID,
+			Name:       peer.Name,
+			Direction:  "outgoing",
+			Code:       code,
+			State:      "pending",
+			ExpiresMS:  expires.UnixMilli(),
+		},
+		spki:          bytes.Clone(cert.RawSubjectPublicKeyInfo),
+		conn:          conn,
+		transport:     transport,
+		slotGen:       slotGen,
+		decision:      make(chan string, 1),
+		peerExpiresMS: sent.Add(pairLifetime).UnixMilli(),
 	}
-	if expired, err := h.pairSlotLocked("outgoing"); err != nil {
+	h.mu.Lock()
+	if !h.transportOnlineLocked(r, transport, slotGen) {
+		h.mu.unlockQuiet()
+		return Pairing{}, errors.New("mesh transport disconnected")
+	}
+	if expired, err := h.pairSlotLocked("outgoing", transport); err != nil {
 		if expired {
 			h.mu.Unlock()
 		} else {
@@ -171,6 +219,7 @@ func (h *Node) startPair(peerID string) (Pairing, error) {
 }
 
 func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
 	var offer pairOffer
 	data, err := io.ReadAll(io.LimitReader(req.Body, maxWireLine+1))
 	if err != nil || len(data) > maxWireLine {
@@ -198,12 +247,33 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		http.Error(w, "transaction channel mismatch", 403)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, 3*time.Second)
-	defer cancel()
-	peerID, err := r.backend.peerID(ctx, req.RemoteAddr, false)
-	if err != nil {
-		http.Error(w, "unknown peer", 403)
-		return
+	var peerID string
+	if info.transport == TransportTailscale {
+		h.mu.Lock()
+		ts := r.ts
+		var backend networkBackend
+		if h.tsOnlineLocked(r, info.gen) && ts != nil {
+			backend = ts.backend
+		}
+		h.mu.unlockQuiet()
+		if backend == nil {
+			http.Error(w, "pairing unavailable", 503)
+			return
+		}
+		ctx, cancel := context.WithTimeout(ts.ctx, 3*time.Second)
+		defer cancel()
+		peerID, err = backend.peerID(ctx, req.RemoteAddr, false)
+		if err != nil {
+			http.Error(w, "unknown peer", 403)
+			return
+		}
+	} else {
+		// Apply LAN pairing rate limits to ALL LAN POST /v1/pair attempts (including
+		// already-paired SPKIs) so no LAN peer can exhaust incoming pairing slots.
+		if !h.allowLANPairRate(req.RemoteAddr) {
+			http.Error(w, "too many pairing requests", http.StatusTooManyRequests)
+			return
+		}
 	}
 	code, err := compareCode(*req.TLS, offer.RequestID, controllerID, r.id)
 	if err != nil {
@@ -211,12 +281,12 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		return
 	}
 	h.mu.Lock()
-	if h.run != r {
+	if !h.transportOnlineLocked(r, info.transport, info.gen) {
 		h.mu.unlockQuiet()
 		http.Error(w, "pairing unavailable", 409)
 		return
 	}
-	expired, slotErr := h.pairSlotLocked("incoming")
+	expired, slotErr := h.pairSlotLocked("incoming", info.transport)
 	dup := h.pairs[offer.RequestID] != nil
 	if expired {
 		h.mu.Unlock()
@@ -232,13 +302,13 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 		return
 	}
 	h.mu.Lock()
-	if h.run != r {
+	if !h.transportOnlineLocked(r, info.transport, info.gen) {
 		h.mu.unlockQuiet()
 		_ = forceCloseConn(conn)
 		h.untrack(conn)
 		return
 	}
-	expired, slotErr = h.pairSlotLocked("incoming")
+	expired, slotErr = h.pairSlotLocked("incoming", info.transport)
 	if slotErr != nil || h.pairs[offer.RequestID] != nil {
 		if expired {
 			h.mu.Unlock()
@@ -251,9 +321,23 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 	}
 	expires := time.Now().Add(pairLifetime)
 	conn.SetDeadline(expires)
-	p := &pendingPair{view: Pairing{RequestID: offer.RequestID, PeerID: peerID, InstanceID: controllerID,
-		Name: cleanName(offer.Name), Direction: "incoming", Code: code, State: "pending", ExpiresMS: expires.UnixMilli()},
-		spki: bytes.Clone(cert.RawSubjectPublicKeyInfo), conn: conn, decision: make(chan string, 1)}
+	p := &pendingPair{
+		view: Pairing{
+			RequestID:  offer.RequestID,
+			PeerID:     peerID,
+			InstanceID: controllerID,
+			Name:       cleanName(offer.Name),
+			Direction:  "incoming",
+			Code:       code,
+			State:      "pending",
+			ExpiresMS:  expires.UnixMilli(),
+		},
+		spki:      bytes.Clone(cert.RawSubjectPublicKeyInfo),
+		conn:      conn,
+		transport: info.transport,
+		slotGen:   info.gen,
+		decision:  make(chan string, 1),
+	}
 	h.pairs[offer.RequestID] = p
 	h.mu.Unlock()
 	defer forceCloseConn(conn)
@@ -395,7 +479,12 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 					return
 				}
 				old, exists := h.disk.Outgoing[p.view.InstanceID]
-				h.disk.Outgoing[p.view.InstanceID] = outgoingGrant{PairedServer: PairedServer{p.view.InstanceID, p.view.PeerID, p.view.Name}, SPKI: p.spki}
+				// Re-pairing over LAN must never erase a previously known Tailscale PeerID.
+				nextPeerID := p.view.PeerID
+				if nextPeerID == "" && exists {
+					nextPeerID = old.PeerID
+				}
+				h.disk.Outgoing[p.view.InstanceID] = outgoingGrant{PairedServer: PairedServer{p.view.InstanceID, nextPeerID, p.view.Name}, SPKI: p.spki}
 				if err := h.store.save(h.disk); err != nil {
 					if !stateSaveCommitted(err) {
 						if exists {
@@ -404,6 +493,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 							delete(h.disk.Outgoing, p.view.InstanceID)
 						}
 					} else if exists {
+						h.bumpGrantGenLocked(p.view.InstanceID)
 						for live := range h.outbound[p.view.InstanceID] {
 							_ = forceCloseConn(live)
 						}
@@ -415,6 +505,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 					h.mu.Unlock()
 					return
 				}
+				h.bumpGrantGenLocked(p.view.InstanceID)
 				if exists {
 					for live := range h.outbound[p.view.InstanceID] {
 						_ = forceCloseConn(live)

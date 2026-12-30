@@ -381,9 +381,13 @@ func TestDiscoverySaveFailure(t *testing.T) {
 			}
 			// An empty test roster makes discovery drop the saved, unpaired peer,
 			// without any background loop or real Tailscale enrollment.
-			r := &networkRun{ctx: context.Background(), backend: &testBackend{network: newNetwork()}}
-			h.run, h.state, h.disk.Enabled = r, "online", true
-			h.disk.Peers["missing"] = Peer{PeerID: "missing", InstanceID: h.id, Name: "saved peer", Online: true}
+			r := &networkRun{
+				ctx:     context.Background(),
+				ts:      &tsSlot{gen: 1, backend: &testBackend{network: newNetwork()}},
+				tsPeers: map[string]Peer{"missing": {PeerID: "missing", InstanceID: h.id, Name: "saved peer", Online: true}},
+			}
+			h.run, h.tsState, h.disk.Enabled = r, "online", true
+			h.disk.Peers[h.id] = Peer{PeerID: "missing", InstanceID: h.id, Name: "saved peer", Online: true}
 			t.Cleanup(func() {
 				h.run = nil
 				h.close()
@@ -394,7 +398,7 @@ func TestDiscoverySaveFailure(t *testing.T) {
 			h.store.syncFile = persistenceSyncFault(stage.afterRename)
 			err = h.discover(r)
 			assertPersistenceError(t, err, stage.afterRename)
-			if !errors.Is(err, errPersistenceFault) || h.disk.Peers["missing"].Online == stage.afterRename {
+			if !errors.Is(err, errPersistenceFault) || h.disk.Peers[h.id].Online == stage.afterRename {
 				t.Fatal("discovery lost its error or rolled back the wrong state")
 			}
 			status := h.status()
@@ -497,8 +501,9 @@ func TestOpenSkipsUnchangedPlaintextRewrite(t *testing.T) {
 		t.Fatalf("clean reopen dir sync fault: got %v, want committed errPersistenceFault", err)
 	}
 
-	// 4. Legacy file with unpaired peer must compare unequal and rewrite cleanly.
+	// 4. Legacy v1 file with unpaired peer must compare unequal and rewrite cleanly.
 	state := readPersistedState(t, dir)
+	state.Version = 1
 	state.Peers["unpaired-peer"] = Peer{PeerID: "unpaired-peer", InstanceID: fingerprint([]byte("stranger")), Name: "Stranger", Online: true}
 	rawLegacy, err := json.Marshal(state)
 	if err != nil {
@@ -516,11 +521,15 @@ func TestOpenSkipsUnchangedPlaintextRewrite(t *testing.T) {
 	if _, ok := rewritten.Peers["unpaired-peer"]; ok {
 		t.Fatal("legacy unpaired peer was not rewritten out of state.json on open")
 	}
+	if rewritten.Version != currentStateVersion {
+		t.Fatalf("legacy state was not upgraded to version %d", currentStateVersion)
+	}
 
-	// 5. Legacy file with Online: true paired peer must compare unequal and rewrite cleanly.
+	// 5. Legacy v1 file with Online: true paired peer must compare unequal and rewrite cleanly.
 	spki := []byte("paired-server-spki")
 	serverID := fingerprint(spki)
 	state = readPersistedState(t, dir)
+	state.Version = 1
 	state.Outgoing[serverID] = outgoingGrant{PairedServer: PairedServer{InstanceID: serverID, PeerID: "srv", Name: "Srv"}, SPKI: spki}
 	state.Peers["srv"] = Peer{PeerID: "srv", InstanceID: serverID, Name: "Srv", Online: true}
 	rawOnline, err := json.Marshal(state)
@@ -536,8 +545,8 @@ func TestOpenSkipsUnchangedPlaintextRewrite(t *testing.T) {
 	}
 	h4.close()
 	rewritten = readPersistedState(t, dir)
-	if p, ok := rewritten.Peers["srv"]; !ok || p.Online {
-		t.Fatalf("legacy Online: true paired peer was not rewritten offline on open: %+v", p)
+	if p, ok := rewritten.Peers[serverID]; !ok || p.Online || p.PeerID != "srv" {
+		t.Fatalf("legacy Online: true paired peer was not migrated and rewritten offline on open: %+v", p)
 	}
 
 	// 6. Expiring certificate (<30d): loadIdentity renews cert and open rewrites cleanly.

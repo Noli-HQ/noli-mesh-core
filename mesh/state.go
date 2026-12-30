@@ -1,15 +1,22 @@
 package mesh
 
 import (
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
+	"sort"
 )
 
-const maxStateBytes = 4 << 20
+const (
+	maxStateBytes       = 4 << 20
+	currentStateVersion = 2
+	maxTrustedNetworks  = 64
+)
 
 type PairedServer struct {
 	InstanceID string `json:"instance_id"`
@@ -61,22 +68,52 @@ type incomingGrant struct {
 }
 
 type Peer struct {
-	PeerID     string `json:"peer_id"`
-	InstanceID string `json:"instance_id"`
-	Name       string `json:"name"`
-	Online     bool   `json:"online"`
-	Paired     bool   `json:"paired"`
+	PeerID     string   `json:"peer_id"`
+	InstanceID string   `json:"instance_id"`
+	Name       string   `json:"name"`
+	Online     bool     `json:"online"`
+	Paired     bool     `json:"paired"`
+	Transports []string `json:"transports,omitempty"`
+}
+
+type TrustedNetwork struct {
+	ID            string `json:"id"`
+	Label         string `json:"label"`
+	Subnet        string `json:"subnet"`
+	AddedMS       int64  `json:"added_ms"`
+	VirtualRouter bool   `json:"virtual_router,omitempty"`
+}
+
+type LANNetworkCandidate struct {
+	ID            string `json:"id"`
+	IfaceName     string `json:"iface_name"`
+	Subnet        string `json:"subnet"`
+	GatewayIP     string `json:"gateway_ip"`
+	WinCategory   string `json:"win_category,omitempty"`
+	VirtualRouter bool   `json:"virtual_router,omitempty"`
+	Trusted       bool   `json:"trusted"`
+	Eligible      bool   `json:"eligible"`
+}
+
+type lanDiskConfig struct {
+	Enabled         bool             `json:"enabled"`
+	LocalSalt       []byte           `json:"local_salt,omitempty"`
+	TrustedNetworks []TrustedNetwork `json:"trusted_networks,omitempty"`
 }
 
 type diskState struct {
-	Version      int                      `json:"version"`
-	Enabled      bool                     `json:"enabled"`
-	ResetPending bool                     `json:"reset_pending,omitempty"`
-	Key          []byte                   `json:"private_key"`
-	Certificate  []byte                   `json:"certificate"`
-	Outgoing     map[string]outgoingGrant `json:"outgoing"`
-	Incoming     map[string]incomingGrant `json:"incoming"`
-	Peers        map[string]Peer          `json:"peers"`
+	Version               int                      `json:"version"`
+	Enabled               bool                     `json:"enabled"`
+	ResetPending          bool                     `json:"reset_pending,omitempty"`
+	TailscaleResetPending bool                     `json:"tailscale_reset_pending,omitempty"`
+	ControlURL            string                   `json:"control_url,omitempty"`
+	TailscaleEnabled      bool                     `json:"tailscale_enabled"`
+	LAN                   lanDiskConfig            `json:"lan"`
+	Key                   []byte                   `json:"private_key"`
+	Certificate           []byte                   `json:"certificate"`
+	Outgoing              map[string]outgoingGrant `json:"outgoing"`
+	Incoming              map[string]incomingGrant `json:"incoming"`
+	Peers                 map[string]Peer          `json:"peers"`
 	// Protected state only: why a new identity replaced the old one. Desktop
 	// state never sets it, so its JSON is unchanged.
 	StateReset string `json:"state_reset,omitempty"`
@@ -121,9 +158,26 @@ func stateSaveCommitted(err error) bool {
 	return errors.As(err, &saveErr) && saveErr.committed
 }
 
+func newLocalSalt() ([]byte, error) {
+	salt := make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return nil, err
+	}
+	return salt, nil
+}
+
 func newDiskState() (diskState, error) {
-	state := diskState{Version: 1, Outgoing: map[string]outgoingGrant{}, Incoming: map[string]incomingGrant{}, Peers: map[string]Peer{}}
-	var err error
+	salt, err := newLocalSalt()
+	if err != nil {
+		return diskState{}, err
+	}
+	state := diskState{
+		Version:  currentStateVersion,
+		LAN:      lanDiskConfig{LocalSalt: salt},
+		Outgoing: map[string]outgoingGrant{},
+		Incoming: map[string]incomingGrant{},
+		Peers:    map[string]Peer{},
+	}
 	state.Key, state.Certificate, err = makeIdentity()
 	return state, err
 }
@@ -189,34 +243,134 @@ func (s *stateStore) loadPlain() (diskState, error) {
 	s.loadedDigest = sha256.Sum256(data)
 	s.hasDigest = true
 	s.syncedOnLoad = false
-	return decodeState(data)
+	state, wasV1, err := decodeState(data)
+	if err != nil {
+		return diskState{}, err
+	}
+	if wasV1 {
+		state.TailscaleEnabled = !state.ResetPending && (state.Enabled || s.hasTailscaleState())
+		s.migrated = true
+	}
+	return state, nil
 }
 
-func decodeState(data []byte) (diskState, error) {
+func isCanonicalHexID(id string) bool {
+	decoded, err := hex.DecodeString(id)
+	return err == nil && len(decoded) == 32 && hex.EncodeToString(decoded) == id
+}
+
+func decodeState(data []byte) (diskState, bool, error) {
 	var state diskState
-	if json.Unmarshal(data, &state) != nil || state.Version != 1 || state.Outgoing == nil || state.Incoming == nil || state.Peers == nil {
-		return diskState{}, ErrStateUnreadable
+	if json.Unmarshal(data, &state) != nil || (state.Version != 1 && state.Version != currentStateVersion) || state.Outgoing == nil || state.Incoming == nil || state.Peers == nil {
+		return diskState{}, false, ErrStateUnreadable
+	}
+	wasV1 := state.Version == 1
+	if !wasV1 {
+		normalized, err := normalizeControlURL(state.ControlURL)
+		if err != nil {
+			return diskState{}, false, ErrStateUnreadable
+		}
+		state.ControlURL = normalized
+		if len(state.LAN.TrustedNetworks) > maxTrustedNetworks {
+			return diskState{}, false, ErrStateUnreadable
+		}
+		seenNet := make(map[string]bool, len(state.LAN.TrustedNetworks))
+		for _, tn := range state.LAN.TrustedNetworks {
+			if tn.ID == "" || seenNet[tn.ID] {
+				return diskState{}, false, ErrStateUnreadable
+			}
+			seenNet[tn.ID] = true
+		}
+	} else {
+		state.ControlURL = ""
+		state.TailscaleResetPending = false
+		state.LAN = lanDiskConfig{Enabled: false}
+	}
+	if len(state.LAN.LocalSalt) != 32 {
+		salt, err := newLocalSalt()
+		if err != nil {
+			return diskState{}, false, ErrStateUnreadable
+		}
+		state.LAN.LocalSalt = salt
 	}
 	for id, grant := range state.Outgoing {
-		if id != grant.InstanceID || id != fingerprint(grant.SPKI) || grant.PeerID == "" {
-			return diskState{}, ErrStateUnreadable
+		if id != grant.InstanceID || id != fingerprint(grant.SPKI) {
+			return diskState{}, false, ErrStateUnreadable
+		}
+		if wasV1 && grant.PeerID == "" {
+			return diskState{}, false, ErrStateUnreadable
 		}
 	}
 	for id, grant := range state.Incoming {
 		if id != grant.ControllerID || id != fingerprint(grant.SPKI) || !boundGrant(grant.Controller) {
-			return diskState{}, ErrStateUnreadable
+			return diskState{}, false, ErrStateUnreadable
 		}
 	}
-	// Peers seen but never paired are not remembered across a restart.
-	for id, peer := range state.Peers {
-		if !state.pairedWith(peer.InstanceID) {
-			delete(state.Peers, id)
-			continue
+	// Re-key v1 Peers deterministically from PeerID -> InstanceID, and sanitize
+	// v2 Peers. Unpaired peers are never remembered across a restart.
+	if wasV1 {
+		keys := make([]string, 0, len(state.Peers))
+		for k := range state.Peers {
+			keys = append(keys, k)
 		}
-		peer.Online = false
-		state.Peers[id] = peer
+		sort.Strings(keys)
+		rekeyed := make(map[string]Peer, len(state.Peers))
+		for _, k := range keys {
+			peer := state.Peers[k]
+			if !isCanonicalHexID(peer.InstanceID) || !state.pairedWith(peer.InstanceID) {
+				continue
+			}
+			peer.Online = false
+			peer.Transports = nil
+			existing, dup := rekeyed[peer.InstanceID]
+			if !dup {
+				rekeyed[peer.InstanceID] = peer
+				continue
+			}
+			// Prefer the entry matching Outgoing[id].PeerID, else keep the
+			// lexicographically smallest PeerID (already visited first or tie-broken).
+			if grant, ok := state.Outgoing[peer.InstanceID]; ok && grant.PeerID != "" {
+				if peer.PeerID == grant.PeerID && existing.PeerID != grant.PeerID {
+					rekeyed[peer.InstanceID] = peer
+				}
+				continue
+			}
+			if peer.PeerID != "" && (existing.PeerID == "" || peer.PeerID < existing.PeerID) {
+				rekeyed[peer.InstanceID] = peer
+			}
+		}
+		state.Peers = rekeyed
+		state.Version = currentStateVersion
+	} else {
+		for id, peer := range state.Peers {
+			if id != peer.InstanceID || !isCanonicalHexID(peer.InstanceID) {
+				return diskState{}, false, ErrStateUnreadable
+			}
+			if !state.pairedWith(peer.InstanceID) {
+				delete(state.Peers, id)
+				continue
+			}
+			peer.Online = false
+			peer.Transports = nil
+			state.Peers[id] = peer
+		}
 	}
-	return state, nil
+	return state, wasV1, nil
+}
+
+// hasTailscaleState reports whether tsnet persisted enrollment state on disk
+// (used during v1 -> v2 migration so enrolled-but-disconnected users keep
+// TailscaleEnabled = true and reconnect via Enable(false) without re-login).
+func (s *stateStore) hasTailscaleState() bool {
+	for _, name := range []string{
+		filepath.Join("tailscale", "tailscaled.state"),
+		filepath.Join("tailscale", "tailscaled.state.sealed"),
+	} {
+		if _, err := os.Lstat(filepath.Join(s.dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // pairedWith reports whether this node holds a grant in either direction for
@@ -277,9 +431,13 @@ func (s *stateStore) loadSealed() (diskState, error) {
 	s.loadedDigest = sha256.Sum256(plain)
 	s.hasDigest = true
 	s.syncedOnLoad = false
-	state, err := decodeState(plain)
+	state, wasV1, err := decodeState(plain)
 	if err != nil {
 		return diskState{}, err
+	}
+	if wasV1 {
+		state.TailscaleEnabled = !state.ResetPending && (state.Enabled || s.hasTailscaleState())
+		s.migrated = true
 	}
 	// Earlier generations stay until Open has made this document durable: a
 	// reset whose rename was never synced may still lose it to a crash, and
@@ -471,6 +629,21 @@ func (s *stateStore) finalizeOpen(state diskState, forceSave bool) error {
 }
 
 func marshalState(state diskState) ([]byte, error) {
+	state.Version = currentStateVersion
+	// Strip ephemeral runtime transport slices before persisting so LAN/Tailscale
+	// route flaps never trigger unnecessary state saves or leave stale transport
+	// lists on disk.
+	if len(state.Peers) > 0 {
+		persisted := make(map[string]Peer, len(state.Peers))
+		for k, p := range state.Peers {
+			p.Transports = nil
+			persisted[k] = p
+		}
+		state.Peers = persisted
+	}
+	if len(state.LAN.TrustedNetworks) > 0 {
+		state.LAN.TrustedNetworks = slices.Clone(state.LAN.TrustedNetworks)
+	}
 	data, err := json.Marshal(state)
 	if err != nil || len(data) > maxStateBytes {
 		clear(data)

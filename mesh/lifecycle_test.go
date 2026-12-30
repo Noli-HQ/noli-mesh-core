@@ -320,8 +320,12 @@ func TestSuspendKeepsPendingSigninAndResumeReconciles(t *testing.T) {
 	// Approval completed in the browser surfaces through the same node.
 	c.Node.mu.Lock()
 	run := c.Node.run
+	var backend networkBackend
+	if run != nil && run.ts != nil {
+		backend = run.ts.backend
+	}
 	c.Node.mu.Unlock()
-	if run.backend != networkBackend(signin) {
+	if backend != networkBackend(signin) {
 		t.Fatal("run changed")
 	}
 }

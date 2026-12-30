@@ -109,16 +109,18 @@ func TestScopedIdentityMismatchAndOffline(t *testing.T) {
 	a, b := scopedFixture(t, func(conn net.Conn) { t.Error("forged/offline request reached endpoint") })
 	forged := strings.Repeat("a", 64)
 	a.Node.mu.Lock()
-	peer := a.Node.disk.Peers["destination"]
+	peer := a.Node.disk.Peers[b.Node.id]
+	delete(a.Node.disk.Peers, b.Node.id)
 	peer.InstanceID = forged
-	a.Node.disk.Peers["destination"] = peer
+	a.Node.disk.Peers[forged] = peer
 	a.Node.mu.Unlock()
 	if _, err := scopedCall(t, a, forged, `{"op":"check","reference_id":"ref"}`); err == nil { t.Fatal("forged discovery identity accepted") }
 	if _, err := scopedCall(t, a, "127.0.0.1:1234", `{"op":"check","reference_id":"ref"}`); err == nil { t.Fatal("raw address accepted") }
 	a.Node.mu.Lock()
+	delete(a.Node.disk.Peers, forged)
 	peer.InstanceID = b.Node.id
 	peer.Online = false
-	a.Node.disk.Peers["destination"] = peer
+	a.Node.disk.Peers[b.Node.id] = peer
 	a.Node.mu.Unlock()
 	if _, err := scopedCall(t, a, b.Node.id, `{"op":"check","reference_id":"ref"}`); err == nil { t.Fatal("offline discovery accepted") }
 }

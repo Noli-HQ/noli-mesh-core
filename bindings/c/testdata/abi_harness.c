@@ -477,6 +477,36 @@ int main(int argc, char **argv) {
 	CHECK(fd == -1 && err[0] != 0, "offline forwarded dial left a descriptor or no message");
 	EXPECT(noli_mesh_disconnect(h, err, sizeof err), NOLI_MESH_OK);
 
+	/* ABI 3: Headscale control URL, auth-key validation, and LAN-direct controls. */
+	EXPECT(noli_mesh_set_control_server(h, NULL, err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_control_server(h, "http://hs.example.com", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_control_server(h, "https://hs.example.com/subpath", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_control_server(h, "https://127.0.0.1", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_control_server(h, "https://hs.example.com:443", err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_status(h, &json, err, sizeof err), NOLI_MESH_OK);
+	CHECK(contains(json, "\"control_url\":\"https://hs.example.com\""), "control_url not canonicalized");
+	noli_mesh_string_free(json);
+	EXPECT(noli_mesh_set_control_server(h, "", err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_tailscale_sign_out(h, err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_enable_with_auth_key(h, NULL, err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_enable_with_auth_key(h, "", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_enable_with_auth_key(h, "tskey-client-not-supported", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_lan_peers(h, NULL, err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_lan_peers(h, "[{\"tag\":\"0123456789abcdef\",\"pairing_open\":true,\"addrs\":[\"127.0.0.1:7443\"]}]", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_set_lan_peers(h, "[{\"tag\":\"0123456789abcdef\",\"pairing_open\":true,\"addrs\":[\"8.8.8.8:7443\"]}]", err, sizeof err), NOLI_MESH_E_INVALID_ARGUMENT);
+	EXPECT(noli_mesh_discover_lan(h, err, sizeof err), NOLI_MESH_E_STATE);
+	/* Enable LAN-only mode (zero Tailscale), inject an RFC 1918 snapshot, and disable LAN. */
+	EXPECT(noli_mesh_set_lan_enabled(h, 1, err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_status(h, &json, err, sizeof err), NOLI_MESH_OK);
+	CHECK(contains(json, "\"state\":\"online\"") && contains(json, "\"lan\":{\"enabled\":true,\"state\":\"online\""), "LAN-only mode did not come online");
+	noli_mesh_string_free(json);
+	EXPECT(noli_mesh_set_lan_peers(h, "[{\"tag\":\"0123456789abcdef\",\"pairing_open\":false,\"addrs\":[\"192.168.1.42:7443\"]}]", err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_discover_lan(h, err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_set_lan_enabled(h, 0, err, sizeof err), NOLI_MESH_OK);
+	EXPECT(noli_mesh_status(h, &json, err, sizeof err), NOLI_MESH_OK);
+	CHECK(contains(json, "\"state\":\"disabled\""), "disabling LAN-only mode did not collapse to disabled");
+	noli_mesh_string_free(json);
+
 	/* Status event stream: argument checks, the current snapshot, and no
 	 * event (a timeout) while nothing changes. */
 	uint64_t seq = 7;
@@ -591,6 +621,12 @@ int main(int argc, char **argv) {
 	EXPECT(noli_mesh_close(0, err, sizeof err), NOLI_MESH_E_HANDLE);
 	EXPECT(noli_mesh_enable(h, err, sizeof err), NOLI_MESH_E_HANDLE);
 	EXPECT(noli_mesh_login(h, err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_set_control_server(h, "", err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_tailscale_sign_out(h, err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_enable_with_auth_key(h, "tskey-auth-123", err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_set_lan_enabled(h, 1, err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_set_lan_peers(h, "[]", err, sizeof err), NOLI_MESH_E_HANDLE);
+	EXPECT(noli_mesh_discover_lan(h, err, sizeof err), NOLI_MESH_E_HANDLE);
 	EXPECT(noli_mesh_disconnect(h, err, sizeof err), NOLI_MESH_E_HANDLE);
 	EXPECT(noli_mesh_reset(h, err, sizeof err), NOLI_MESH_E_HANDLE);
 	EXPECT(noli_mesh_status(h, &json, err, sizeof err), NOLI_MESH_E_HANDLE);

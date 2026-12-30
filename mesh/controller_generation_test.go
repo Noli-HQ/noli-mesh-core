@@ -53,6 +53,7 @@ func generationIngress(t *testing.T) (string, <-chan string) {
 					ControllerID string `json:"controller_id"`
 					Role         string `json:"role"`
 					Generation   string `json:"generation"`
+					Transport    string `json:"transport,omitempty"`
 				}
 				if readJSON(reader, &preface) != nil {
 					return

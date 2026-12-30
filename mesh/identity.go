@@ -103,6 +103,8 @@ func validCertificate(cert *x509.Certificate) error {
 	return nil
 }
 
+var errSPKIMismatch = errors.New("paired application key changed; explicit re-pairing required")
+
 func verifyConnectionState(state tls.ConnectionState, pin []byte) error {
 	if len(state.PeerCertificates) != 1 {
 		return errors.New("one application certificate required")
@@ -115,7 +117,7 @@ func verifyConnectionState(state tls.ConnectionState, pin []byte) error {
 		return err
 	}
 	if pin != nil && !bytes.Equal(cert.RawSubjectPublicKeyInfo, pin) {
-		return errors.New("paired application key changed; explicit re-pairing required")
+		return errSPKIMismatch
 	}
 	return nil
 }

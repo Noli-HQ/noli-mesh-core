@@ -150,11 +150,11 @@ func TestDiscoveryListsOnlyAvailableOrPairedPeers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := decodeState(data)
+	state, _, err := decodeState(data)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(state.Peers) != 2 || state.Peers["server"].InstanceID == "" || state.Peers["controller"].InstanceID == "" {
+	if len(state.Peers) != 2 || state.Peers[server.Node.id].InstanceID == "" || state.Peers[controller.Node.id].InstanceID == "" {
 		t.Fatalf("restart kept %d peers, want the paired server and controller", len(state.Peers))
 	}
 
@@ -261,9 +261,14 @@ func TestDiscoveryListsAPairedServerBeforeThePassEnds(t *testing.T) {
 	startNode(t, network, "stranger", "", ingress)
 	route(network, "stranger", hangingAddress(t))
 	a.Node.mu.Lock()
-	listed := a.Node.disk.Peers["server"]
+	listed := a.Node.disk.Peers[server.Node.id]
 	listed.Online = false
-	a.Node.disk.Peers["server"] = listed
+	a.Node.disk.Peers[server.Node.id] = listed
+	if a.Node.run != nil && a.Node.run.tsPeers != nil {
+		tsListed := a.Node.run.tsPeers["server"]
+		tsListed.Online = false
+		a.Node.run.tsPeers["server"] = tsListed
+	}
 	a.Node.mu.Unlock()
 
 	r, err := a.Node.currentRun()
@@ -340,9 +345,14 @@ func TestDiscoveryKeepsAPairedServerAFollowUpFoundDuringAPass(t *testing.T) {
 	delete(network.addresses, "server")
 	network.mu.Unlock()
 	a.Node.mu.Lock()
-	listed := a.Node.disk.Peers["server"]
+	listed := a.Node.disk.Peers[server.Node.id]
 	listed.Online = false
-	a.Node.disk.Peers["server"] = listed
+	a.Node.disk.Peers[server.Node.id] = listed
+	if a.Node.run != nil && a.Node.run.tsPeers != nil {
+		tsListed := a.Node.run.tsPeers["server"]
+		tsListed.Online = false
+		a.Node.run.tsPeers["server"] = tsListed
+	}
 	a.Node.mu.Unlock()
 
 	r, err := a.Node.currentRun()

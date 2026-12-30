@@ -50,6 +50,13 @@ type controlRequest struct {
 	// any other op. Omitted defaults to "control" when forwarded is false and
 	// "bulk" when forwarded is true. forwarded:true with lane:"control" is refused.
 	Lane *string `json:"lane,omitempty"`
+	// Headscale & LAN fields (desktop_ipc 9), strictly scoped to their ops.
+	ControlURL *string `json:"control_url,omitempty"`
+	AuthKey    *string `json:"auth_key,omitempty"`
+	Enabled    *bool   `json:"enabled,omitempty"`
+	NetworkID  string  `json:"network_id,omitempty"`
+	Label      string  `json:"label,omitempty"`
+	DurationMS *int64  `json:"duration_ms,omitempty"`
 }
 
 // dialReply is dial's value: whether the tunnel was marked forwarded, so a
@@ -65,6 +72,15 @@ type controlNode interface {
 	Enable(interactive bool) error
 	Disconnect() error
 	Logout() error
+	SetControlServer(rawURL string) error
+	TailscaleSignOut() error
+	EnableWithAuthKey(authKey string) error
+	SetLANEnabled(enabled bool) error
+	TrustLANNetwork(fingerprintID, label string) error
+	ForgetLANNetwork(fingerprintID string) error
+	OpenPairingWindow(duration time.Duration) (int64, error)
+	ClosePairingWindow() error
+	DiscoverLAN() error
 	Discover() error
 	StartPair(peerID string) (mesh.Pairing, error)
 	DecidePair(requestID, decision string) error
@@ -160,7 +176,45 @@ func validControlRequest(req controlRequest) bool {
 			return false
 		}
 	}
+	if req.ControlURL != nil && req.Op != "set_control_server" {
+		return false
+	}
+	if req.AuthKey != nil && req.Op != "enable_with_auth_key" {
+		return false
+	}
+	if req.Enabled != nil && req.Op != "lan_set_enabled" {
+		return false
+	}
+	if req.NetworkID != "" && req.Op != "lan_trust_network" && req.Op != "lan_forget_network" {
+		return false
+	}
+	if req.Label != "" && req.Op != "lan_trust_network" {
+		return false
+	}
+	if req.DurationMS != nil && (req.Op != "lan_pairing_window_open" || *req.DurationMS < 0) {
+		return false
+	}
 	switch req.Op {
+	case "set_control_server":
+		if req.ControlURL == nil || req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "enable_with_auth_key":
+		if req.AuthKey == nil || req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "lan_set_enabled":
+		if req.Enabled == nil || req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "lan_trust_network", "lan_forget_network":
+		if req.NetworkID == "" || req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "lan_pairing_window_open", "lan_pairing_window_close", "lan_discover", "tailscale_sign_out":
+		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
 	case "status_stream":
 		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
 			return false
@@ -425,6 +479,58 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 		if err == nil {
 			value = h.Status()
 		}
+	case "set_control_server":
+		err = h.SetControlServer(*req.ControlURL)
+		if err == nil {
+			value = h.Status()
+		}
+	case "tailscale_sign_out":
+		err = h.TailscaleSignOut()
+		if err == nil {
+			value = h.Status()
+		}
+	case "enable_with_auth_key":
+		key := *req.AuthKey
+		req.AuthKey = nil
+		err = h.EnableWithAuthKey(key)
+		key = ""
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_set_enabled":
+		err = h.SetLANEnabled(*req.Enabled)
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_trust_network":
+		err = h.TrustLANNetwork(req.NetworkID, req.Label)
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_forget_network":
+		err = h.ForgetLANNetwork(req.NetworkID)
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_pairing_window_open":
+		var dur time.Duration
+		if req.DurationMS != nil {
+			dur = time.Duration(*req.DurationMS) * time.Millisecond
+		}
+		_, err = h.OpenPairingWindow(dur)
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_pairing_window_close":
+		err = h.ClosePairingWindow()
+		if err == nil {
+			value = h.Status()
+		}
+	case "lan_discover":
+		err = h.DiscoverLAN()
+		if err == nil {
+			value = h.Status()
+		}
 	case "disconnect":
 		err = forwards.runDestructive("", true, h.Disconnect)
 	case "logout":
@@ -435,7 +541,11 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 			value = h.Status()
 		}
 	case "pair_start":
-		value, err = h.StartPair(req.PeerID)
+		target := req.InstanceID
+		if target == "" {
+			target = req.PeerID
+		}
+		value, err = h.StartPair(target)
 	case "pair_confirm":
 		err = h.DecidePair(req.RequestID, "confirm")
 	case "pair_approve":

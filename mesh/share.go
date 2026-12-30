@@ -21,20 +21,38 @@ func sameTailnet(dnsName, suffix string) bool {
 }
 
 func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
+	// /v1/share is strictly Tailscale-only (never permitted over LAN).
+	if info.transport != TransportTailscale {
+		http.Error(w, "share requires Tailscale", http.StatusForbidden)
+		return
+	}
 	host, ok := h.host.(ShareHost)
 	if !ok || h.controller || req.ContentLength > 0 || len(req.TransferEncoding) > 0 {
 		http.NotFound(w, req)
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
+	h.mu.Lock()
+	ts := r.ts
+	tsOnline := h.tsOnlineLocked(r, info.gen)
+	var backend networkBackend
+	if tsOnline && ts != nil {
+		backend = ts.backend
+	}
+	h.mu.unlockQuiet()
+	if !tsOnline || backend == nil {
+		http.Error(w, "unavailable", 503)
+		return
+	}
+	ctx, cancel := context.WithTimeout(ts.ctx, 5*time.Second)
 	defer cancel()
-	device, err := r.backend.peerID(ctx, req.RemoteAddr, true)
+	device, err := backend.peerID(ctx, req.RemoteAddr, true)
 	if err != nil || device == "" {
 		http.Error(w, "unknown device", 403)
 		return
 	}
 	h.mu.Lock()
-	if h.shareCount >= 256 || h.shareDevices[device] >= 64 || h.run != r || h.state != "online" {
+	if h.shareCount >= 256 || h.shareDevices[device] >= 64 || !h.tsOnlineLocked(r, info.gen) {
 		h.mu.unlockQuiet()
 		http.Error(w, "unavailable", 503)
 		return
@@ -71,7 +89,7 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 	defer forceCloseConn(conn)
 	// The network half already counts against Mesh's connection limit.
 	h.mu.Lock()
-	if h.run != r || !h.disk.Enabled || h.state != "online" {
+	if !h.tsOnlineLocked(r, info.gen) {
 		h.mu.unlockQuiet()
 		return
 	}
@@ -93,34 +111,36 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 }
 
 // DialShare checks current Tailscale membership independently of discovery.
-// The authenticated Mesh key is the destination, even for an unpaired peer.
+// Requires Tailscale to be online (never LAN-only) and checks Tailscale-specific
+// peer availability from r.tsPeers rather than merged Peer.Online.
 func (h *Node) DialShare(id string) (net.Conn, error) {
 	if _, ok := h.host.(ShareHost); !ok || h.controller {
 		return nil, ErrControllerOnly
 	}
-	r, err := h.currentRun()
+	r, ts, err := h.currentTSRun()
 	if err != nil {
 		return nil, err
 	}
 	h.mu.Lock()
 	var target Peer
-	for _, p := range h.disk.Peers {
+	for _, p := range r.tsPeers {
 		if p.InstanceID == id && p.Online {
 			target = p
 			break
 		}
 	}
-	supportsShare := r.sharePeers[target.PeerID] == id
+	supportsShare := target.PeerID != "" && r.sharePeers[target.PeerID] == id
+	backend := ts.backend
 	h.mu.unlockQuiet()
-	if target.PeerID == "" {
+	if target.PeerID == "" || backend == nil {
 		return nil, ErrOffline
 	}
 	if !supportsShare {
 		return nil, errors.New("share service requires an update")
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ts.ctx, 10*time.Second)
 	defer cancel()
-	peer, ok, err := r.backend.sameTailnetPeer(ctx, target.PeerID)
+	peer, ok, err := backend.sameTailnetPeer(ctx, target.PeerID)
 	if err != nil || !ok {
 		return nil, ErrOffline
 	}

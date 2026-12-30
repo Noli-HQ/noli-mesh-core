@@ -332,10 +332,17 @@ func (h *Node) setNetwork(n Network) error {
 		}
 	}
 	if !platform.hostInterfaces {
-		// On iOS/desktop, callers pass an empty Network{} as a bare link-change
-		// nudge; never deduplicate or suppress it.
-		return r.backend.networkChanged()
+		// Clear stale LAN peers on network change and re-evaluate LAN trust on desktop.
+		h.onNetworkChanged(r)
+		h.mu.Lock()
+		tsBackend := r.tsBackendLocked()
+		h.mu.unlockQuiet()
+		if tsBackend == nil {
+			return nil
+		}
+		return tsBackend.networkChanged()
 	}
+	h.onNetworkChanged(r)
 	r.networkMu.Lock()
 	defer r.networkMu.Unlock()
 	h.mu.Lock()
@@ -347,9 +354,13 @@ func (h *Node) setNetwork(n Network) error {
 	}
 	curGen := reported.gen
 	curEpoch := r.networkEpoch
+	tsBackend := r.tsBackendLocked()
 	reported.mu.Unlock()
 	h.mu.unlockQuiet()
-	if err := r.backend.networkChanged(); err != nil {
+	if tsBackend == nil {
+		return nil
+	}
+	if err := tsBackend.networkChanged(); err != nil {
 		return err
 	}
 	h.mu.Lock()

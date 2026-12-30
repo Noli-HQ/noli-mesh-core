@@ -118,6 +118,15 @@ func (f *fakeControlNode) WaitStatus(ctx context.Context, after uint64) (mesh.St
 
 func (f *fakeControlNode) SetFriends(bool, *string) error         { return nil }
 func (f *fakeControlNode) Enable(bool) error                      { return nil }
+func (f *fakeControlNode) SetControlServer(string) error          { return nil }
+func (f *fakeControlNode) TailscaleSignOut() error                { return nil }
+func (f *fakeControlNode) EnableWithAuthKey(string) error         { return nil }
+func (f *fakeControlNode) SetLANEnabled(bool) error               { return nil }
+func (f *fakeControlNode) TrustLANNetwork(string, string) error   { return nil }
+func (f *fakeControlNode) ForgetLANNetwork(string) error          { return nil }
+func (f *fakeControlNode) OpenPairingWindow(time.Duration) (int64, error) { return 0, nil }
+func (f *fakeControlNode) ClosePairingWindow() error              { return nil }
+func (f *fakeControlNode) DiscoverLAN() error                     { return nil }
 func (f *fakeControlNode) Discover() error                        { return nil }
 func (f *fakeControlNode) StartPair(string) (mesh.Pairing, error) { return mesh.Pairing{}, nil }
 func (f *fakeControlNode) DecidePair(string, string) error        { return nil }

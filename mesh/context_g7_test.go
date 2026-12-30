@@ -375,7 +375,7 @@ func TestContextGzipZipBombAndEarlyTransportClose(t *testing.T) {
 
 	// Seed discovery on a for b.
 	a.Node.mu.Lock()
-	a.Node.disk.Peers["destination"] = Peer{PeerID: "destination", InstanceID: b.Node.id, Name: "dest", Online: true}
+	a.Node.disk.Peers[b.Node.id] = Peer{PeerID: "destination", InstanceID: b.Node.id, Name: "dest", Online: true}
 	a.Node.mu.Unlock()
 
 	runFakeServer := func(t *testing.T, handler func(conn net.Conn)) {

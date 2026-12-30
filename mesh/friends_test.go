@@ -52,10 +52,11 @@ func TestFunnelStartupWatchStopsWithSharing(t *testing.T) {
 }
 
 func TestOffReportsFailedRestartOnFirstRequestAndRetry(t *testing.T) {
-	r := &networkRun{ctx: context.Background(), started: make(chan struct{}), friendsDone: make(chan struct{})}
-	close(r.started)
-	h := &Node{run: r, state: "error", friends: FriendsStatus{State: "stopping"}}
-	h.watchFriends(r, &tailscaleBackend{})
+	ts := &tsSlot{gen: 1, ctx: context.Background(), started: make(chan struct{}), friendsDone: make(chan struct{})}
+	close(ts.started)
+	r := &networkRun{ctx: context.Background(), ts: ts}
+	h := &Node{run: r, tsState: "error", friends: FriendsStatus{State: "stopping"}}
+	h.watchFriends(r, ts, &tailscaleBackend{})
 	if h.friends.State != "unavailable" {
 		t.Fatal("waiting for cleanup with no local client", h.friends)
 	}
@@ -81,9 +82,10 @@ func TestOffWaitsForRestartAndRechecksFunnelAfterReconnect(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		r := &networkRun{ctx: ctx, started: make(chan struct{}), friendsChanged: make(chan struct{}, 1), friendsDone: make(chan struct{})}
-		close(r.started)
-		h := &Node{run: r, state: "online", friends: FriendsStatus{State: "off"}}
+		ts := &tsSlot{gen: 1, ctx: ctx, started: make(chan struct{}), friendsChanged: make(chan struct{}, 1), friendsDone: make(chan struct{})}
+		close(ts.started)
+		r := &networkRun{ctx: ctx, ts: ts}
+		h := &Node{run: r, tsState: "online", disk: diskState{Enabled: true}, friends: FriendsStatus{State: "off"}}
 		var stale, refuse bool
 		checks := 0
 		client := &local.Client{OmitAuth: true, Transport: watchRequest(func(req *http.Request) (*http.Response, error) {
@@ -100,17 +102,17 @@ func TestOffWaitsForRestartAndRechecksFunnelAfterReconnect(t *testing.T) {
 			}
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 		})}
-		go h.watchFriends(r, &tailscaleBackend{client: client})
-		r.wakeFriends()
+		go h.watchFriends(r, ts, &tailscaleBackend{client: client})
+		ts.wakeFriends()
 		synctest.Wait()
 		if checks != 1 {
 			t.Fatal("startup did not check the saved configuration")
 		}
 		transition := func(state string) {
 			h.mu.Lock()
-			h.state = state
+			h.tsState = state
 			h.mu.Unlock()
-			r.wakeFriends()
+			ts.wakeFriends()
 			synctest.Wait()
 		}
 		stale = true
@@ -144,7 +146,7 @@ func TestOffWaitsForRestartAndRechecksFunnelAfterReconnect(t *testing.T) {
 			t.Fatal("reused the previous online check")
 		}
 		cancel()
-		<-r.friendsDone
+		<-ts.friendsDone
 	})
 }
 
@@ -159,8 +161,10 @@ func TestMeshShutdownClosesBackendBeforeWaitingForFunnel(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	b := &funnelWaitBackend{stopped: make(chan struct{})}
-	r := &networkRun{backend: b, ctx: ctx, cancel: cancel, started: make(chan struct{}), friendsDone: b.stopped}
-	close(r.started)
+	ts := &tsSlot{gen: 1, backend: b, ctx: ctx, cancel: cancel, started: make(chan struct{}), done: make(chan struct{}), friendsDone: b.stopped}
+	close(ts.started)
+	close(ts.done)
+	r := &networkRun{ctx: ctx, cancel: cancel, ts: ts}
 	h := &Node{}
 	h.stopRun(r)
 	if ctx.Err() == nil {
@@ -355,24 +359,24 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		}
 		waitState(t, h, "online")
 		h.mu.Lock()
-		run1 := h.run
-		mtu1 := run1.mtu
+		ts1 := h.run.ts
+		mtu1 := ts1.mtu
 		h.mu.Unlock()
 		if builds != 1 || mtu1 != vpnTunnelSafeMTU {
 			t.Fatalf("initial run builds=%d mtu=%q, want 1 and %q", builds, mtu1, vpnTunnelSafeMTU)
 		}
 
-		// Opt in with the already-saved name (rename == false): MUST restart from 1200 -> 1280.
+		// Opt in with the already-saved name (rename == false): MUST restart tsSlot from 1200 -> 1280.
 		if err := h.SetFriends(true, &savedName); err != nil {
 			t.Fatal(err)
 		}
 		waitState(t, h, "online")
 		h.mu.Lock()
-		run2 := h.run
-		mtu2 := run2.mtu
+		ts2 := h.run.ts
+		mtu2 := ts2.mtu
 		h.mu.Unlock()
-		if builds != 2 || run2 == run1 || run1.ctx.Err() == nil || mtu2 != friendsGatewayMTU {
-			t.Fatalf("post-restart opt-in did not switch 1200->1280: builds=%d sameRun=%v oldErr=%v mtu=%q", builds, run2 == run1, run1.ctx.Err(), mtu2)
+		if builds != 2 || ts2 == ts1 || ts1.ctx.Err() == nil || mtu2 != friendsGatewayMTU {
+			t.Fatalf("post-restart opt-in did not switch 1200->1280: builds=%d sameTS=%v oldErr=%v mtu=%q", builds, ts2 == ts1, ts1.ctx.Err(), mtu2)
 		}
 
 		// Repeated SetFriends(true) at 1280 without rename MUST NOT restart.
@@ -382,13 +386,13 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 			}
 		}
 		h.mu.Lock()
-		afterRepeat := h.run
+		afterRepeat := h.run.ts
 		h.mu.Unlock()
-		if builds != 2 || afterRepeat != run2 {
+		if builds != 2 || afterRepeat != ts2 {
 			t.Fatalf("repeated SetFriends(true) needlessly restarted: builds=%d", builds)
 		}
 
-		// SetFriends(false, nil) and clearing the public name MUST NOT restart run2.
+		// SetFriends(false, nil) and clearing the public name MUST NOT restart ts2.
 		if err := h.SetFriends(false, nil); err != nil {
 			t.Fatal(err)
 		}
@@ -397,11 +401,11 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 			t.Fatal(err)
 		}
 		h.mu.Lock()
-		afterOff := h.run
+		afterOff := h.run.ts
 		mtuAfterOff := afterOff.mtu
 		h.mu.Unlock()
-		if builds != 2 || afterOff != run2 || run2.ctx.Err() != nil || mtuAfterOff != friendsGatewayMTU {
-			t.Fatalf("SetFriends(false) interrupted active run: builds=%d same=%v err=%v mtu=%q", builds, afterOff == run2, run2.ctx.Err(), mtuAfterOff)
+		if builds != 2 || afterOff != ts2 || ts2.ctx.Err() != nil || mtuAfterOff != friendsGatewayMTU {
+			t.Fatalf("SetFriends(false) interrupted active tsSlot: builds=%d same=%v err=%v mtu=%q", builds, afterOff == ts2, ts2.ctx.Err(), mtuAfterOff)
 		}
 
 		// Next natural run start via Disconnect + Enable reverts to 1200.
@@ -413,8 +417,7 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		}
 		waitState(t, h, "online")
 		h.mu.Lock()
-		run3 := h.run
-		mtu3 := run3.mtu
+		mtu3 := h.run.ts.mtu
 		h.mu.Unlock()
 		if builds != 3 || mtu3 != vpnTunnelSafeMTU {
 			t.Fatalf("Disconnect+Enable after Friends off did not revert to 1200: builds=%d mtu=%q", builds, mtu3)
@@ -436,7 +439,7 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		}
 		waitState(t, h, "online")
 		h.mu.Lock()
-		mtuAfterResume := h.run.mtu
+		mtuAfterResume := h.run.ts.mtu
 		h.mu.Unlock()
 		if mtuAfterResume != vpnTunnelSafeMTU {
 			t.Fatalf("Suspend+Resume after Friends off did not revert to 1200: mtu=%q", mtuAfterResume)
@@ -452,8 +455,8 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		}
 		waitState(t, h, "needs_login")
 		h.mu.Lock()
-		loginRun := h.run
-		loginMTU := loginRun.mtu
+		loginTS := h.run.ts
+		loginMTU := loginTS.mtu
 		h.mu.Unlock()
 		if loginMTU != vpnTunnelSafeMTU {
 			t.Fatalf("needs_login run mtu=%q, want %q", loginMTU, vpnTunnelSafeMTU)
@@ -463,11 +466,11 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		}
 		waitState(t, h, "needs_login")
 		h.mu.Lock()
-		afterLoginOptIn := h.run
+		afterLoginOptIn := h.run.ts
 		afterLoginMTU := afterLoginOptIn.mtu
 		h.mu.Unlock()
-		if afterLoginOptIn == loginRun || loginRun.ctx.Err() == nil || afterLoginMTU != friendsGatewayMTU {
-			t.Fatalf("SetFriends(true) from needs_login did not restart to 1280: same=%v err=%v mtu=%q", afterLoginOptIn == loginRun, loginRun.ctx.Err(), afterLoginMTU)
+		if afterLoginOptIn == loginTS || loginTS.ctx.Err() == nil || afterLoginMTU != friendsGatewayMTU {
+			t.Fatalf("SetFriends(true) from needs_login did not restart to 1280: same=%v err=%v mtu=%q", afterLoginOptIn == loginTS, loginTS.ctx.Err(), afterLoginMTU)
 		}
 	})
 
@@ -476,17 +479,23 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			r := &networkRun{
+			ts := &tsSlot{
+				gen:            1,
 				mtu:            friendsGatewayMTU,
 				ctx:            ctx,
 				started:        make(chan struct{}),
 				friendsChanged: make(chan struct{}, 1),
 				friendsDone:    make(chan struct{}),
 			}
-			close(r.started)
+			close(ts.started)
+			r := &networkRun{
+				ctx: ctx,
+				ts:  ts,
+			}
 			h := &Node{
 				run:            r,
-				state:          "online",
+				tsState:        "online",
+				disk:           diskState{Enabled: true},
 				friendsEnabled: true,
 				friends:        FriendsStatus{State: "on", PublicName: "share"},
 			}
@@ -500,19 +509,19 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 				}
 				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
 			})}
-			go h.watchFriends(r, &tailscaleBackend{client: client})
+			go h.watchFriends(r, ts, &tailscaleBackend{client: client})
 			if err := h.SetFriends(false, nil); err != nil {
 				t.Fatal(err)
 			}
 			synctest.Wait()
-			if h.run != r || r.ctx.Err() != nil || r.mtu != friendsGatewayMTU {
-				t.Fatalf("SetFriends(false) restarted run: same=%v err=%v mtu=%q", h.run == r, r.ctx.Err(), r.mtu)
+			if h.run != r || r.ts != ts || ts.ctx.Err() != nil || ts.mtu != friendsGatewayMTU {
+				t.Fatalf("SetFriends(false) restarted tsSlot: same=%v err=%v mtu=%q", h.run == r && r.ts == ts, ts.ctx.Err(), ts.mtu)
 			}
 			if allowFunnel || h.friends.State != "off" {
 				t.Fatalf("SetFriends(false) did not finish clearFunnel: allowFunnel=%v state=%q", allowFunnel, h.friends.State)
 			}
 			cancel()
-			<-r.friendsDone
+			<-ts.friendsDone
 		})
 	})
 
@@ -541,8 +550,8 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 			}
 			waitState(t, h, "online")
 			h.mu.Lock()
-			run1 := h.run
-			mtu1 := run1.mtu
+			ts1 := h.run.ts
+			mtu1 := ts1.mtu
 			h.mu.Unlock()
 			if builds != 1 || mtu1 != override {
 				t.Fatalf("initial run builds=%d mtu=%q, want 1 and %q", builds, mtu1, override)
@@ -553,9 +562,9 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 				}
 			}
 			h.mu.Lock()
-			afterRepeat := h.run
+			afterRepeat := h.run.ts
 			h.mu.Unlock()
-			if builds != 1 || afterRepeat != run1 {
+			if builds != 1 || afterRepeat != ts1 {
 				t.Fatalf("SetFriends(true) restarted under operator override %q: builds=%d", override, builds)
 			}
 			renamed := "share-renamed"
@@ -564,10 +573,10 @@ func TestSetFriendsMTULifecycle(t *testing.T) {
 			}
 			waitState(t, h, "online")
 			h.mu.Lock()
-			run2 := h.run
-			mtu2 := run2.mtu
+			ts2 := h.run.ts
+			mtu2 := ts2.mtu
 			h.mu.Unlock()
-			if builds != 2 || run2 == run1 || mtu2 != override {
+			if builds != 2 || ts2 == ts1 || mtu2 != override {
 				t.Fatalf("rename under operator override %q failed: builds=%d mtu=%q", override, builds, mtu2)
 			}
 		})

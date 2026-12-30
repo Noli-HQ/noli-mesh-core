@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"slices"
 	"sort"
 	"time"
 
@@ -165,6 +166,8 @@ type statusChanges struct {
 	Pairings    *listPatch[mesh.Pairing]           `json:"pairings,omitempty"`
 	ContextAPI  *uint32                            `json:"context_api,omitempty"`
 	StateReset  *string                            `json:"state_reset,omitempty"`
+	Tailscale   *mesh.TailscaleStatus              `json:"tailscale,omitempty"`
+	LAN         *mesh.LANStatus                    `json:"lan,omitempty"`
 }
 
 func (c *statusChanges) UnmarshalJSON(data []byte) error {
@@ -210,6 +213,49 @@ func sameFriends(a, b *mesh.FriendsStatus) bool {
 		return a == b
 	}
 	return *a == *b
+}
+
+func samePeer(a, b mesh.Peer) bool {
+	return a.PeerID == b.PeerID &&
+		a.InstanceID == b.InstanceID &&
+		a.Name == b.Name &&
+		a.Online == b.Online &&
+		a.Paired == b.Paired &&
+		slices.Equal(a.Transports, b.Transports)
+}
+
+func sameTailscaleStatus(a, b mesh.TailscaleStatus) bool {
+	return a.Enabled == b.Enabled &&
+		a.State == b.State &&
+		a.ControlURL == b.ControlURL &&
+		a.Tailnet == b.Tailnet &&
+		sameOptString(a.AuthURL, b.AuthURL) &&
+		sameOptString(a.Error, b.Error)
+}
+
+func cloneTailscaleStatus(t mesh.TailscaleStatus) *mesh.TailscaleStatus {
+	v := t
+	v.AuthURL = cloneOptString(t.AuthURL)
+	v.Error = cloneOptString(t.Error)
+	return &v
+}
+
+func sameLANStatus(a, b mesh.LANStatus) bool {
+	return a.Enabled == b.Enabled &&
+		a.State == b.State &&
+		a.Port == b.Port &&
+		a.PairingWindowUntil == b.PairingWindowUntil &&
+		slices.Equal(a.CurrentNetworks, b.CurrentNetworks) &&
+		slices.Equal(a.TrustedNetworks, b.TrustedNetworks) &&
+		sameOptString(a.Error, b.Error)
+}
+
+func cloneLANStatus(l mesh.LANStatus) *mesh.LANStatus {
+	v := l
+	v.CurrentNetworks = slices.Clone(l.CurrentNetworks)
+	v.TrustedNetworks = slices.Clone(l.TrustedNetworks)
+	v.Error = cloneOptString(l.Error)
+	return &v
 }
 
 func samePairing(a, b mesh.Pairing) bool {
@@ -315,7 +361,7 @@ func diffStatus(prev, next mesh.Status) (statusChanges, bool) {
 		c.Name = &v
 		changed = true
 	}
-	if p := diffKeyedList(prev.Peers, next.Peers, func(x mesh.Peer) string { return x.PeerID }, func(a, b mesh.Peer) bool { return a == b }); p != nil {
+	if p := diffKeyedList(prev.Peers, next.Peers, func(x mesh.Peer) string { return x.InstanceID }, samePeer); p != nil {
 		c.Peers = p
 		changed = true
 	}
@@ -339,6 +385,14 @@ func diffStatus(prev, next mesh.Status) (statusChanges, bool) {
 	if prev.StateReset != next.StateReset {
 		v := next.StateReset
 		c.StateReset = &v
+		changed = true
+	}
+	if !sameTailscaleStatus(prev.Tailscale, next.Tailscale) {
+		c.Tailscale = cloneTailscaleStatus(next.Tailscale)
+		changed = true
+	}
+	if !sameLANStatus(prev.LAN, next.LAN) {
+		c.LAN = cloneLANStatus(next.LAN)
 		changed = true
 	}
 	return c, changed

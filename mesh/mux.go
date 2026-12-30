@@ -244,9 +244,11 @@ type muxSession struct {
 	isClient bool
 	cfg      muxConfig
 
-	// Grant metadata for outbound client sessions (immutable after construction).
-	peerID string
-	spki   []byte
+	// Grant and transport metadata (immutable after construction).
+	transport TransportKind
+	slotGen   uint64
+	grantGen  uint64
+	spki      []byte
 
 	closedCh  chan struct{}
 	closeOnce sync.Once

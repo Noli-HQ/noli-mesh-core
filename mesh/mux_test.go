@@ -1403,7 +1403,7 @@ func TestMuxRefusedUngrantedStaysTrackedAndRapidResetBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	conn, err := unpaired.Node.dialPeerMux(context.Background(), uRun, "server", server.Node.identity.Leaf.RawSubjectPublicKeyInfo)
+	conn, _, _, err := unpaired.Node.dialCandidateRoutes(context.Background(), uRun, server.Node.id, "server", server.Node.identity.Leaf.RawSubjectPublicKeyInfo, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1444,7 +1444,7 @@ func TestMuxRefusedUngrantedStaysTrackedAndRapidResetBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rawConn, err := c.Node.dialPeerMux(context.Background(), cRun, "server", server.Node.identity.Leaf.RawSubjectPublicKeyInfo)
+	rawConn, _, _, err := c.Node.dialCandidateRoutes(context.Background(), cRun, server.Node.id, "server", server.Node.identity.Leaf.RawSubjectPublicKeyInfo, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1823,6 +1823,10 @@ func TestMuxEdgeCasesAndLifecycleCompleteness(t *testing.T) {
 			// SetFriends replacement on server MUST synchronously close active mux sessions!
 			server.Node.mu.Lock()
 			oldSrvRun := server.Node.run
+			var oldTS *tsSlot
+			if oldSrvRun != nil {
+				oldTS = oldSrvRun.ts
+			}
 			server.Node.friends.State = "off"
 			server.Node.newBackend = func() networkBackend { return &testBackend{network: network, id: "server"} }
 			server.Node.mu.Unlock()
@@ -1844,13 +1848,17 @@ func TestMuxEdgeCasesAndLifecycleCompleteness(t *testing.T) {
 			await(t, func() bool {
 				server.Node.mu.Lock()
 				newRun := server.Node.run
-				state := server.Node.state
+				var newTS *tsSlot
+				if newRun != nil {
+					newTS = newRun.ts
+				}
+				state := server.Node.tsState
 				server.Node.mu.Unlock()
-				if newRun == nil || newRun == oldSrvRun || state != "online" {
+				if newTS == nil || newTS == oldTS || state != "online" {
 					return false
 				}
 				select {
-				case <-newRun.started:
+				case <-newTS.started:
 				default:
 					return false
 				}
@@ -1968,7 +1976,7 @@ func TestMuxStage3CouncilRegressions(t *testing.T) {
 		spki := bytes.Clone(c.Node.identity.Leaf.RawSubjectPublicKeyInfo)
 		var srvSess *muxSession
 		cfg := server.Node.muxSessionConfig(false, func(st *muxStream) (bool, bool) {
-			return server.Node.onAcceptMuxStream(srvRun, srvSess, c.Node.id, spki, st)
+			return server.Node.onAcceptMuxStream(srvRun, srvSess, connTransportInfo{transport: TransportTailscale}, c.Node.id, spki, st)
 		}, nil)
 		srvSess = allocMuxSession(gatedSrv, false, cfg)
 

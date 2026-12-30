@@ -851,7 +851,7 @@ func assertSealedStatePersisted(t *testing.T, h *Node) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	state, err := decodeState(plain)
+	state, _, err := decodeState(plain)
 	if err != nil || !bytes.Equal(state.Key, h.disk.Key) || len(state.Outgoing) != len(h.disk.Outgoing) ||
 		len(state.Incoming) != len(h.disk.Incoming) || state.Enabled != h.disk.Enabled || state.ResetPending != h.disk.ResetPending {
 		// Do not print state: it contains the private application identity.
@@ -1179,9 +1179,10 @@ func TestOpenSkipsUnchangedSealedRewriteAndDurabilityBarrier(t *testing.T) {
 		h := openProtected(t, dir, keys)
 		spki := []byte("sealed-paired-server")
 		serverID := fingerprint(spki)
+		strangerID := fingerprint([]byte("stranger"))
 		h.disk.Outgoing[serverID] = outgoingGrant{PairedServer: PairedServer{InstanceID: serverID, PeerID: "srv", Name: "Srv"}, SPKI: spki}
-		h.disk.Peers["srv"] = Peer{PeerID: "srv", InstanceID: serverID, Name: "Srv", Online: true}
-		h.disk.Peers["stranger"] = Peer{PeerID: "stranger", InstanceID: fingerprint([]byte("stranger")), Name: "Stranger", Online: true}
+		h.disk.Peers[serverID] = Peer{PeerID: "srv", InstanceID: serverID, Name: "Srv", Online: true}
+		h.disk.Peers[strangerID] = Peer{PeerID: "stranger", InstanceID: strangerID, Name: "Stranger", Online: true}
 		if err := h.store.save(h.disk); err != nil {
 			t.Fatal(err)
 		}
@@ -1201,10 +1202,10 @@ func TestOpenSkipsUnchangedSealedRewriteAndDurabilityBarrier(t *testing.T) {
 		if bytes.Equal(rawAfter, rawBefore) {
 			t.Fatal("legacy sealed state with unpaired/online peers was not rewritten on open")
 		}
-		if _, ok := h2.disk.Peers["stranger"]; ok {
+		if _, ok := h2.disk.Peers[strangerID]; ok {
 			t.Fatal("stranger peer survived open")
 		}
-		if p, ok := h2.disk.Peers["srv"]; !ok || p.Online {
+		if p, ok := h2.disk.Peers[serverID]; !ok || p.Online {
 			t.Fatalf("paired peer not normalized offline: %+v", p)
 		}
 	})

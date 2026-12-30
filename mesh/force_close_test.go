@@ -309,7 +309,7 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 			switch mode {
 			case "closeConnectionsLocked":
 				for _, c := range conns {
-					h.connections[c] = struct{}{}
+					h.connections[c] = connMeta{transport: TransportTailscale}
 				}
 				h.pairs[reqID] = &pendingPair{
 					view: Pairing{RequestID: reqID, Direction: "outgoing", InstanceID: peerID, State: "pending"},
@@ -322,7 +322,7 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 				}
 				h.outbound[peerID] = make(map[net.Conn]struct{}, count)
 				for _, c := range conns {
-					h.connections[c] = struct{}{}
+					h.connections[c] = connMeta{transport: TransportTailscale}
 					h.outbound[peerID][c] = struct{}{}
 				}
 				h.pairs[reqID] = &pendingPair{
@@ -343,7 +343,7 @@ func TestForceCloseConnAvoidsTLSCloseNotifyStall(t *testing.T) {
 				}
 				h.inbound[peerID] = make(map[net.Conn]struct{}, count)
 				for _, c := range conns {
-					h.connections[c] = struct{}{}
+					h.connections[c] = connMeta{transport: TransportTailscale}
 					h.inbound[peerID][c] = struct{}{}
 				}
 				if mode == "Revoke" {
@@ -500,7 +500,7 @@ func TestForceCloseConnDeliversFinalPayloadAndCleanEOF(t *testing.T) {
 		cliTLS, srvTLS, _ := handshakedLoopbackTLS(t, cert)
 		const targetID = "srv-target-1"
 		h.mu.Lock()
-		h.connections[cliTLS] = struct{}{}
+		h.connections[cliTLS] = connMeta{transport: TransportTailscale}
 		h.outbound[targetID] = map[net.Conn]struct{}{cliTLS: {}}
 		h.mu.Unlock()
 
@@ -561,7 +561,7 @@ func TestForceCloseConnDeliversFinalPayloadAndCleanEOF(t *testing.T) {
 		cliTLS, srvTLS, _ := handshakedLoopbackTLS(t, cert)
 		const targetID = "srv-target-bridge"
 		h.mu.Lock()
-		h.connections[cliTLS] = struct{}{}
+		h.connections[cliTLS] = connMeta{transport: TransportTailscale}
 		h.outbound[targetID] = map[net.Conn]struct{}{cliTLS: {}}
 		h.mu.Unlock()
 

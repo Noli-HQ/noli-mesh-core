@@ -152,6 +152,7 @@ func startNode(t *testing.T, network *testNetwork, id, dir, ingress string, opti
 	n := &testNode{Node: h, dir: dir, control: filepath.Join(dir, "control.sock"), backend: &testBackend{network: network, id: id}}
 	h.mu.Lock()
 	h.disk.Enabled = true
+	h.disk.TailscaleEnabled = true
 	err = h.store.save(h.disk)
 	h.mu.Unlock()
 	if err != nil {
@@ -325,6 +326,7 @@ func echoIngress(t *testing.T) (string, <-chan string) {
 					ControllerID string `json:"controller_id"`
 					Role         string `json:"role"`
 					Generation   string `json:"generation"`
+					Transport    string `json:"transport,omitempty"`
 				}
 				if readJSON(reader, &preface) != nil || preface.Version != 1 || !approvableRole(preface.Role) || len(preface.Generation) != 64 {
 					return

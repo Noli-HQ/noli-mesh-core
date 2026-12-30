@@ -352,7 +352,14 @@ func TestSSHProxyChild(t *testing.T) {
 	if err != nil || !bytes.Equal(line, []byte("{\"ok\":true,\"value\":null}\n")) {
 		os.Exit(4)
 	}
-	go func() { io.Copy(conn, os.Stdin) }()
+	go func() {
+		io.Copy(conn, os.Stdin)
+		if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = conn.Close()
+		}
+	}()
 	io.Copy(os.Stdout, reader)
 	os.Exit(0)
 }
