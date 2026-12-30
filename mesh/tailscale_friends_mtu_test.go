@@ -68,8 +68,8 @@ func TestOperatorTSDebugMTUOverrideChild(t *testing.T) {
 	}
 	await(t, func() bool { return h.Status().State == "online" })
 	h.mu.Lock()
-	firstRun := h.run
-	firstMTU := firstRun.mtu
+	firstTS := h.run.ts
+	firstMTU := firstTS.mtu
 	h.mu.Unlock()
 	if firstMTU != want || builds != 1 {
 		t.Fatalf("initial run mtu=%q builds=%d, want %q and 1", firstMTU, builds, want)
@@ -82,8 +82,8 @@ func TestOperatorTSDebugMTUOverrideChild(t *testing.T) {
 		t.Fatalf("rename should restart once, builds=%d", builds)
 	}
 	h.mu.Lock()
-	secondRun := h.run
-	secondMTU := secondRun.mtu
+	secondTS := h.run.ts
+	secondMTU := secondTS.mtu
 	h.mu.Unlock()
 	if secondMTU != want {
 		t.Fatalf("renamed run mtu=%q, want %q", secondMTU, want)
@@ -94,9 +94,9 @@ func TestOperatorTSDebugMTUOverrideChild(t *testing.T) {
 		}
 	}
 	h.mu.Lock()
-	afterRun := h.run
+	afterTS := h.run.ts
 	h.mu.Unlock()
-	if afterRun != secondRun || builds != 2 {
+	if afterTS != secondTS || builds != 2 {
 		t.Fatalf("repeated SetFriends(true) under operator override restarted: builds=%d", builds)
 	}
 	if got := os.Getenv(tunnelMTUKnob); got != want {
@@ -303,7 +303,7 @@ func TestTsnetEnvMTUCoordination(t *testing.T) {
 	owner.server.ControlURL = control.HTTPTestServer.URL
 	owner.mtu = vpnTunnelSafeMTU
 	defer owner.close()
-	res, err := reserveTunnelMTU(&networkRun{backend: owner}, friendsGatewayMTU)
+	res, err := reserveTunnelMTU(&networkRun{ts: &tsSlot{backend: owner}}, friendsGatewayMTU)
 	if err != nil {
 		t.Fatal(err)
 	}

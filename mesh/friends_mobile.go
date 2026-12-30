@@ -27,7 +27,7 @@ type FriendsStatus struct {
 
 func validPublicName(string) bool { return false }
 
-func (r *networkRun) wakeFriends() {}
+func (ts *tsSlot) wakeFriends() {}
 
 func (h *Node) resetFriendsLocked(string) {}
 
@@ -36,9 +36,9 @@ func (h *Node) SetFriends(bool, *string) error {
 	return errors.New("friends unavailable")
 }
 
-func (h *Node) watchFriends(r *networkRun, _ *tailscaleBackend) {
-	if r != nil && r.friendsDone != nil {
-		close(r.friendsDone)
+func (h *Node) watchFriends(_ *networkRun, ts *tsSlot, _ *tailscaleBackend) {
+	if ts != nil && ts.friendsDone != nil {
+		close(ts.friendsDone)
 	}
 }
 

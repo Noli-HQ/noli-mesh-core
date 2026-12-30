@@ -1288,10 +1288,16 @@ func TestDiscoveryStaleOfflineRecallDepartureAndPriority(t *testing.T) {
 				PairedServer: PairedServer{InstanceID: inst, PeerID: id, Name: id},
 				SPKI:         spki,
 			}
-			h2.disk.Peers[id] = Peer{PeerID: id, InstanceID: inst, Name: id, Online: true, Paired: true}
+			p := Peer{PeerID: id, InstanceID: inst, Name: id, Online: true, Paired: true}
+			h2.disk.Peers[inst] = p
+			r2.tsPeers[id] = p
 		}
-		h2.disk.Peers["zz-undispatched"] = Peer{PeerID: "zz-undispatched", InstanceID: "zz-u", Name: "zz-u", Online: true}
-		h2.disk.Peers["zz-stale"] = Peer{PeerID: "zz-stale", InstanceID: "zz-s", Name: "zz-s", Online: true}
+		zzu := Peer{PeerID: "zz-undispatched", InstanceID: fingerprint([]byte("zz-u")), Name: "zz-u", Online: true}
+		zzs := Peer{PeerID: "zz-stale", InstanceID: fingerprint([]byte("zz-s")), Name: "zz-s", Online: true}
+		h2.disk.Peers[zzu.InstanceID] = zzu
+		h2.disk.Peers[zzs.InstanceID] = zzs
+		r2.tsPeers["zz-undispatched"] = zzu
+		r2.tsPeers["zz-stale"] = zzs
 		r2.setStaleReachableLocked("zz-stale")
 		_ = h2.store.save(h2.disk)
 		h2.mu.Unlock()
@@ -1694,7 +1700,7 @@ func TestDiscoveryDurabilityRollbackFullAndTargeted(t *testing.T) {
 			assertPersistenceError(t, err, afterRename)
 
 			h.mu.Lock()
-			_, hasPeer := h.disk.Peers["dur-full-srv"]
+			_, hasPeer := h.disk.Peers[srv.Node.id]
 			_, hasSeq := r.peerSeq["dur-full-srv"]
 			h.mu.Unlock()
 			if !afterRename {
@@ -1761,7 +1767,7 @@ func TestDiscoveryDurabilityRollbackFullAndTargeted(t *testing.T) {
 			assertPersistenceError(t, err, afterRename)
 
 			h.mu.Lock()
-			_, hasPeer := h.disk.Peers["dur-tgt-srv"]
+			_, hasPeer := h.disk.Peers[srv.Node.id]
 			_, hasSeq := r.peerSeq["dur-tgt-srv"]
 			_, inStale := r.staleReachable["dur-tgt-srv"]
 			h.mu.Unlock()
@@ -1917,7 +1923,7 @@ func TestWaitServerRemotePeerWakeupF20(t *testing.T) {
 		await(t, func() bool {
 			h.mu.Lock()
 			defer h.mu.unlockQuiet()
-			return r.peerWaiters["ws-srv"] != nil
+			return r.peerWaiters[instanceID] != nil
 		})
 
 		start := time.Now()
@@ -2308,7 +2314,7 @@ func TestDiscoveryCouncilRound1Regressions(t *testing.T) {
 		h.store.syncFile = nil
 		_, hasNeg := r.negCache["p-cache"]
 		_, hasBackoff := r.offlineBackoff["p-cache"]
-		_, hasPeer := h.disk.Peers["p-cache"]
+		_, hasPeer := h.disk.Peers[srv.Node.id]
 		h.mu.Unlock()
 
 		assertPersistenceError(t, err, false)
@@ -2326,7 +2332,7 @@ func TestDiscoveryCouncilRound1Regressions(t *testing.T) {
 		h.mu.Lock()
 		_, hasNeg = r.negCache["p-cache"]
 		_, hasBackoff = r.offlineBackoff["p-cache"]
-		_, hasPeer = h.disk.Peers["p-cache"]
+		_, hasPeer = h.disk.Peers[srv.Node.id]
 		h.mu.Unlock()
 		if hasNeg || hasBackoff || !hasPeer {
 			t.Fatalf("post-retry state wrong: hasNeg=%v hasBackoff=%v hasPeer=%v", hasNeg, hasBackoff, hasPeer)

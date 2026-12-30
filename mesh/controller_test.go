@@ -53,6 +53,7 @@ func startController(t *testing.T, network *testNetwork, id string) *controllerN
 	c := &controllerNode{Node: h, backend: &testBackend{network: network, id: id}, address: address}
 	h.mu.Lock()
 	h.disk.Enabled = true
+	h.disk.TailscaleEnabled = true
 	err = h.store.save(h.disk)
 	h.mu.Unlock()
 	if err != nil {

@@ -7,6 +7,7 @@ import (
 	"crypto"
 	"errors"
 	"net"
+	"time"
 )
 
 // Host supplies desktop capabilities after the core has authenticated and
@@ -89,6 +90,55 @@ func (h *Node) Status() Status                { return h.status() }
 func (h *Node) Enable(interactive bool) error { return h.enable(interactive) }
 func (h *Node) Disconnect() error             { return h.disconnect() }
 func (h *Node) Logout() error                 { return h.logout() }
+
+// SetControlServer switches the coordination server URL ("" for official
+// Tailscale or a validated https:// Headscale origin) via a crash-safe
+// TailscaleResetPending transaction while preserving identity, pairings, and
+// active LAN sessions.
+func (h *Node) SetControlServer(rawURL string) error { return h.setControlServer(rawURL) }
+
+// TailscaleSignOut signs out of Tailscale/Headscale and wipes only the embedded
+// tailscale/ state directory while preserving identity, pairings, ControlURL,
+// trusted LAN networks, and live LAN sessions.
+func (h *Node) TailscaleSignOut() error { return h.tailscaleSignOut() }
+
+// EnableWithAuthKey enrolls the embedded Tailscale/Headscale backend using a
+// one-shot pre-auth key (never persisted or logged) without disturbing LAN.
+func (h *Node) EnableWithAuthKey(authKey string) error { return h.enableWithAuthKey(authKey) }
+
+// SetLANEnabled enables or disables local LAN-direct transport independently of
+// Tailscale/Headscale.
+func (h *Node) SetLANEnabled(enabled bool) error { return h.setLANEnabled(enabled) }
+
+// TrustLANNetwork explicitly trusts a currently detected physical LAN network
+// fingerprint (rejecting Windows Public profiles).
+func (h *Node) TrustLANNetwork(fingerprintID, label string) error {
+	return h.trustLANNetwork(fingerprintID, label)
+}
+
+// ForgetLANNetwork removes a trusted LAN network and fails closed if active.
+func (h *Node) ForgetLANNetwork(fingerprintID string) error {
+	return h.forgetLANNetwork(fingerprintID)
+}
+
+// OpenPairingWindow opens an AirDrop-style timed LAN pairing window (default
+// 5 min, max 15 min) bound to the current LAN generation and returns its Unix
+// millisecond expiry timestamp.
+func (h *Node) OpenPairingWindow(duration time.Duration) (int64, error) {
+	return h.openPairingWindow(duration)
+}
+
+// ClosePairingWindow immediately closes any active LAN pairing window.
+func (h *Node) ClosePairingWindow() error { return h.closePairingWindow() }
+
+// SetLANPeers ingests an SSRF-validated full replacement snapshot of locally
+// discovered mDNS services from mobile native browsers (iOS NWBrowser /
+// Android NsdManager). Only already-paired servers become auto-dialable.
+func (h *Node) SetLANPeers(rawJSON []byte) error { return h.setLANPeers(rawJSON) }
+
+// DiscoverLAN performs explicit user-triggered LAN discovery against p=1
+// pairing-open candidates and verifies each candidate's SPKI fingerprint.
+func (h *Node) DiscoverLAN() error { return h.discoverLAN() }
 
 // AcknowledgeStateReset clears Status.StateReset once the user has seen it.
 func (h *Node) AcknowledgeStateReset() error { return h.acknowledgeStateReset() }

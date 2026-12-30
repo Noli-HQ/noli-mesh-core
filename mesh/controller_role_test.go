@@ -136,11 +136,11 @@ func TestGrantBindingValidation(t *testing.T) {
 		stored := state["incoming"].(map[string]any)[a.Node.id].(map[string]any)
 		stored["request_id"], stored["role"] = binding.requestID, binding.role
 		data, _ := json.Marshal(state)
-		if _, err := decodeState(data); !errors.Is(err, ErrStateUnreadable) {
+		if _, _, err := decodeState(data); !errors.Is(err, ErrStateUnreadable) {
 			t.Fatalf("state with request %q role %q accepted", binding.requestID, binding.role)
 		}
 	}
-	if _, err := decodeState(stateJSON); err != nil {
+	if _, _, err := decodeState(stateJSON); err != nil {
 		t.Fatal("well-formed grant binding refused", err)
 	}
 }

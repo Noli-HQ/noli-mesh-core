@@ -1,5 +1,5 @@
 /*
- * Noli Mesh Core mobile C ABI (contract `mobile_c_abi` 2).
+ * Noli Mesh Core mobile C ABI (contract `mobile_c_abi` 3).
  *
  * A controller-only Noli mesh node for iOS (static c-archive) and Android
  * (c-shared library). The node can enrol, discover on request, pair outward and
@@ -62,7 +62,7 @@
 extern "C" {
 #endif
 
-#define NOLI_MESH_ABI_VERSION 2u
+#define NOLI_MESH_ABI_VERSION 3u
 
 /* noli_mesh_status_wait timeout: wait until the status changes or the handle
  * closes, with no timer in the library. */
@@ -230,10 +230,49 @@ int32_t noli_mesh_close(noli_mesh_handle handle, char *err, size_t err_len);
  * network. */
 int32_t noli_mesh_enable(noli_mesh_handle handle, char *err, size_t err_len);
 
-/* Requests a fresh interactive sign-in. Only valid while status `state` is
- * `needs_login` (otherwise NOLI_MESH_E_STATE); use it when the user asks to
- * sign in again, for example after an auth URL expired. */
+/* Requests a fresh interactive Tailscale/Headscale sign-in. Valid while
+ * tailscale.state is `needs_login` or `error`, or while the node is enabled in
+ * LAN-only mode (`tailscale.state` is `disabled`); otherwise NOLI_MESH_E_STATE.
+ * Does not disturb active LAN sessions. */
 int32_t noli_mesh_login(noli_mesh_handle handle, char *err, size_t err_len);
+
+/* Switches the coordination server URL ("" for official Tailscale or a
+ * validated https:// Headscale origin without path/credentials/local address)
+ * via a crash-safe reset of embedded Tailscale state only. Preserves the
+ * phone's Ed25519 identity, pairings, and active LAN sessions. Since ABI 3. */
+int32_t noli_mesh_set_control_server(noli_mesh_handle handle, const char *control_url, char *err, size_t err_len);
+
+/* Signs out of Tailscale/Headscale and wipes only the embedded tailscale/
+ * state directory while preserving identity, pairings, control_url, and active
+ * LAN sessions. Since ABI 3. */
+int32_t noli_mesh_tailscale_sign_out(noli_mesh_handle handle, char *err, size_t err_len);
+
+/* Enrolls the embedded Tailscale/Headscale backend using a one-shot pre-auth
+ * key (never persisted, logged, or returned in status) without disturbing
+ * active LAN sessions. Rejects tskey-client- OAuth secrets and already-enrolled
+ * nodes. Since ABI 3. */
+int32_t noli_mesh_enable_with_auth_key(noli_mesh_handle handle, const char *auth_key, char *err, size_t err_len);
+
+/* Enables (non-zero) or disables (0) local LAN-direct transport independently
+ * of Tailscale/Headscale. Enabling LAN when Tailscale is not enrolled allows
+ * full LAN-only usage with zero Tailscale traffic. Since ABI 3. */
+int32_t noli_mesh_set_lan_enabled(noli_mesh_handle handle, int32_t enabled, char *err, size_t err_len);
+
+/* Supplies a full replacement JSON snapshot (at most 64 KiB, 64 entries, 4
+ * RFC 1918 IPv4 host:port addrs per entry) of locally discovered `_noli-mesh._tcp`
+ * services from iOS NWBrowser / Android NsdManager:
+ *   [{"tag":"<16-hex>","pairing_open":false,"addrs":["192.168.1.10:7443"]}]
+ * An empty or whitespace-only string clears all discovered LAN peers cleanly.
+ * Rejects loopback, link-local, CGNAT, IPv6, or public IPs with
+ * NOLI_MESH_E_INVALID_ARGUMENT. Only already-paired servers matching the daily
+ * rotating HMAC tag become auto-dialable (always pinned); unpaired p=1 entries
+ * are only probed on explicit noli_mesh_discover_lan. Since ABI 3. */
+int32_t noli_mesh_set_lan_peers(noli_mesh_handle handle, const char *peers_json, char *err, size_t err_len);
+
+/* Explicit user-triggered LAN discovery against p=1 pairing-open candidates
+ * from noli_mesh_set_lan_peers, verifying each server's SPKI fingerprint
+ * before exposing it in status `peers` for noli_mesh_pair_start. Since ABI 3. */
+int32_t noli_mesh_discover_lan(noli_mesh_handle handle, char *err, size_t err_len);
 
 /* Turns the mesh off and persists that choice. Closes every stream and pending
  * pairing. Enrolment and pairings are kept. */
@@ -254,17 +293,22 @@ int32_t noli_mesh_reset(noli_mesh_handle handle, char *err, size_t err_len);
  * "needs_login" | "needs_approval" | "online" | "suspended" | "error" |
  * "policy_requires_logs": the tailnet requires network flow logs, which this
  * node refuses; `error` explains), auth_url (string or
- * null, an https://login.tailscale.com/ or controlplane.tailscale.com URL),
+ * null, an https://login.tailscale.com/, https://controlplane.tailscale.com/,
+ * or configured custom Headscale control server origin URL),
  * error (string or null), instance_id, name, peers [{peer_id, instance_id,
- * name, online, paired}], servers [{instance_id, peer_id, name}],
+ * name, online, paired, transports?: ["lan"|"tailscale"]}],
+ * servers [{instance_id, peer_id, name}],
  * controllers (always []), pairings [{request_id, peer_id, instance_id, name,
  * direction ("outgoing"), code, state ("pending" | "approved" | "complete" |
  * "rejected" | "expired" | "error"), expires_ms, error}], context_api (0),
  * state_reset (absent, or why a new identity replaced the stored one:
  * "protected_key_without_state" | "protected_key_missing" |
- * "unprotected_state_discarded"; shown until noli_mesh_acknowledge_state_reset).
- * `online` in state means the embedded node reached control; it does not mean
- * a paired server is reachable yet (see noli_mesh_wait_ready). `suspended`
+ * "unprotected_state_discarded"; shown until noli_mesh_acknowledge_state_reset),
+ * tailscale {enabled, state, control_url?, tailnet?, auth_url, error},
+ * lan {enabled, state, port?, pairing_window_until?, current_networks?,
+ * trusted_networks?, error}.
+ * `online` in state means at least one enabled transport is online; it does not
+ * mean a paired server is reachable yet (see noli_mesh_wait_ready). `suspended`
  * means noli_mesh_suspend stopped an enabled node; noli_mesh_resume
  * restarts it. */
 int32_t noli_mesh_status(noli_mesh_handle handle, char **out_json, char *err, size_t err_len);
@@ -340,10 +384,11 @@ int32_t noli_mesh_resume(noli_mesh_handle handle, char *err, size_t err_len);
  * discovered identity is never pinned by itself. */
 int32_t noli_mesh_discover(noli_mesh_handle handle, char *err, size_t err_len);
 
-/* Starts outgoing comparison pairing with a discovered online peer and writes
- * the pairing JSON (fields as in status `pairings`) to `*out_json`. Show its
- * `code`; the server's owner compares it and approves there. The pairing then
- * becomes `approved`, and this phone must confirm with
+/* Starts outgoing comparison pairing with a discovered online peer (`peer_id`
+ * accepts either a canonical 64-hex `instance_id` or a legacy Tailscale
+ * `peer_id`) and writes the pairing JSON (fields as in status `pairings`) to
+ * `*out_json`. Show its `code`; the server's owner compares it and approves
+ * there. The pairing then becomes `approved`, and this phone must confirm with
  * noli_mesh_pair_confirm. The window is 120 s; a window that ends is reported
  * as `expired`. Bounded to 10 s for the initial handshake. */
 int32_t noli_mesh_pair_start(noli_mesh_handle handle, const char *peer_id, char **out_json, char *err, size_t err_len);

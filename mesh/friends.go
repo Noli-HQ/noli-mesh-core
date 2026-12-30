@@ -41,10 +41,10 @@ var publicLabel = regexp.MustCompile("^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
 
 func validPublicName(name string) bool { return publicLabel.MatchString(name) }
 
-func (r *networkRun) wakeFriends() {
-	if r != nil && r.friendsChanged != nil {
+func (ts *tsSlot) wakeFriends() {
+	if ts != nil && ts.friendsChanged != nil {
 		select {
-		case r.friendsChanged <- struct{}{}:
+		case ts.friendsChanged <- struct{}{}:
 		default:
 		}
 	}
@@ -57,7 +57,9 @@ func (h *Node) resetFriendsLocked(state string) {
 	}
 	h.friendsRevision++
 	h.friends = FriendsStatus{State: state, PublicName: h.friends.PublicName}
-	h.run.wakeFriends()
+	if h.run != nil && h.run.ts != nil {
+		h.run.ts.wakeFriends()
+	}
 }
 
 // SetFriends persists only the name. The host must opt in again after each
@@ -83,6 +85,34 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.mu.unlockQuiet()
 		return errors.New("friends unavailable")
 	}
+	// Guard Headscale / non-Tailscale BEFORE reserveTunnelMTU(1280) so there is
+	// zero MTU bump, zero restart, and zero reconciliation loop.
+	if h.disk.ControlURL != "" || (!h.disk.TailscaleEnabled && h.disk.LAN.Enabled) {
+		if !on {
+			h.friendsEnabled = false
+			if h.friends.State != "unsupported" {
+				h.resetFriendsLocked("unsupported")
+				h.mu.Unlock()
+			} else {
+				h.mu.unlockQuiet()
+			}
+			return nil
+		}
+		h.friendsEnabled = false
+		if h.friends.State != "unsupported" {
+			h.resetFriendsLocked("unsupported")
+			h.mu.Unlock()
+		} else {
+			h.mu.unlockQuiet()
+		}
+		return nil
+	}
+	if !on && h.friends.State == "unsupported" {
+		h.friendsEnabled = false
+		h.resetFriendsLocked("off")
+		h.mu.Unlock()
+		return nil
+	}
 	rename := name != nil && *name != h.friends.PublicName
 	desiredMTU := desiredTunnelMTU(on)
 	var res *tsnetMTUReservation
@@ -99,9 +129,9 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		// The old name can be retried. Never keep a public listener alive for a disk write.
 		h.friendsEnabled = false
 		state := "off"
-		if h.run != nil && h.run.friendsDone != nil {
+		if h.run != nil && h.run.ts != nil && h.run.ts.friendsDone != nil {
 			select {
-			case <-h.run.friendsDone:
+			case <-h.run.ts.friendsDone:
 				state = "unavailable"
 			default:
 				state = "stopping"
@@ -127,27 +157,27 @@ func (h *Node) SetFriends(on bool, name *string) error {
 	if on {
 		h.friendsEnabled = true
 		state := "needs_login"
-		if h.state == "online" {
+		if h.tsOnlineLocked(h.run, 0) {
 			state = "starting"
 		}
 		h.resetFriendsLocked(state)
 	}
 	r := h.run
-	// Restart on opt-in when renaming the node or when the active run's MTU
-	// differs from the desired gateway MTU (including post-restart opt-in where
-	// public-name was already persisted so rename == false, and including
-	// needs_login runs started at 1200). Operator TS_DEBUG_MTU overrides keep
-	// r.mtu == desiredMTU so repeated opt-in without rename never restarts.
-	// Turning Friends off or clearing the saved label never restarts: keeping
-	// the run alive lets watchFriends finish clearFunnel and avoids dropping
-	// private shares served for other gateways; the next natural run start
-	// reverts to vpnTunnelSafeMTU (1200).
-	restart := on && r != nil && (rename || r.mtu != desiredMTU)
+	var oldTS *tsSlot
+	// Restart ONLY tsSlot (never replacing the whole meshRun or dropping live LAN
+	// sessions!) when renaming the node or changing the Tailscale gateway MTU.
+	restart := on && r != nil && r.ts != nil && (rename || r.ts.mtu != desiredMTU)
 	if restart {
-		h.run = nil
+		if h.disk.TailscaleResetPending {
+			h.mu.unlockQuiet()
+			return errors.New("Tailscale reset is incomplete")
+		}
+		oldTS = r.ts
+		r.ts = nil
 		h.replacing = true
-		h.state = "starting"
-		r.closeAllMux(true)
+		h.tsState = "starting"
+		h.closeConnectionsByTransportLocked(TransportTailscale, 0)
+		r.closeMuxByTransport(TransportTailscale, false)
 	}
 	if rename || on || restart {
 		h.mu.Unlock()
@@ -155,26 +185,26 @@ func (h *Node) SetFriends(on bool, name *string) error {
 		h.mu.unlockQuiet()
 	}
 	if restart {
-		h.stopRun(r)
+		h.stopTailscaleSlot(r, oldTS)
 		backend := h.newBackend()
 		transfer := res
 		res = nil
-		h.startRunWithReservation(backend, false, transfer)
+		h.startTailscaleSlot(r, backend, false, transfer)
 	}
 	return nil
 }
 
-// One owner of the serve configuration per run. A quick off/on cannot let
+// One owner of the serve configuration per tsSlot. A quick off/on cannot let
 // an old listener's cleanup remove a new listener.
-func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
+func (h *Node) watchFriends(r *networkRun, ts *tsSlot, b *tailscaleBackend) {
 	defer func() {
 		h.mu.Lock()
 		changed := false
-		if h.run == r && h.friends.State == "stopping" {
+		if h.run == r && r.ts == ts && h.friends.State == "stopping" {
 			h.friends.State = "unavailable"
 			changed = true
 		}
-		close(r.friendsDone)
+		close(ts.friendsDone)
 		if changed {
 			h.mu.Unlock()
 		} else {
@@ -182,9 +212,9 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		}
 	}()
 	select {
-	case <-r.ctx.Done():
+	case <-ts.ctx.Done():
 		return
-	case <-r.started:
+	case <-ts.started:
 	}
 	client, err := b.localClient()
 	if err != nil {
@@ -207,18 +237,18 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 	var lastHost string
 	for {
 		select {
-		case <-r.ctx.Done():
+		case <-ts.ctx.Done():
 			return
-		case <-r.friendsChanged:
+		case <-ts.friendsChanged:
 		}
 		h.mu.Lock()
-		enabled, online, revision := h.friendsEnabled, h.run == r && h.state == "online", h.friendsRevision
+		enabled, online, revision := h.friendsEnabled, h.tsOnlineLocked(r, ts.gen), h.friendsRevision
 		stopping := h.friends.State == "stopping"
-		starting := h.state == "starting" || h.run != r
+		starting := h.tsState == "starting" || h.run != r || r.ts != ts
 		h.mu.unlockQuiet()
 		host := ""
 		if online && enabled {
-			st, err := client.StatusWithoutPeers(r.ctx)
+			st, err := client.StatusWithoutPeers(ts.ctx)
 			if err == nil && st.Self != nil && ipn.CheckFunnelAccess(443, st.Self) == nil && len(st.CertDomains) > 0 {
 				host = strings.TrimSuffix(st.CertDomains[0], ".")
 			}
@@ -234,10 +264,10 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 			}
 		}
 		if !cleaned || stopping {
-			cleaned = clearFunnel(r.ctx, client) == nil
+			cleaned = clearFunnel(ts.ctx, client) == nil
 			h.mu.Lock()
 			changed := false
-			if h.run == r && revision == h.friendsRevision {
+			if h.run == r && r.ts == ts && revision == h.friendsRevision {
 				if !cleaned && h.friends.State != "unavailable" {
 					h.friends.State = "unavailable"
 					changed = true
@@ -261,9 +291,9 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 			continue
 		}
 		lastHost, lastRevision = host, revision
-		ctx, cancel := context.WithCancel(r.ctx)
+		ctx, cancel := context.WithCancel(ts.ctx)
 		h.mu.Lock()
-		if h.run != r || h.friendsRevision != revision || !h.friendsEnabled || h.state != "online" {
+		if h.run != r || r.ts != ts || h.friendsRevision != revision || !h.friendsEnabled || !h.tsOnlineLocked(r, ts.gen) {
 			h.mu.unlockQuiet()
 			cancel()
 			continue
@@ -275,7 +305,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 		publish := func(s FriendsStatus) {
 			h.mu.Lock()
 			changed := false
-			if h.run == r && ctx.Err() == nil && h.friendsRevision == revision {
+			if h.run == r && r.ts == ts && ctx.Err() == nil && h.friendsRevision == revision {
 				s.PublicName = h.friends.PublicName
 				if h.friends != s {
 					h.friends = s
@@ -294,7 +324,7 @@ func (h *Node) watchFriends(r *networkRun, b *tailscaleBackend) {
 				req, finish := context.WithTimeout(ctx, 20*time.Second)
 				defer finish()
 				info, err := client.QueryFeature(req, "funnel")
-				if err == nil && safeAuthURL(info.URL) && strings.HasPrefix(info.URL, "https://login.tailscale.com/") {
+				if err == nil && safeAuthURLForControl(info.URL, ts.controlURL) && strings.HasPrefix(info.URL, "https://login.tailscale.com/") {
 					publish(FriendsStatus{State: "needs_approval", ApprovalURL: info.URL})
 				} else {
 					publish(FriendsStatus{State: "not_allowed"})

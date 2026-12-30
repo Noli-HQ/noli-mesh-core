@@ -20,8 +20,8 @@ func TestSSHRoutesRefuseByGrantThenHost(t *testing.T) {
 		t.Fatal(err)
 	}
 	spki := cert.RawSubjectPublicKeyInfo
-	r := &networkRun{}
-	h := &Node{state: "online", run: r, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
+	r := &networkRun{ts: &tsSlot{gen: 1}}
+	h := &Node{tsState: "online", run: r, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
 	routes := map[string]func(*networkRun, http.ResponseWriter, *http.Request){
 		"/v1/ssh-info": h.acceptSSHInfo,
 		"/v1/ssh":      h.acceptSSH,
@@ -63,8 +63,8 @@ func TestGrantedRoutesAnswer503NotForbiddenWhileOffline(t *testing.T) {
 		t.Fatal(err)
 	}
 	spki := cert.RawSubjectPublicKeyInfo
-	current, ended := &networkRun{}, &networkRun{}
-	h := &Node{state: "online", run: current, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
+	current, ended := &networkRun{ts: &tsSlot{gen: 1}}, &networkRun{ts: &tsSlot{gen: 1}}
+	h := &Node{tsState: "online", run: current, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
 	routes := map[string]func(*networkRun, http.ResponseWriter, *http.Request){
 		"/v1/rpc":      h.acceptTunnel,
 		"/v1/ssh-info": h.acceptSSHInfo,
@@ -92,7 +92,7 @@ func TestGrantedRoutesAnswer503NotForbiddenWhileOffline(t *testing.T) {
 			t.Fatalf("%s with a grant on an ended run: status %d, want 503", path, got)
 		}
 	}
-	h.state = "starting"
+	h.tsState = "starting"
 	for path := range routes {
 		if got := call(path, current); got != http.StatusServiceUnavailable {
 			t.Fatalf("%s with a grant while starting: status %d, want 503", path, got)
@@ -113,8 +113,8 @@ func TestSSHRoutesRefuseChatOnlyRoleWithoutForbidden(t *testing.T) {
 		t.Fatal(err)
 	}
 	spki := cert.RawSubjectPublicKeyInfo
-	current, ended := &networkRun{}, &networkRun{}
-	h := &Node{state: "online", run: current, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
+	current, ended := &networkRun{ts: &tsSlot{gen: 1}}, &networkRun{ts: &tsSlot{gen: 1}}
+	h := &Node{tsState: "online", run: current, disk: diskState{Enabled: true, Incoming: map[string]incomingGrant{}}}
 	routes := map[string]func(*networkRun, http.ResponseWriter, *http.Request){
 		"/v1/ssh-info": h.acceptSSHInfo,
 		"/v1/ssh":      h.acceptSSH,

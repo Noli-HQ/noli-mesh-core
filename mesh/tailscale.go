@@ -6,7 +6,6 @@ import (
 	"io/fs"
 	"net"
 	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -16,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"tailscale.com/client/local"
@@ -138,8 +138,8 @@ func reserveTunnelMTU(currentRun *networkRun, mtu string) (*tsnetMTUReservation,
 	}
 	var replaced *tailscaleBackend
 	others := activeTsnetServers
-	if currentRun != nil {
-		if b, ok := currentRun.backend.(*tailscaleBackend); ok {
+	if currentRun != nil && currentRun.ts != nil {
+		if b, ok := currentRun.ts.backend.(*tailscaleBackend); ok {
 			replaced = b
 			if b.envHeld {
 				others--
@@ -256,8 +256,11 @@ type networkPeer struct {
 	// funnelRelay marks IPv6-only Tailscale Funnel ingress relay entries so
 	// discovery excludes them from the "no IPv4 address" warning and probes.
 	funnelRelay bool
-	ID          string
-	Addresses   []string
+	// nonCGNATIPv4 marks Headscale peers configured outside 100.64.0.0/10 so
+	// discovery surfaces the actionable CGNAT warning instead of "no IPv4".
+	nonCGNATIPv4 bool
+	ID           string
+	Addresses    []string
 	// Online is control's view that the peer is connected; it is a readiness
 	// hint only and never an authorization input.
 	Online bool
@@ -330,6 +333,7 @@ type slimPeer struct {
 	nodeID        tailcfg.NodeID
 	nodeKey       key.NodePublic
 	relayResolved bool
+	nonCGNATIPv4  bool
 	peer          networkPeer // peer.sameTailnet is always false in cache (fail-closed)
 }
 
@@ -363,13 +367,23 @@ const (
 // protected tsnet state cannot be persisted. It ends the run's availability.
 const stateStorageFailed = "storage_failed"
 
+const (
+	authURLMismatchMessage  = "control server returned a login URL from an unexpected origin; verify Headscale server_url matches your configured control server URL"
+	nonCGNATPrefixWarning   = "Headscale peers use a non-CGNAT IPv4 prefix; configure 100.64.0.0/10 in Headscale"
+	authKeyRejectedMessage  = "control server rejected the pre-auth key; check that it is valid, unused, and not expired"
+)
+
 type tailscaleBackend struct {
-	onTailnet    func(string)
-	onSelf       func()
-	onPort       func(uint16)
-	onLogout     func(error)
-	onPeerChange func(peerChangeEvent) // guarded by mu
-	syncFile     func(*os.File) error
+	onTailnet         func(string)
+	onSelf            func()
+	onPort            func(uint16)
+	onLogout          func(error)
+	onPeerChange      func(peerChangeEvent) // guarded by mu
+	onNonCGNATWarning func(string)
+	onDiagnosticError func(string)
+	controlURL        string
+	authKey           string
+	syncFile          func(*os.File) error
 	startServer  func(*tsnet.Server) error
 	targetGOOS   string
 	funnelStart  context.Context
@@ -610,9 +624,41 @@ func newTailscaleBackend(dir, name string) networkBackend {
 		server: &tsnet.Server{
 			// Keep the app-owned node distinct from a system Tailscale installation.
 			Dir: filepath.Join(dir, "tailscale"), Hostname: "noli-" + name,
-			ControlURL: "https://controlplane.tailscale.com",
+			ControlURL: defaultControlURL,
 			UserLogf:   func(string, ...any) {}, Logf: func(string, ...any) {},
 		},
+	}
+}
+
+func isLocalSocketBindError(srv *tsnet.Server, err error) bool {
+	if err == nil {
+		return false
+	}
+	if srv == nil || srv.Sys() == nil {
+		return true
+	}
+	if errors.Is(err, syscall.EADDRINUSE) || errors.Is(err, syscall.EACCES) {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "listen" {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "bind") || strings.Contains(msg, "address already in use")
+}
+
+func sanitizeControlErrMessage(raw string, usedAuthKey bool) string {
+	lower := strings.ToLower(raw)
+	switch {
+	case usedAuthKey && (strings.Contains(lower, "auth") || strings.Contains(lower, "key") || strings.Contains(lower, "expired") || strings.Contains(lower, "invalid") || strings.Contains(lower, "unauthorized") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "401") || strings.Contains(lower, "403") || strings.Contains(lower, "404")):
+		return authKeyRejectedMessage
+	case strings.Contains(lower, "x509:") || strings.Contains(lower, "certificate"):
+		return "control server TLS certificate is not trusted by this device"
+	case strings.Contains(lower, "invalid auth") || strings.Contains(lower, "preauth") || strings.Contains(lower, "authkey"):
+		return authKeyRejectedMessage
+	default:
+		return ""
 	}
 }
 
@@ -715,7 +761,25 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 	b.mu.Lock()
 	b.initialized = true
 	srv := b.server
+	if srv.ControlURL == "" {
+		srv.ControlURL = effectiveControlURL(b.controlURL)
+	}
+	usedAuthKey := b.authKey != "" || srv.AuthKey != ""
+	authKey := b.authKey
+	if authKey == "" {
+		authKey = srv.AuthKey
+	}
 	b.mu.Unlock()
+	// Always drop references to one-shot pre-auth keys once Start completes.
+	defer func() {
+		b.mu.Lock()
+		b.authKey = ""
+		if b.server != nil {
+			b.server.AuthKey = ""
+		}
+		b.mu.Unlock()
+		srv.AuthKey = ""
+	}()
 	// On any startup failure after acquiring the tsnet env slot, tear down the
 	// server (if initialized), cancel and join the status watcher so no late
 	// callback can overwrite runError, and release activeTsnetServers — except
@@ -738,7 +802,10 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 		// fails with a non-zero requested port while not cancelled, close the
 		// failed server and retry once on a fresh Server with Port: 0 and clean
 		// Store (never copying a desktop FileStore mutated by the failed Start).
-		if srv.Port != 0 && ctx.Err() == nil {
+		// For one-shot auth keys, copy AuthKey onto the retry server ONLY when
+		// Start failed locally on socket bind before any control registration.
+		canRetry := srv.Port != 0 && ctx.Err() == nil && (!usedAuthKey || isLocalSocketBindError(srv, err))
+		if canRetry {
 			if srv.Sys() != nil {
 				_ = srv.Close()
 			}
@@ -750,6 +817,9 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 				Logf:       srv.Logf,
 				Store:      sealedStore,
 				Port:       0,
+			}
+			if usedAuthKey {
+				fresh.AuthKey = authKey
 			}
 			b.mu.Lock()
 			b.server = fresh
@@ -806,10 +876,13 @@ func (b *tailscaleBackend) start(ctx context.Context, interactive bool, update f
 			return err
 		}
 	}
-	if err := b.startWatcher(ctx, client, update); err != nil {
+	if err := b.startWatcher(ctx, client, usedAuthKey, update); err != nil {
 		return err
 	}
-	if interactive {
+	// When enrolling with a pre-auth key, LocalBackend.Start already initiated
+	// cc.Login; calling StartLoginInteractive would cancel the in-flight
+	// registration and burn single-use Headscale pre-auth keys.
+	if interactive && !usedAuthKey {
 		if err := startInteractiveLoginIfNeeded(ctx, client); err != nil {
 			return err
 		}
@@ -836,7 +909,7 @@ func isWatchFellBehind(msg string) bool {
 	return strings.Contains(msg, "fell behind")
 }
 
-func (b *tailscaleBackend) startWatcher(ctx context.Context, client *local.Client, update func(string, string)) error {
+func (b *tailscaleBackend) startWatcher(ctx context.Context, client *local.Client, usedAuthKey bool, update func(string, string)) error {
 	watchCtx, watchCancel := context.WithCancel(ctx)
 	// Subscribe to initial state/prefs/status plus incremental peer changes.
 	// On v1.106.8 Notify.NetMap and ObsoleteNotifyInitialNetMap are removed/rejected;
@@ -1046,8 +1119,20 @@ func (b *tailscaleBackend) startWatcher(ctx context.Context, client *local.Clien
 					state, authURL = "starting", ""
 				}
 			}
-			if n.BrowseToURL != nil && safeAuthURL(*n.BrowseToURL) {
-				authURL = *n.BrowseToURL
+			if n.BrowseToURL != nil && *n.BrowseToURL != "" {
+				if safeAuthURLForControl(*n.BrowseToURL, b.controlURL) {
+					authURL = *n.BrowseToURL
+				} else if b.controlURL != "" {
+					authURL = ""
+					if b.onDiagnosticError != nil {
+						b.onDiagnosticError(authURLMismatchMessage)
+					}
+				}
+			}
+			if n.ErrMessage != nil && !fellBehind && *n.ErrMessage != "" && state != "online" {
+				if diag := sanitizeControlErrMessage(*n.ErrMessage, usedAuthKey); diag != "" && b.onDiagnosticError != nil {
+					b.onDiagnosticError(diag)
+				}
 			}
 			if n.InitialStatus != nil && n.InitialStatus.Self != nil {
 				if b.onTailnet != nil {
@@ -1134,7 +1219,8 @@ func (b *tailscaleBackend) applyInitialStatus(status *ipnstate.Status) {
 		if (selfNodeID != 0 && peer.NodeID == selfNodeID) || (selfStableID != "" && stableID == selfStableID) {
 			continue
 		}
-		addrs := meshIPv4Addresses(peer.TailscaleIPs)
+		nonCGNAT := hasNonCGNATIPv4Addrs(peer.TailscaleIPs)
+		addrs := meshCGNATIPv4Addresses(peer.TailscaleIPs)
 		pk := peer.PublicKey
 		if pk.IsZero() {
 			pk = nodeKey
@@ -1156,11 +1242,13 @@ func (b *tailscaleBackend) applyInitialStatus(status *ipnstate.Status) {
 			nodeID:        peer.NodeID,
 			nodeKey:       pk,
 			relayResolved: relayResolved,
+			nonCGNATIPv4:  nonCGNAT,
 			peer: networkPeer{
-				ID:          stableID,
-				Addresses:   addrs,
-				Online:      peer.Online,
-				funnelRelay: funnelRelay,
+				ID:           stableID,
+				Addresses:    addrs,
+				Online:       peer.Online,
+				funnelRelay:  funnelRelay,
+				nonCGNATIPv4: nonCGNAT,
 			},
 		}
 		newByStable[stableID] = sp
@@ -1183,8 +1271,10 @@ func (b *tailscaleBackend) applyInitialStatus(status *ipnstate.Status) {
 	b.stableByNodeID = newByNodeID
 	b.peerIndexSeeded = true
 	b.peerIndexGen++
+	hasNonCGNAT := b.hasNonCGNATPeersLocked()
 	b.peerMu.Unlock()
 
+	b.reportNonCGNATWarning(hasNonCGNAT)
 	if hasUnresolved {
 		b.triggerRelayResolver()
 	}
@@ -1250,8 +1340,9 @@ func (b *tailscaleBackend) applyPeerDelta(changed []*tailcfg.Node, removed []tai
 		if (b.selfNodeID != 0 && node.ID == b.selfNodeID) || (b.selfStableID != "" && stableID == b.selfStableID) {
 			continue
 		}
+		nonCGNAT := hasNonCGNATIPv4Prefixes(node.Addresses)
 		ips := nodeTailscaleIPs(node.Addresses)
-		if stableID == "" || len(ips) == 0 {
+		if stableID == "" || (len(ips) == 0 && !nonCGNAT) {
 			if node.ID != 0 {
 				if oldStable, ok := b.stableByNodeID[node.ID]; ok {
 					delete(b.stableByNodeID, node.ID)
@@ -1277,12 +1368,13 @@ func (b *tailscaleBackend) applyPeerDelta(changed []*tailcfg.Node, removed []tai
 
 		addrs := meshIPv4Addresses(ips)
 		online := node.Online != nil && *node.Online
-		funnelRelay := len(addrs) == 0 && node.UnsignedPeerAPIOnly
+		funnelRelay := len(addrs) == 0 && !nonCGNAT && node.UnsignedPeerAPIOnly
 		np := networkPeer{
-			ID:          stableID,
-			Addresses:   addrs,
-			Online:      online,
-			funnelRelay: funnelRelay,
+			ID:           stableID,
+			Addresses:    addrs,
+			Online:       online,
+			funnelRelay:  funnelRelay,
+			nonCGNATIPv4: nonCGNAT,
 		}
 		if node.ID != 0 {
 			if oldStable := b.stableByNodeID[node.ID]; oldStable != "" && oldStable != stableID {
@@ -1301,6 +1393,7 @@ func (b *tailscaleBackend) applyPeerDelta(changed []*tailcfg.Node, removed []tai
 			nodeID:        node.ID,
 			nodeKey:       node.Key,
 			relayResolved: true,
+			nonCGNATIPv4:  nonCGNAT,
 			peer:          np,
 		}
 		if node.ID != 0 {
@@ -1345,7 +1438,10 @@ func (b *tailscaleBackend) applyPeerDelta(changed []*tailcfg.Node, removed []tai
 	if len(changed) > 0 || len(removed) > 0 {
 		b.peerIndexGen++
 	}
+	hasNonCGNAT := b.hasNonCGNATPeersLocked()
 	b.peerMu.Unlock()
+
+	b.reportNonCGNATWarning(hasNonCGNAT)
 
 	if len(unsignedPruneIDs) > 0 || len(unsignedUpdates) > 0 {
 		b.mu.Lock()
@@ -1588,10 +1684,58 @@ func (b *tailscaleBackend) runRelayResolveFlight(baseCtx context.Context, client
 	}
 }
 
-func safeAuthURL(value string) bool {
-	u, err := url.Parse(value)
-	return err == nil && u.Scheme == "https" && u.User == nil && u.Port() == "" &&
-		(u.Hostname() == "login.tailscale.com" || u.Hostname() == "controlplane.tailscale.com")
+func (b *tailscaleBackend) hasNonCGNATPeersLocked() bool {
+	for _, sp := range b.peersByStable {
+		if sp.nonCGNATIPv4 && len(sp.peer.Addresses) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *tailscaleBackend) reportNonCGNATWarning(hasNonCGNAT bool) {
+	if b.onNonCGNATWarning == nil {
+		return
+	}
+	if hasNonCGNAT {
+		b.onNonCGNATWarning(nonCGNATPrefixWarning)
+	} else {
+		b.onNonCGNATWarning("")
+	}
+}
+
+func hasNonCGNATIPv4Addrs(ips []netip.Addr) bool {
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.Is4() && !tsaddr.IsTailscaleIP(ip) && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+func hasNonCGNATIPv4Prefixes(prefixes []netip.Prefix) bool {
+	for _, p := range prefixes {
+		if !p.IsSingleIP() {
+			continue
+		}
+		ip := p.Addr().Unmap()
+		if ip.Is4() && !tsaddr.IsTailscaleIP(ip) && !ip.IsLoopback() && !ip.IsLinkLocalUnicast() {
+			return true
+		}
+	}
+	return false
+}
+
+func meshCGNATIPv4Addresses(ips []netip.Addr) []string {
+	var addresses []string
+	for _, ip := range ips {
+		ip = ip.Unmap()
+		if ip.Is4() && tsaddr.IsTailscaleIP(ip) {
+			addresses = append(addresses, net.JoinHostPort(ip.String(), meshPort))
+		}
+	}
+	return addresses
 }
 
 func (b *tailscaleBackend) listen() (net.Listener, error) {
@@ -1711,7 +1855,7 @@ func (b *tailscaleBackend) countWithoutIPv4() (count int, seeded bool) {
 		return 0, false
 	}
 	for _, sp := range b.peersByStable {
-		if len(sp.peer.Addresses) == 0 && !sp.peer.funnelRelay {
+		if len(sp.peer.Addresses) == 0 && !sp.peer.funnelRelay && !sp.nonCGNATIPv4 {
 			count++
 		}
 	}
@@ -1811,8 +1955,10 @@ func (b *tailscaleBackend) runColdSeedFlight(baseCtx context.Context, client *lo
 		b.stableByNodeID = byNodeID
 		b.peerIndexSeeded = true
 		b.peerIndexGen++
+		hasNonCGNAT := b.hasNonCGNATPeersLocked()
 		peers, _ := b.snapshotPeersLocked()
 		b.peerMu.Unlock()
+		b.reportNonCGNATWarning(hasNonCGNAT)
 		if len(resolvedUnsigned) > 0 {
 			b.mu.Lock()
 			if b.unsignedPeers == nil {
@@ -1836,10 +1982,15 @@ func (b *tailscaleBackend) runColdSeedFlight(baseCtx context.Context, client *lo
 		// or direct unit test without watcher). Return live coalesced peers
 		// without caching them into an unmonitored index.
 		b.peerMu.Unlock()
+		hasNonCGNAT := false
 		peers := make([]networkPeer, 0, len(entries))
 		for _, sp := range entries {
+			if sp.nonCGNATIPv4 {
+				hasNonCGNAT = true
+			}
 			peers = append(peers, sp.peer)
 		}
+		b.reportNonCGNATWarning(hasNonCGNAT)
 		flight.peers = peers
 		return
 
@@ -1889,14 +2040,15 @@ func (b *tailscaleBackend) classifyStatusPeersLocal(ctx context.Context, client 
 		if (selfNodeID != 0 && peer.NodeID == selfNodeID) || (selfStableID != "" && stableID == selfStableID) {
 			continue
 		}
-		addrs := meshIPv4Addresses(peer.TailscaleIPs)
+		nonCGNAT := hasNonCGNATIPv4Addrs(peer.TailscaleIPs)
+		addrs := meshCGNATIPv4Addresses(peer.TailscaleIPs)
 		pk := peer.PublicKey
 		if pk.IsZero() {
 			pk = nodeKey
 		}
 		relayResolved := true
 		funnelRelay := false
-		if len(addrs) == 0 {
+		if len(addrs) == 0 && !nonCGNAT {
 			if pk.IsZero() {
 				relayResolved = true
 			} else if cached, ok := cachedUnsigned[peerLookupKey{id: peer.ID, key: pk}]; ok {
@@ -1915,11 +2067,13 @@ func (b *tailscaleBackend) classifyStatusPeersLocal(ctx context.Context, client 
 			nodeID:        peer.NodeID,
 			nodeKey:       pk,
 			relayResolved: relayResolved,
+			nonCGNATIPv4:  nonCGNAT,
 			peer: networkPeer{
-				ID:          stableID,
-				Addresses:   addrs,
-				Online:      peer.Online,
-				funnelRelay: funnelRelay,
+				ID:           stableID,
+				Addresses:    addrs,
+				Online:       peer.Online,
+				funnelRelay:  funnelRelay,
+				nonCGNATIPv4: nonCGNAT,
 			},
 		}
 		if peer.NodeID != 0 {
@@ -2027,10 +2181,11 @@ func (b *tailscaleBackend) sameTailnetPeer(ctx context.Context, peerID string) (
 			return networkPeer{}, false, nil
 		}
 		return networkPeer{
-			ID:          peerID,
-			Addresses:   meshIPv4Addresses(peer.TailscaleIPs),
-			sameTailnet: sameTailnet(peer.DNSName, full.MagicDNSSuffix),
-			Online:      peer.Online,
+			ID:           peerID,
+			Addresses:    meshCGNATIPv4Addresses(peer.TailscaleIPs),
+			sameTailnet:  sameTailnet(peer.DNSName, full.MagicDNSSuffix),
+			Online:       peer.Online,
+			nonCGNATIPv4: hasNonCGNATIPv4Addrs(peer.TailscaleIPs),
 		}, true, nil
 	}
 	return networkPeer{}, false, nil

@@ -10,12 +10,13 @@ import (
 )
 
 func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
 	spki := req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
 	id := fingerprint(spki)
 	h.mu.Lock()
 	grant, granted := h.disk.Incoming[id]
 	granted = granted && bytes.Equal(grant.SPKI, spki)
-	online := h.run == r && h.state == "online"
+	online := h.transportOnlineLocked(r, info.transport, info.gen)
 	h.mu.unlockQuiet()
 	// 403 means exactly "no grant for this key": controllers report it as
 	// ErrDenied and stop retrying. A run that ended or a node going offline
@@ -52,18 +53,19 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	defer h.untrack(conn)
 	h.mu.Lock()
 	current, exists := h.disk.Incoming[id]
-	if !exists || !bytes.Equal(current.SPKI, spki) || h.run != r || h.state != "online" {
+	if !exists || !bytes.Equal(current.SPKI, spki) || !h.transportOnlineLocked(r, info.transport, info.gen) {
 		h.mu.unlockQuiet()
 		return
 	}
-	// Register before writing ingress preface or acknowledging CONNECT. Revoke
-	// and registration share the mutex, so no tunnel can escape active-close.
+	// Register BOTH remote conn and local ingress socket with identical connMeta
+	// so single-transport teardown closes both halves without touching the other transport.
 	if h.inbound[id] == nil {
 		h.inbound[id] = map[net.Conn]struct{}{}
 	}
+	meta := connMeta{transport: info.transport, gen: info.gen}
 	h.inbound[id][conn] = struct{}{}
 	h.inbound[id][ingress] = struct{}{}
-	h.connections[ingress] = struct{}{}
+	h.connections[ingress] = meta
 	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()
@@ -74,17 +76,14 @@ func (h *Node) acceptTunnel(r *networkRun, w http.ResponseWriter, req *http.Requ
 	}()
 	ingress.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	_, forwarded := req.Header[http.CanonicalHeaderKey(forwardedHeader)]
-	// Role and generation are the grant's at registration. set_role, revoke and
-	// a re-pair close every registered connection, so a live connection's role
-	// and generation are always current. Forwarded is omitted unless the
-	// controller marked this tunnel, so a host never reads a stray false.
 	preface := struct {
 		Version      int    `json:"version"`
 		ControllerID string `json:"controller_id"`
 		Role         string `json:"role"`
 		Generation   string `json:"generation"`
 		Forwarded    bool   `json:"forwarded,omitempty"`
-	}{1, id, current.Role, current.Generation, forwarded}
+		Transport    string `json:"transport,omitempty"`
+	}{1, id, current.Role, current.Generation, forwarded, info.transport.String()}
 	if writeJSON(ingress, preface) != nil {
 		return
 	}
@@ -114,12 +113,14 @@ func (h *Node) dialTunnelPath(instanceID, path string, forwarded bool) (net.Conn
 func (h *Node) dialTunnelHTTP(instanceID, path string, forwarded bool) (net.Conn, error) {
 	h.mu.Lock()
 	r := h.run
-	online := r != nil && h.state == "online"
+	online := h.anyOnlineLocked(r)
 	grant, exists := h.disk.Outgoing[instanceID]
-	var globalEpoch, peerEpoch uint64
+	grantGen := h.grantGenLocked(instanceID)
+	var tsEpoch, lanEpoch, peerEpoch uint64
 	if online && exists {
 		r.muxMu.Lock()
-		globalEpoch = r.muxEpoch
+		tsEpoch = r.tsMuxEpoch
+		lanEpoch = r.lanMuxEpoch
 		peerEpoch = r.muxPeerEpoch[instanceID]
 		r.muxMu.Unlock()
 	}
@@ -132,20 +133,21 @@ func (h *Node) dialTunnelHTTP(instanceID, path string, forwarded bool) (net.Conn
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
-	return h.dialTunnelHTTPContext(ctx, r, instanceID, path, forwarded, grant, globalEpoch, peerEpoch)
+	return h.dialTunnelHTTPContext(ctx, r, instanceID, path, forwarded, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 }
 
-func (h *Node) dialTunnelHTTPContext(ctx context.Context, r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, globalEpoch, peerEpoch uint64) (net.Conn, error) {
-	conn, err := h.dialPeer(ctx, r, grant.PeerID, grant.SPKI)
+func (h *Node) dialTunnelHTTPContext(ctx context.Context, r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, grantGen, tsEpoch, lanEpoch, peerEpoch uint64) (net.Conn, error) {
+	conn, transport, slotGen, err := h.dialCandidateRoutes(ctx, r, instanceID, grant.PeerID, grant.SPKI, false)
 	if err != nil {
 		return nil, err
 	}
-	return h.finishHTTPConnect(r, instanceID, path, forwarded, grant, globalEpoch, peerEpoch, conn)
+	expectedEpoch := tsEpoch
+	if transport == TransportLAN {
+		expectedEpoch = lanEpoch
+	}
+	return h.finishHTTPConnect(r, instanceID, path, forwarded, grant, grantGen, transport, slotGen, expectedEpoch, peerEpoch, conn)
 }
 
-// Each check reads the local peer list with its own short deadline, tied only
-// to the run: the caller's ctx decides whether to check again, so an expired
-// ctx (a zero timeout) still gets one complete check.
 const (
 	serverReadyCheck             = 2 * time.Second
 	defaultServerReadyPoll       = 250 * time.Millisecond
@@ -165,6 +167,7 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 	var (
 		checkedRun      *networkRun
 		checkedPeerID   string
+		checkedGrantGen uint64
 		prevPeerChanged <-chan struct{}
 		lastLookupErr   bool
 		needPeerCheck   = true
@@ -173,16 +176,30 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		h.mu.Lock()
 		closed := h.closed
 		grant, exists := h.disk.Outgoing[instanceID]
+		grantGen := h.grantGenLocked(instanceID)
 		enabled, r, replacing := h.disk.Enabled, h.run, h.replacing
-		online := r != nil && h.state == "online"
+		tsOnline := h.tsOnlineLocked(r, 0)
+		lanOnline := h.lanOnlineLocked(r, 0)
+		anyOnline := tsOnline || lanOnline
+		// LAN readiness: a verified LAN candidate is immediately ready without Tailscale lookup.
+		lanReady := false
+		if lanOnline && r != nil {
+			if lp, ok := r.lanPeers[instanceID]; ok && len(lp.addrs) > 0 && r.lan != nil && lp.lanGen == r.lan.gen {
+				lanReady = true
+			}
+		}
+		var tsSlotRef *tsSlot
+		if tsOnline && r != nil && r.ts != nil && r.ts.backend != nil {
+			tsSlotRef = r.ts
+		}
 		notifies := r != nil && r.peerNotifies
 		overridePoll := h.waitServerPoll
 		var changed <-chan struct{}
 		var peerChanged <-chan struct{}
-		if !closed && exists && enabled && (r != nil || replacing) && ctx.Err() == nil {
+		if !closed && exists && enabled && (r != nil || replacing) && !lanReady && ctx.Err() == nil {
 			changed = h.mu.changedLocked()
-			if online && notifies {
-				if prevPeerChanged != nil && r == checkedRun && grant.PeerID == checkedPeerID {
+			if anyOnline && r != nil {
+				if prevPeerChanged != nil && r == checkedRun && grant.PeerID == checkedPeerID && grantGen == checkedGrantGen {
 					select {
 					case <-prevPeerChanged:
 						needPeerCheck = true
@@ -192,10 +209,10 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 				if r.peerWaiters == nil {
 					r.peerWaiters = make(map[string]chan struct{})
 				}
-				ch := r.peerWaiters[grant.PeerID]
+				ch := r.peerWaiters[instanceID]
 				if ch == nil {
 					ch = make(chan struct{})
-					r.peerWaiters[grant.PeerID] = ch
+					r.peerWaiters[instanceID] = ch
 				}
 				peerChanged = ch
 			}
@@ -211,25 +228,45 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		if !enabled || (r == nil && !replacing) {
 			return ErrOffline
 		}
-		if !online {
-			checkedRun, checkedPeerID, prevPeerChanged, lastLookupErr, needPeerCheck = nil, "", nil, false, true
-		} else if needPeerCheck || r != checkedRun || grant.PeerID != checkedPeerID {
-			checkedRun, checkedPeerID, prevPeerChanged, needPeerCheck = r, grant.PeerID, peerChanged, false
-			check, cancel := context.WithTimeout(r.ctx, serverReadyCheck)
-			peer, found, err := lookupBackendPeer(check, r.backend, grant.PeerID)
+		if lanReady {
+			return nil
+		}
+		if !tsOnline || tsSlotRef == nil {
+			checkedRun, checkedPeerID, checkedGrantGen, prevPeerChanged, lastLookupErr, needPeerCheck = nil, "", 0, peerChanged, false, true
+		} else if grant.PeerID == "" {
+			if needPeerCheck || r != checkedRun || grantGen != checkedGrantGen {
+				checkedRun, checkedPeerID, checkedGrantGen, prevPeerChanged, needPeerCheck = r, "", grantGen, peerChanged, false
+				tsCtx := r.ctx
+				if tsSlotRef.ctx != nil {
+					tsCtx = tsSlotRef.ctx
+				}
+				check, cancel := context.WithTimeout(tsCtx, serverReadyCheck)
+				resolved := h.resolveTailscalePeerByPIN(check, r, tsSlotRef, instanceID, grant.SPKI)
+				cancel()
+				if resolved != "" {
+					needPeerCheck = true
+					continue
+				}
+			}
+		} else if needPeerCheck || r != checkedRun || grant.PeerID != checkedPeerID || grantGen != checkedGrantGen {
+			checkedRun, checkedPeerID, checkedGrantGen, prevPeerChanged, needPeerCheck = r, grant.PeerID, grantGen, peerChanged, false
+			tsCtx := r.ctx
+			if tsSlotRef.ctx != nil {
+				tsCtx = tsSlotRef.ctx
+			}
+			check, cancel := context.WithTimeout(tsCtx, serverReadyCheck)
+			peer, found, err := lookupBackendPeer(check, tsSlotRef.backend, grant.PeerID)
 			cancel()
 			lastLookupErr = err != nil
 			if err == nil && found && peer.Online {
-				// Revalidate under h.mu so a stale in-flight peer lookup
-				// cannot report readiness after Close, Forget, Disconnect,
-				// Suspend, or outgoing-grant replacement.
+				// Revalidate under h.mu using SPKI + grantGen (not PeerID equality).
 				h.mu.Lock()
 				stillClosed := h.closed
 				current, stillExists := h.disk.Outgoing[instanceID]
 				stillEnabled, stillRun, stillReplacing := h.disk.Enabled, h.run, h.replacing
 				stillValid := !stillClosed && stillExists && stillEnabled &&
-					stillRun == r && h.state == "online" &&
-					current.PeerID == grant.PeerID && bytes.Equal(current.SPKI, grant.SPKI)
+					h.tsOnlineLocked(stillRun, 0) && stillRun == r &&
+					bytes.Equal(current.SPKI, grant.SPKI) && h.grantGenLocked(instanceID) == grantGen
 				h.mu.unlockQuiet()
 				if stillValid {
 					return nil
@@ -252,14 +289,11 @@ func (h *Node) waitServer(ctx context.Context, instanceID string) error {
 		} else {
 			prevPeerChanged = peerChanged
 		}
-		// Never start another check once the caller's deadline has passed:
-		// a slow failed check can outlast the poll interval, and then select
-		// could pick the ticker over the expired context.
 		if ctx.Err() != nil {
 			return ErrServerNotReady
 		}
 		var tick <-chan time.Time
-		if online {
+		if tsOnline && (grant.PeerID != "" || len(grant.SPKI) > 0) {
 			wantInterval := overridePoll
 			if wantInterval <= 0 {
 				if notifies {
@@ -425,12 +459,28 @@ func (h *Node) forget(id string) error {
 	if !exists {
 		return errors.New("outgoing paired server not found")
 	}
+	oldPeers := clonePeersMap(h.disk.Peers)
+	var oldLANPeer lanPeerEntry
+	hadLANPeer := false
 	delete(h.disk.Outgoing, id)
+	if h.run != nil {
+		if lp, ok := h.run.lanPeers[id]; ok {
+			oldLANPeer = lp
+			hadLANPeer = true
+			delete(h.run.lanPeers, id)
+		}
+	}
+	h.rebuildPeersLocked()
 	err := h.store.save(h.disk)
 	if err != nil && !stateSaveCommitted(err) {
 		h.disk.Outgoing[id] = old
+		if h.run != nil && hadLANPeer {
+			h.run.lanPeers[id] = oldLANPeer
+		}
+		h.disk.Peers = oldPeers
 		return err
 	}
+	h.bumpGrantGenLocked(id)
 	changed = true
 	for conn := range h.outbound[id] {
 		_ = forceCloseConn(conn)

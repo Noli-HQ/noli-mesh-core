@@ -561,12 +561,16 @@ func TestWaitStatusVisibleTransitionsWakeImmediately(t *testing.T) {
 		})
 	}
 
-	// runError and Close wake waiters.
+	// tsRunError and Close wake waiters.
 	assertWakesAll(t, server.Node, func() {
 		server.Node.mu.Lock()
 		r := server.Node.run
+		var ts *tsSlot
+		if r != nil {
+			ts = r.ts
+		}
 		server.Node.mu.unlockQuiet()
-		server.Node.runError(r, "injected run failure")
+		server.Node.tsRunError(r, ts, "injected run failure")
 	}, func(s Status) bool { return s.State == "error" && s.Error != nil && *s.Error == "injected run failure" })
 }
 

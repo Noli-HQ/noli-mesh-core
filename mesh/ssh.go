@@ -39,9 +39,10 @@ func sshPublicKey(spki []byte) (ssh.PublicKey, error) {
 }
 
 func (h *Node) acceptSSHInfo(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
 	spki := req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
 	h.mu.Lock()
-	refusal := h.sshRefusal(r, spki)
+	refusal := h.sshRefusal(r, info.transport, info.gen, spki)
 	h.mu.unlockQuiet()
 	if refuseSSH(w, refusal) {
 		return
@@ -83,13 +84,14 @@ func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	}
 	h.mu.Lock()
 	grant, exists := h.disk.Outgoing[instanceID]
+	grantGen := h.grantGenLocked(instanceID)
 	h.mu.unlockQuiet()
 	if !exists {
 		return info, errors.New("outgoing paired server required")
 	}
 	ctx, cancel := context.WithTimeout(r.ctx, 10*time.Second)
 	defer cancel()
-	conn, err := h.dialPeer(ctx, r, grant.PeerID, grant.SPKI)
+	conn, transport, slotGen, err := h.dialCandidateRoutes(ctx, r, instanceID, grant.PeerID, grant.SPKI, false)
 	if err != nil {
 		return info, err
 	}
@@ -124,7 +126,7 @@ func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	}
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[instanceID]
-	valid := exists && bytes.Equal(current.SPKI, grant.SPKI) && current.PeerID == grant.PeerID && h.run == r && h.state == "online"
+	valid := exists && bytes.Equal(current.SPKI, grant.SPKI) && h.grantGenLocked(instanceID) == grantGen && h.transportOnlineLocked(r, transport, slotGen)
 	h.mu.unlockQuiet()
 	if !valid {
 		return SSHInfo{}, errors.New("outgoing paired server required")

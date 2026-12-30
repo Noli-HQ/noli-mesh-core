@@ -300,19 +300,38 @@ func readJSON(reader *bufio.Reader, value any) error {
 func writeJSON(writer io.Writer, value any) error { return json.NewEncoder(writer).Encode(value) }
 
 func (h *Node) track(r *networkRun, conn net.Conn) error {
+	info := extractConnTransport(conn)
+	if info.transport == TransportUnknown {
+		info.transport = TransportTailscale
+	}
+	return h.trackTransport(r, conn, info.transport, info.gen)
+}
+
+func (h *Node) trackTransport(r *networkRun, conn net.Conn, transport TransportKind, gen uint64) error {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || !h.disk.Enabled || h.state != "online" {
+	if !h.transportOnlineLocked(r, transport, gen) {
 		_ = forceCloseConn(conn)
+		if transport == TransportLAN {
+			return errors.New("LAN mesh transport is offline")
+		}
 		return errors.New("Tailscale is offline")
 	}
-	h.connections[conn] = struct{}{}
+	h.connections[conn] = connMeta{transport: transport, gen: gen}
 	return nil
 }
+
 func (h *Node) untrack(conn net.Conn) { h.mu.Lock(); delete(h.connections, conn); h.mu.unlockQuiet() }
 
 func (h *Node) dialPeer(ctx context.Context, r *networkRun, peerID string, pin []byte) (*tls.Conn, error) {
-	peer, found, err := lookupBackendPeer(ctx, r.backend, peerID)
+	h.mu.Lock()
+	backend := r.tsBackendLocked()
+	online := h.tsOnlineLocked(r, 0)
+	h.mu.unlockQuiet()
+	if !online || backend == nil {
+		return nil, ErrOffline
+	}
+	peer, found, err := lookupBackendPeer(ctx, backend, peerID)
 	if err != nil {
 		return nil, errors.New("Tailscale peer list unavailable")
 	}
@@ -321,17 +340,37 @@ func (h *Node) dialPeer(ctx context.Context, r *networkRun, peerID string, pin [
 	}
 	return h.dialAddresses(ctx, r, peer.Addresses, pin)
 }
+
 func (h *Node) dialAddresses(ctx context.Context, r *networkRun, addresses []string, pin []byte) (*tls.Conn, error) {
 	if len(addresses) == 0 {
 		return nil, errors.New("this tailnet disables IPv4; Noli Mesh needs it, so enable Tailscale IPv4 addresses in the tailnet policy")
 	}
+	if r == nil {
+		return nil, ErrOffline
+	}
+	h.mu.Lock()
+	ts := r.ts
+	if !h.tsOnlineLocked(r, 0) {
+		ts = nil
+	}
+	h.mu.unlockQuiet()
+	return h.dialAddressesWithTS(ctx, r, ts, addresses, pin)
+}
+
+func (h *Node) dialAddressesWithTS(ctx context.Context, r *networkRun, ts *tsSlot, addresses []string, pin []byte) (*tls.Conn, error) {
+	if len(addresses) == 0 {
+		return nil, errors.New("this tailnet disables IPv4; Noli Mesh needs it, so enable Tailscale IPv4 addresses in the tailnet policy")
+	}
+	if ts == nil || ts.backend == nil {
+		return nil, ErrOffline
+	}
 	for _, address := range addresses {
-		raw, err := r.backend.dial(ctx, address)
+		raw, err := ts.backend.dial(ctx, address)
 		if err != nil {
 			continue
 		}
 		conn := tls.Client(raw, r.clientTLS(pin))
-		if err := h.track(r, conn); err != nil {
+		if err := h.trackTransport(r, conn, TransportTailscale, ts.gen); err != nil {
 			return nil, err
 		}
 		if err := conn.HandshakeContext(ctx); err != nil {
@@ -443,23 +482,88 @@ type discoveryInfo struct {
 	Name       string `json:"name"`
 }
 
+func (h *Node) pairedSPKILocked(spki []byte) bool {
+	id := fingerprint(spki)
+	if g, ok := h.disk.Incoming[id]; ok && bytes.Equal(g.SPKI, spki) {
+		return true
+	}
+	if g, ok := h.disk.Outgoing[id]; ok && bytes.Equal(g.SPKI, spki) {
+		return true
+	}
+	return false
+}
+
+func (h *Node) lanPairingWindowOpenLocked(r *networkRun, lanGen uint64) bool {
+	if !h.lanOnlineLocked(r, lanGen) {
+		return false
+	}
+	if h.lanPairingWinUntil.IsZero() || !time.Now().Before(h.lanPairingWinUntil) {
+		return false
+	}
+	return lanGen == 0 || h.lanPairingWinGen == lanGen
+}
+
 func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request) {
-	if req.TLS == nil || len(req.TLS.PeerCertificates) != 1 {
+	if req.TLS == nil || len(req.TLS.PeerCertificates) != 1 || req.TLS.PeerCertificates[0] == nil {
 		http.Error(w, "application TLS required", http.StatusForbidden)
 		return
 	}
+	info := transportFromRequest(req)
+	if info.transport == TransportUnknown {
+		w.Header().Set("Connection", "close")
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	spki := req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
 	h.mu.Lock()
-	online := h.run == r && h.disk.Enabled && h.state == "online"
+	online := h.transportOnlineLocked(r, info.transport, info.gen)
+	paired := false
+	windowOpen := false
+	if info.transport == TransportLAN {
+		paired = h.pairedSPKILocked(spki)
+		windowOpen = h.lanPairingWindowOpenLocked(r, info.gen)
+	}
 	h.mu.unlockQuiet()
 	if !online {
+		w.Header().Set("Connection", "close")
 		http.Error(w, "offline", http.StatusServiceUnavailable)
 		return
+	}
+	// Pre-dispatch default-deny LAN route allowlist (all 7 routes).
+	if info.transport == TransportLAN {
+		if info.ifaceSubnet.IsValid() && !remoteAddrInSubnet(req.RemoteAddr, info.ifaceSubnet) {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if req.URL.Path == "/v1/share" {
+			w.Header().Set("Connection", "close")
+			http.Error(w, "share requires Tailscale", http.StatusForbidden)
+			return
+		}
+		if paired {
+			// Release the 64/8 unauthenticated pre-auth slot once the peer's SPKI
+			// is confirmed paired; unpaired hosts retain their slot until close.
+			if info.promote != nil {
+				info.promote()
+			}
+		} else {
+			allowedUnpaired := windowOpen && ((req.Method == "GET" && req.URL.Path == "/v1/discovery") || (req.Method == "POST" && req.URL.Path == "/v1/pair"))
+			if !allowedUnpaired {
+				w.Header().Set("Connection", "close")
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+		}
 	}
 	switch {
 	case req.Method == "GET" && req.URL.Path == "/v1/discovery":
 		w.Header().Set("Content-Type", "application/json")
-		if _, ok := h.host.(ShareHost); ok && !h.controller {
-			w.Header().Set("Noli-Share", "1")
+		// Suppress Noli-Share on LAN discovery (/v1/share is Tailscale-only).
+		if info.transport == TransportTailscale {
+			if _, ok := h.host.(ShareHost); ok && !h.controller {
+				w.Header().Set("Noli-Share", "1")
+			}
 		}
 		writeJSON(w, discoveryInfo{1, r.id, h.name})
 	case req.Method == "CONNECT" && req.URL.Path == "/v1/share":
@@ -1092,7 +1196,7 @@ func (r *networkRun) scheduleTargetRetryLocked(id string, delays []time.Duration
 func (h *Node) nextTargetRetryAt(r *networkRun) (time.Time, bool) {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || h.state != "online" || len(r.targetRetries) == 0 {
+	if !h.tsOnlineLocked(r, 0) || len(r.targetRetries) == 0 {
 		return time.Time{}, false
 	}
 	var earliest time.Time
@@ -1108,7 +1212,7 @@ func (h *Node) nextTargetRetryAt(r *networkRun) (time.Time, bool) {
 func (h *Node) takeDueTargetRetries(r *networkRun, now time.Time) (map[string]peerEvKind, time.Time) {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || h.state != "online" || len(r.targetRetries) == 0 {
+	if !h.tsOnlineLocked(r, 0) || len(r.targetRetries) == 0 {
 		return nil, time.Time{}
 	}
 	sentinel := now.Add(time.Hour)
@@ -1170,7 +1274,7 @@ func (h *Node) reconcileDueTargetRetries(r *networkRun, due, unfinished map[stri
 func (h *Node) isSnapValidForPeer(r *networkRun, id string, snapSeq uint64) bool {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		return false
 	}
 	return r.isValidAgainstRemovalLocked(id, snapSeq)
@@ -1182,24 +1286,17 @@ func (h *Node) handlePeerChange(r *networkRun, ev peerChangeEvent) {
 		h.mu.unlockQuiet()
 		return
 	}
-	// 1. WaitServer remote peer-arrival wakeups (all nodes, including controllers).
+	// 1. WaitServer remote peer-arrival wakeups (keyed by InstanceID).
 	if ev.reconcile {
 		for id, ch := range r.peerWaiters {
 			close(ch)
 			delete(r.peerWaiters, id)
 		}
 	}
-	for _, id := range ev.cameOnline {
-		if ch := r.peerWaiters[id]; ch != nil {
-			close(ch)
-			delete(r.peerWaiters, id)
-		}
+	for _, peerID := range ev.cameOnline {
+		h.notifyPeerWaiterByPeerIDLocked(r, peerID)
 	}
-	// 2. Immediate removal invalidation & peer-change negative-cache invalidation
-	// (all nodes, including controllers so explicit manual Discover() and
-	// fallback waves cannot resurrect departed peers, and so changed/arriving
-	// peers are never hidden by stale negCache entries or re-poisoned by older
-	// in-flight probes even when absorbed into a pending reconcile or overflow).
+	// 2. Immediate removal invalidation & peer-change negative-cache invalidation.
 	if len(ev.changed) > 0 {
 		changeSeq := r.nextProbeSeq()
 		for _, id := range ev.changed {
@@ -1215,11 +1312,10 @@ func (h *Node) handlePeerChange(r *networkRun, ev peerChangeEvent) {
 			delete(r.negCache, id)
 		}
 	}
-	// 3. Controller-only guard: peer-change events never trigger background
-	// discovery probes when h.controller == true.
+	// 3. Controller-only guard.
 	if h.controller {
 		if ev.warningOnly && h.discoveryWarning != nil {
-			if peeker, ok := r.backend.(peerPeeker); ok {
+			if peeker, ok := r.tsBackendLocked().(peerPeeker); ok {
 				if withoutIPv4, seeded := peeker.countWithoutIPv4(); seeded {
 					oldWarning := h.discoveryWarning
 					h.discoveryWarning = formatDiscoveryIPv4Warning(withoutIPv4)
@@ -1265,7 +1361,8 @@ func resetTimer(t **time.Timer, d time.Duration) <-chan time.Time {
 	return (*t).C
 }
 
-func (h *Node) discoveryLoop(r *networkRun) {
+func (h *Node) discoveryLoop(r *networkRun, ts *tsSlot) {
+	defer ts.wg.Done()
 	sweep := time.NewTicker(h.getDiscoverySweep())
 	defer sweep.Stop()
 
@@ -1312,7 +1409,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 	needStartup = true
 
 	for {
-		if r.ctx.Err() != nil {
+		if ts.ctx.Err() != nil || r.ctx.Err() != nil {
 			return
 		}
 		// Drain online signal so a run coming online before a pass is covered.
@@ -1332,7 +1429,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 
 		// Check online state and whether any pass flagged restartFollowUps.
 		h.mu.Lock()
-		isOnline := h.run == r && h.state == "online"
+		isOnline := h.tsOnlineLocked(r, ts.gen)
 		if isOnline && r.restartFollowUps {
 			r.restartFollowUps = false
 			next = 0
@@ -1347,9 +1444,11 @@ func (h *Node) discoveryLoop(r *networkRun) {
 		h.mu.unlockQuiet()
 
 		if !isOnline {
-			// Wait cleanly for the run to come online without draining or
+			// Wait cleanly for the slot to come online without draining or
 			// spinning on pre-online peer notifications.
 			select {
+			case <-ts.ctx.Done():
+				return
 			case <-r.ctx.Done():
 				return
 			case <-r.online:
@@ -1372,7 +1471,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 		wantContinuation := !continuationWaiting && r.hasContinuation()
 		wantFullOrEvents := needStartup || needSweep || r.hasPendingPeerEvents() || wantContinuation
 		if wantFullOrEvents {
-			autoCtx, autoCancel, preempted, acquired := h.tryStartAutoPass(r)
+			autoCtx, autoCancel, preempted, acquired := h.tryStartAutoPass(r, ts)
 			if !acquired {
 				lockContended = true
 			} else {
@@ -1440,7 +1539,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 							} else if reconcile || len(drainedPending) > 0 {
 								r.restorePeerEventsQuiet(reconcile, drainedPending)
 							}
-						} else if r.ctx.Err() == nil {
+						} else if ts.ctx.Err() == nil && r.ctx.Err() == nil {
 							if isFull {
 								r.restorePeerEventsQuiet(true, drainedPending)
 							} else if isContinuation {
@@ -1508,15 +1607,15 @@ func (h *Node) discoveryLoop(r *networkRun) {
 			}
 		} else if dueFollowUp {
 			dueFollowUp = false
-			h.probeMissingPaired(r)
+			h.probeMissingPairedWithTS(r, ts)
 		} else if duePairedRec {
 			duePairedRec = false
-			h.probeMissingPaired(r)
+			h.probeMissingPairedWithTS(r, ts)
 		} else if dueTargetRetries {
 			dueTargetRetries = false
 			due, sentinel := h.takeDueTargetRetries(r, time.Now())
 			if len(due) > 0 {
-				autoCtx, autoCancel, preempted, acquired := h.tryStartAutoPass(r)
+				autoCtx, autoCancel, preempted, acquired := h.tryStartAutoPass(r, ts)
 				if !acquired {
 					h.restoreTargetRetriesDue(r, due, sentinel, time.Now().Add(discoveryLockContentionRetry))
 					lockContended = true
@@ -1526,7 +1625,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 					if wasPreempted {
 						h.restoreTargetRetriesDue(r, due, sentinel, time.Now().Add(discoveryLockContentionRetry))
 						lockContended = true
-					} else if err != nil && !errors.Is(err, ErrOffline) && r.ctx.Err() == nil {
+					} else if err != nil && !errors.Is(err, ErrOffline) && ts.ctx.Err() == nil && r.ctx.Err() == nil {
 						h.restoreTargetRetriesDue(r, due, sentinel, time.Now().Add(loopRetryBackoff))
 						errRetryPending = true
 					} else if err != nil {
@@ -1617,6 +1716,8 @@ func (h *Node) discoveryLoop(r *networkRun) {
 		}
 
 		select {
+		case <-ts.ctx.Done():
+			return
 		case <-r.ctx.Done():
 			return
 		case <-sweep.C:
@@ -1656,7 +1757,7 @@ func (h *Node) discoveryLoop(r *networkRun) {
 	}
 }
 
-func (h *Node) tryStartAutoPass(r *networkRun) (context.Context, context.CancelFunc, *atomic.Bool, bool) {
+func (h *Node) tryStartAutoPass(r *networkRun, ts *tsSlot) (context.Context, context.CancelFunc, *atomic.Bool, bool) {
 	r.autoPassAttempts.Add(1)
 	r.passMu.Lock()
 	if r.manualWaiting > 0 {
@@ -1676,7 +1777,11 @@ func (h *Node) tryStartAutoPass(r *networkRun) (context.Context, context.CancelF
 		r.broadcastPassDone()
 		return nil, nil, nil, false
 	}
-	autoCtx, autoCancel := context.WithCancel(r.ctx)
+	parentCtx := r.ctx
+	if ts != nil && ts.ctx != nil {
+		parentCtx = ts.ctx
+	}
+	autoCtx, autoCancel := context.WithCancel(parentCtx)
 	preempted := &atomic.Bool{}
 	r.autoPassCancel = autoCancel
 	r.autoPreempted = preempted
@@ -1695,15 +1800,18 @@ func (h *Node) finishAutoPass(r *networkRun, autoCancel context.CancelFunc) {
 }
 
 // pairedServerMissing reports whether a server this node controls is not
-// listed online.
+// listed online on Tailscale.
 func (h *Node) pairedServerMissing(r *networkRun) bool {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		return false
 	}
 	for _, grant := range h.disk.Outgoing {
-		if peer, ok := h.disk.Peers[grant.PeerID]; !ok || !peer.Online {
+		if grant.PeerID == "" {
+			continue
+		}
+		if peer, ok := r.tsPeers[grant.PeerID]; !ok || !peer.Online {
 			return true
 		}
 	}
@@ -1712,16 +1820,19 @@ func (h *Node) pairedServerMissing(r *networkRun) bool {
 
 // hasControlOnlineMissingPaired reports (with zero RPCs) whether any outgoing
 // paired server is reported Online by Tailscale control yet is not listed
-// online in h.disk.Peers.
+// online in r.tsPeers.
 func (h *Node) hasControlOnlineMissingPaired(r *networkRun) bool {
 	h.mu.Lock()
 	defer h.mu.unlockQuiet()
-	if h.run != r || h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		return false
 	}
-	peeker, hasPeeker := r.backend.(peerPeeker)
+	peeker, hasPeeker := r.tsBackendLocked().(peerPeeker)
 	for _, grant := range h.disk.Outgoing {
-		if peer, ok := h.disk.Peers[grant.PeerID]; ok && peer.Online {
+		if grant.PeerID == "" {
+			continue
+		}
+		if peer, ok := r.tsPeers[grant.PeerID]; ok && peer.Online {
 			continue
 		}
 		if hasPeeker {
@@ -1915,12 +2026,16 @@ type sequencedFailure struct {
 }
 
 func (h *Node) discoverPassLocked(parentCtx context.Context, r *networkRun, mode discoveryMode, budget time.Duration, absorbReconcile bool, drainedChanged []string, preempted *atomic.Bool) ([]string, error) {
-	// A run that is not online yet has no network map and cannot dial: a pass now would only
-	// record every peer as unreachable. The loop runs one as soon as the run comes online.
+	// A run that is not online yet on Tailscale has no network map and cannot dial.
 	h.mu.Lock()
-	online := h.run == r && h.state == "online"
+	online := h.tsOnlineLocked(r, 0)
+	backend := r.tsBackendLocked()
+	var tsGen uint64
+	if r.ts != nil {
+		tsGen = r.ts.gen
+	}
 	h.mu.unlockQuiet()
-	if !online {
+	if !online || backend == nil {
 		return nil, ErrOffline
 	}
 	if budget <= 0 {
@@ -1930,7 +2045,7 @@ func (h *Node) discoverPassLocked(parentCtx context.Context, r *networkRun, mode
 	defer cancel()
 
 	snapSeq := r.nextProbeSeq()
-	peers, err := r.backend.peers(ctx)
+	peers, err := backend.peers(ctx)
 	if preempted != nil && preempted.Load() {
 		return nil, errPassPreempted
 	}
@@ -1947,16 +2062,18 @@ func (h *Node) discoverPassLocked(parentCtx context.Context, r *networkRun, mode
 		h.mu.unlockQuiet()
 		return nil, errors.New("Tailscale disconnected")
 	}
-	if h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		h.mu.unlockQuiet()
 		return nil, ErrOffline
 	}
 	pins := make(map[string][]byte, len(h.disk.Outgoing))
 	for _, grant := range h.disk.Outgoing {
-		pins[grant.PeerID] = grant.SPKI
+		if grant.PeerID != "" {
+			pins[grant.PeerID] = grant.SPKI
+		}
 	}
-	oldFlags := make(map[string]oldPeerFlags, len(h.disk.Peers))
-	for id, p := range h.disk.Peers {
+	oldFlags := make(map[string]oldPeerFlags, len(r.tsPeers))
+	for id, p := range r.tsPeers {
 		oldFlags[id] = oldPeerFlags{
 			online:     p.Online,
 			remembered: h.remembersPeerLocked(p),
@@ -2013,7 +2130,7 @@ func (h *Node) discoverPassLocked(parentCtx context.Context, r *networkRun, mode
 		presentInTailnet[peer.ID] = true
 		peerMeta[peer.ID] = peer
 		if len(peer.Addresses) == 0 {
-			if !peer.funnelRelay {
+			if !peer.funnelRelay && !peer.nonCGNATIPv4 {
 				withoutIPv4++
 			}
 			continue
@@ -2164,14 +2281,16 @@ feed:
 		h.mu.unlockQuiet()
 		return nil, errors.New("Tailscale disconnected")
 	}
-	// A run that left online during the pass already listed every peer offline; its
-	// answers are no longer true.
-	if h.state != "online" {
+	// A run that left online or replaced its tsSlot during the pass must not
+	// commit stale answers from the previous slot.
+	if !h.tsOnlineLocked(r, tsGen) {
 		h.mu.unlockQuiet()
 		return nil, ErrOffline
 	}
 
-	oldPeers := h.disk.Peers
+	oldTSPeers := r.tsPeers
+	oldDiskPeers := clonePeersMap(h.disk.Peers)
+	oldOutgoing := maps.Clone(h.disk.Outgoing)
 	oldWarning := h.discoveryWarning
 	oldLastError := h.lastError
 	newWarning := formatDiscoveryIPv4Warning(withoutIPv4)
@@ -2247,12 +2366,12 @@ feed:
 		stagedBackoffAdd[id] = commitNow.Add(offlineBackoff)
 	}
 
-	// 3. Reconcile oldPeers reading ONLY pre-pass raw r.peerSeq.
-	peeker, hasPeeker := r.backend.(peerPeeker)
-	newPeers := make(map[string]Peer, len(oldPeers)+len(resList))
+	// 3. Reconcile oldTSPeers reading ONLY pre-pass raw r.peerSeq.
+	peeker, hasPeeker := r.tsBackendLocked().(peerPeeker)
+	newPeers := make(map[string]Peer, len(oldTSPeers)+len(resList))
 	carried := make(map[string]bool)
 	nextUndispatched := make(map[string]int)
-	for id, peer := range oldPeers {
+	for id, peer := range oldTSPeers {
 		remSeq, removed := r.peerRemovedSeq[id]
 		preSeq, hasPreSeq := r.peerSeq[id]
 		peerAbsent := false
@@ -2320,6 +2439,16 @@ feed:
 		}
 		if _, known := newPeers[id]; known || len(newPeers) < 1024 {
 			newPeers[id] = res.found.Peer
+			// If this server was paired earlier over LAN (PeerID == "") or re-enrolled
+			// with a new Tailscale node ID and matches its pinned SPKI, update PeerID
+			// silently WITHOUT bumping grantGen or closing live LAN sessions.
+			h.learnTailscalePeerIDLocked(r, res.found)
+			// Prune any stale r.tsPeers entry for the same InstanceID under an old PeerID.
+			for oldID, oldPeer := range newPeers {
+				if oldID != id && oldPeer.InstanceID == res.found.InstanceID {
+					delete(newPeers, oldID)
+				}
+			}
 			if res.found.shareAPI {
 				stagedShareSet[id] = res.found.InstanceID
 				delete(stagedShareDel, id)
@@ -2330,11 +2459,14 @@ feed:
 		}
 	}
 
-	// 5. Persist via saveIfChanged; roll back atomically on pre-rename failure.
-	h.disk.Peers = newPeers
+	// 5. Project into canonical InstanceID-keyed h.disk.Peers and persist via saveIfChanged.
+	r.tsPeers = newPeers
+	h.rebuildPeersLocked()
 	_, err = h.store.saveIfChanged(h.disk)
 	if err != nil && !stateSaveCommitted(err) {
-		h.disk.Peers = oldPeers
+		r.tsPeers = oldTSPeers
+		h.disk.Peers = oldDiskPeers
+		h.disk.Outgoing = oldOutgoing
 		h.discoveryWarning = newWarning
 		message := err.Error()
 		h.lastError = &message
@@ -2352,7 +2484,7 @@ feed:
 	h.undispatched = nextUndispatched
 
 	for id, seq := range stagedSeq {
-		r.commitPeerSeqLocked(id, seq, presentInTailnet, h.disk.Peers)
+		r.commitPeerSeqLocked(id, seq, presentInTailnet, r.tsPeers)
 	}
 	for id := range stagedStaleDel {
 		delete(r.staleReachable, id)
@@ -2397,7 +2529,7 @@ feed:
 		r.sharePeers[id] = inst
 	}
 	for id, instance := range r.sharePeers {
-		if p := h.disk.Peers[id]; !p.Online || p.InstanceID != instance {
+		if p := r.tsPeers[id]; !p.Online || p.InstanceID != instance {
 			delete(r.sharePeers, id)
 		}
 	}
@@ -2430,10 +2562,13 @@ feed:
 	clear(r.controlOnlinePaired)
 	for _, grant := range h.disk.Outgoing {
 		id := grant.PeerID
+		if id == "" {
+			continue
+		}
 		if listed[id] {
-			if p, ok := h.disk.Peers[id]; !ok || !p.Online {
+			if p, ok := r.tsPeers[id]; !ok || !p.Online {
 				r.controlOnlinePaired[id] = true
-				if oldP, hadOld := oldPeers[id]; hadOld && oldP.Online {
+				if oldP, hadOld := oldTSPeers[id]; hadOld && oldP.Online {
 					r.restartFollowUps = true
 					needLoopWake = true
 				}
@@ -2473,7 +2608,7 @@ feed:
 		}
 	}
 
-	statusChanged := !maps.Equal(oldPeers, h.disk.Peers) ||
+	statusChanged := !samePeersMap(oldDiskPeers, h.disk.Peers) ||
 		!sameOptString(oldWarning, h.discoveryWarning) ||
 		!sameOptString(oldLastError, h.lastError)
 	if statusChanged {
@@ -2528,16 +2663,21 @@ feed:
 // truncated target IDs that did not reach a definitive outcome. Callers hold discovery.
 func (h *Node) discoverTargetsLocked(parentCtx context.Context, r *networkRun, pending map[string]peerEvKind, preempted *atomic.Bool) (map[string]peerEvKind, error) {
 	h.mu.Lock()
-	online := h.run == r && h.state == "online"
+	online := h.tsOnlineLocked(r, 0)
+	backend := r.tsBackendLocked()
+	var tsGen uint64
+	if r.ts != nil {
+		tsGen = r.ts.gen
+	}
 	h.mu.unlockQuiet()
-	if !online {
+	if !online || backend == nil {
 		return nil, ErrOffline
 	}
 	ctx, cancel := context.WithTimeout(parentCtx, h.passDeadlineLocked())
 	defer cancel()
 
 	snapSeq := r.nextProbeSeq()
-	peers, err := r.backend.peers(ctx)
+	peers, err := backend.peers(ctx)
 	if preempted != nil && preempted.Load() {
 		return nil, errPassPreempted
 	}
@@ -2549,7 +2689,7 @@ func (h *Node) discoverTargetsLocked(parentCtx context.Context, r *networkRun, p
 	withoutIPv4 := 0
 	for _, peer := range peers {
 		byID[peer.ID] = peer
-		if len(peer.Addresses) == 0 && !peer.funnelRelay {
+		if len(peer.Addresses) == 0 && !peer.funnelRelay && !peer.nonCGNATIPv4 {
 			withoutIPv4++
 		}
 	}
@@ -2559,20 +2699,22 @@ func (h *Node) discoverTargetsLocked(parentCtx context.Context, r *networkRun, p
 		h.mu.unlockQuiet()
 		return nil, errors.New("Tailscale disconnected")
 	}
-	if h.state != "online" {
+	if !h.tsOnlineLocked(r, tsGen) {
 		h.mu.unlockQuiet()
 		return nil, ErrOffline
 	}
 	pins := make(map[string][]byte, len(h.disk.Outgoing))
 	for _, grant := range h.disk.Outgoing {
-		pins[grant.PeerID] = grant.SPKI
+		if grant.PeerID != "" {
+			pins[grant.PeerID] = grant.SPKI
+		}
 	}
 	staleSnap := make(map[string]bool, len(r.staleReachable))
 	for id := range r.staleReachable {
 		staleSnap[id] = true
 	}
-	listedOnlineSnap := make(map[string]bool, len(h.disk.Peers))
-	for id, p := range h.disk.Peers {
+	listedOnlineSnap := make(map[string]bool, len(r.tsPeers))
+	for id, p := range r.tsPeers {
 		if p.Online {
 			listedOnlineSnap[id] = true
 		}
@@ -2623,7 +2765,7 @@ func (h *Node) discoverTargetsLocked(parentCtx context.Context, r *networkRun, p
 
 	if len(cancelRetryIDs) > 0 {
 		h.mu.Lock()
-		if h.run == r && h.state == "online" {
+		if h.tsOnlineLocked(r, 0) {
 			for _, id := range cancelRetryIDs {
 				delete(r.targetRetries, id)
 			}
@@ -2806,11 +2948,12 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 		h.mu.unlockQuiet()
 		return errors.New("Tailscale disconnected")
 	}
-	if h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		h.mu.unlockQuiet()
 		return ErrOffline
 	}
-	oldPeers := h.disk.Peers
+	oldTSPeers := r.tsPeers
+	oldDiskPeers := clonePeersMap(h.disk.Peers)
 	oldWarning := h.discoveryWarning
 	oldLastError := h.lastError
 	newWarning := formatDiscoveryIPv4Warning(withoutIPv4)
@@ -2823,19 +2966,20 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 			continue
 		}
 		validDrops = append(validDrops, id)
-		if existing, ok := oldPeers[id]; ok {
+		if existing, ok := oldTSPeers[id]; ok {
 			if h.remembersPeerLocked(existing) {
 				if existing.Online {
 					if newPeers == nil {
-						newPeers = maps.Clone(oldPeers)
+						newPeers = clonePeersMap(oldTSPeers)
 					}
 					existing.Online = false
+					existing.Transports = nil
 					newPeers[id] = existing
 					diskChanged = true
 				}
 			} else {
 				if newPeers == nil {
-					newPeers = maps.Clone(oldPeers)
+					newPeers = clonePeersMap(oldTSPeers)
 				}
 				delete(newPeers, id)
 				diskChanged = true
@@ -2846,12 +2990,14 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 	var err error
 	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
 		if diskChanged {
-			h.disk.Peers = newPeers
+			r.tsPeers = newPeers
+			h.rebuildPeersLocked()
 		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
 			if diskChanged {
-				h.disk.Peers = oldPeers
+				r.tsPeers = oldTSPeers
+				h.disk.Peers = oldDiskPeers
 			}
 			h.discoveryWarning = newWarning
 			message := err.Error()
@@ -2867,7 +3013,7 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 		h.lastError = &message
 	}
 	for _, id := range validDrops {
-		r.commitPeerSeqLocked(id, snapSeq, nil, h.disk.Peers)
+		r.commitPeerSeqLocked(id, snapSeq, nil, r.tsPeers)
 		delete(r.staleReachable, id)
 		delete(r.negCache, id)
 		delete(r.offlineBackoff, id)
@@ -2877,7 +3023,7 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 			delete(r.controlOnlinePaired, id)
 		}
 	}
-	statusChanged := diskChanged || !sameOptString(oldWarning, h.discoveryWarning) || !sameOptString(oldLastError, h.lastError)
+	statusChanged := !samePeersMap(oldDiskPeers, h.disk.Peers) || !sameOptString(oldWarning, h.discoveryWarning) || !sameOptString(oldLastError, h.lastError)
 	if statusChanged {
 		h.mu.Unlock()
 	} else {
@@ -2886,17 +3032,13 @@ func (h *Node) applyTargetDropsAndWarning(r *networkRun, dropIDs []string, witho
 	return err
 }
 
-// applyTargetedProbeResult atomically merges a single targeted or background
-// probe result (success or failure) using per-peer monotonic sequence ordering,
-// universal removal validation, unchanged-save skip, and atomic rollback on
-// pre-rename failure. Never drops or ages out unrelated peers.
 func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnline bool, addresses []string, found discoveredPeer, answered bool, snapSeq, seq uint64, isPaired, allowArrivalRetry bool) error {
 	h.mu.Lock()
 	if h.run != r {
 		h.mu.unlockQuiet()
 		return errors.New("Tailscale disconnected")
 	}
-	if h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		h.mu.unlockQuiet()
 		return ErrOffline
 	}
@@ -2905,7 +3047,7 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		return nil
 	}
 	if answered {
-		if peeker, ok := r.backend.(peerPeeker); ok {
+		if peeker, ok := r.tsBackendLocked().(peerPeeker); ok {
 			if present, _, seeded := peeker.peekPeer(peerID); seeded && !present {
 				h.mu.unlockQuiet()
 				return nil
@@ -2913,7 +3055,10 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		}
 	}
 
-	oldPeer, hadOld := h.disk.Peers[peerID]
+	oldTSPeers := clonePeersMap(r.tsPeers)
+	oldPeer, hadOld := r.tsPeers[peerID]
+	oldDiskPeers := clonePeersMap(h.disk.Peers)
+	oldOutgoing := maps.Clone(h.disk.Outgoing)
 	oldLastError := h.lastError
 	now := time.Now()
 	retryDelays := h.getRetryDelays()
@@ -2922,9 +3067,9 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 	var prospective Peer
 	deleteEntry := false
 	if answered {
-		if hadOld || len(h.disk.Peers) < 1024 {
+		if hadOld || len(r.tsPeers) < 1024 {
 			prospective = found.Peer
-			if !hadOld || oldPeer != prospective {
+			if !hadOld || !samePeer(oldPeer, prospective) {
 				diskChanged = true
 			}
 		}
@@ -2932,6 +3077,7 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		if h.remembersPeerLocked(oldPeer) {
 			prospective = oldPeer
 			prospective.Online = false
+			prospective.Transports = nil
 			diskChanged = true
 		} else {
 			deleteEntry = true
@@ -2939,27 +3085,33 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		}
 	}
 
+	learnedPeerID := false
+	if answered {
+		learnedPeerID = h.learnTailscalePeerIDLocked(r, found)
+		if learnedPeerID {
+			diskChanged = true
+		}
+	}
+
 	var err error
 	if diskChanged || (h.store != nil && !h.store.hasDurableDigest) {
 		if diskChanged {
-			if h.disk.Peers == nil {
-				h.disk.Peers = make(map[string]Peer)
+			if r.tsPeers == nil {
+				r.tsPeers = make(map[string]Peer)
 			}
 			if deleteEntry {
-				delete(h.disk.Peers, peerID)
-			} else {
-				h.disk.Peers[peerID] = prospective
+				delete(r.tsPeers, peerID)
+			} else if answered || hadOld {
+				r.tsPeers[peerID] = prospective
 			}
+			h.rebuildPeersLocked()
 		}
 		_, err = h.store.saveIfChanged(h.disk)
 		if err != nil && !stateSaveCommitted(err) {
-			// Roll back h.disk.Peers and leave ALL discovery metadata untouched.
 			if diskChanged {
-				if hadOld {
-					h.disk.Peers[peerID] = oldPeer
-				} else {
-					delete(h.disk.Peers, peerID)
-				}
+				r.tsPeers = oldTSPeers
+				h.disk.Peers = oldDiskPeers
+				h.disk.Outgoing = oldOutgoing
 			}
 			message := err.Error()
 			h.lastError = &message
@@ -2973,7 +3125,7 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		h.lastError = &message
 	}
 
-	r.commitPeerSeqLocked(peerID, seq, nil, h.disk.Peers)
+	r.commitPeerSeqLocked(peerID, seq, nil, r.tsPeers)
 	needLoopWake := false
 
 	if answered {
@@ -2986,8 +3138,11 @@ func (h *Node) applyTargetedProbeResult(r *networkRun, peerID string, tailnetOnl
 		} else {
 			delete(r.staleReachable, peerID)
 		}
-		if cur, ok := h.disk.Peers[peerID]; ok && cur.Online && cur.InstanceID == found.InstanceID {
+		if cur, ok := r.tsPeers[peerID]; ok && cur.Online && cur.InstanceID == found.InstanceID {
 			r.recordShareLocked(found)
+		}
+		if learnedPeerID {
+			h.notifyPeerWaiterLocked(r, found.InstanceID)
 		}
 	} else {
 		// Immediate departure eviction from staleReachable.
@@ -3354,9 +3509,10 @@ func (h *Node) runOfflineFallbackWave(waveCtx context.Context, r *networkRun, fu
 	}
 
 	h.mu.Lock()
-	online := h.run == r && h.state == "online"
+	online := h.tsOnlineLocked(r, 0)
+	backend := r.tsBackendLocked()
 	h.mu.unlockQuiet()
-	if !online {
+	if !online || backend == nil {
 		return cursor, nil, nil, false, 0
 	}
 	if waveCtx.Err() != nil {
@@ -3364,7 +3520,7 @@ func (h *Node) runOfflineFallbackWave(waveCtx context.Context, r *networkRun, fu
 	}
 
 	snapSeq := r.nextProbeSeq()
-	peers, err := r.backend.peers(waveCtx)
+	peers, err := backend.peers(waveCtx)
 	if err != nil {
 		if waveCtx.Err() != nil {
 			return cursor, nil, allTargets(), full, 0
@@ -3379,16 +3535,18 @@ func (h *Node) runOfflineFallbackWave(waveCtx context.Context, r *networkRun, fu
 	}
 
 	h.mu.Lock()
-	if h.run != r || h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		h.mu.unlockQuiet()
 		return cursor, nil, nil, false, 0
 	}
 	pins := make(map[string][]byte, len(h.disk.Outgoing))
 	for _, grant := range h.disk.Outgoing {
-		pins[grant.PeerID] = grant.SPKI
+		if grant.PeerID != "" {
+			pins[grant.PeerID] = grant.SPKI
+		}
 	}
-	listedOnline := make(map[string]bool, len(h.disk.Peers))
-	for id, p := range h.disk.Peers {
+	listedOnline := make(map[string]bool, len(r.tsPeers))
+	for id, p := range r.tsPeers {
 		if p.Online {
 			listedOnline[id] = true
 		}
@@ -3566,7 +3724,32 @@ feed:
 
 type discoveredPeer struct {
 	Peer
+	spki     []byte
 	shareAPI bool
+}
+
+// learnTailscalePeerIDLocked updates grant.PeerID for a paired server whenever
+// Tailscale discovery verifies its exact pinned SPKI (both initial LAN-only ->
+// Tailscale learning when PeerID == "" and re-enrollment after TailscaleSignOut
+// / SetControlServer when the peer obtains a new Tailscale node ID). Never bumps
+// grantGen or closes live LAN sessions, and prunes any stale r.tsPeers entry
+// for the old PeerID so rebuildPeersLocked never sees duplicate entries.
+func (h *Node) learnTailscalePeerIDLocked(r *networkRun, found discoveredPeer) bool {
+	if found.PeerID == "" || found.InstanceID == "" || len(found.spki) == 0 {
+		return false
+	}
+	grant, ok := h.disk.Outgoing[found.InstanceID]
+	if !ok || grant.PeerID == found.PeerID || !bytes.Equal(grant.SPKI, found.spki) {
+		return false
+	}
+	oldPeerID := grant.PeerID
+	grant.PeerID = found.PeerID
+	h.disk.Outgoing[found.InstanceID] = grant
+	if r != nil && oldPeerID != "" {
+		delete(r.tsPeers, oldPeerID)
+		delete(r.sharePeers, oldPeerID)
+	}
+	return true
 }
 
 func (r *networkRun) recordShareLocked(peer discoveredPeer) {
@@ -3582,9 +3765,19 @@ func (r *networkRun) recordShareLocked(peer discoveredPeer) {
 
 // probe asks one peer, within 2 s, whether it is a Noli application and which.
 func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin []byte) (discoveredPeer, bool) {
+	h.mu.Lock()
+	ts := r.ts
+	if !h.tsOnlineLocked(r, 0) {
+		ts = nil
+	}
+	h.mu.unlockQuiet()
+	return h.probeWithTS(ctx, r, ts, peer, pin)
+}
+
+func (h *Node) probeWithTS(ctx context.Context, r *networkRun, ts *tsSlot, peer networkPeer, pin []byte) (discoveredPeer, bool) {
 	probeCtx, stop := context.WithTimeout(ctx, h.getProbeTimeout())
 	defer stop()
-	conn, err := h.dialAddresses(probeCtx, r, peer.Addresses, pin)
+	conn, err := h.dialAddressesWithTS(probeCtx, r, ts, peer.Addresses, pin)
 	if err != nil {
 		return discoveredPeer{}, false
 	}
@@ -3601,27 +3794,39 @@ func (h *Node) probe(ctx context.Context, r *networkRun, peer networkPeer, pin [
 	// this TLS session, and saved peers are never silently repinned.
 	response, _, err := request(conn, "GET", "/v1/discovery", nil)
 	var info discoveryInfo
-	if err == nil && response.StatusCode == 200 && readJSON(bufio.NewReader(io.LimitReader(response.Body, maxWireLine+1)), &info) == nil && info.Version == 1 && info.InstanceID == fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) && info.InstanceID != r.id {
+	peerSPKI := conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo
+	if err == nil && response.StatusCode == 200 && readJSON(bufio.NewReader(io.LimitReader(response.Body, maxWireLine+1)), &info) == nil && info.Version == 1 && info.InstanceID == fingerprint(peerSPKI) && info.InstanceID != r.id {
 		return discoveredPeer{
 			Peer:     Peer{PeerID: peer.ID, InstanceID: info.InstanceID, Name: cleanName(info.Name), Online: true},
+			spki:     bytes.Clone(peerSPKI),
 			shareAPI: response.Header.Get("Noli-Share") == "1",
 		}, true
 	}
 	return discoveredPeer{}, false
 }
 
-// probeMissingPaired probes only the servers this node controls that are not
-// listed online, and lists each one that answers. Control-offline missing
-// paired servers are routed through the coordinated fallback runner so
-// follow-ups never circumvent the 10-minute sleeping backoff or 32-worker cap.
 func (h *Node) probeMissingPaired(r *networkRun) {
 	h.mu.Lock()
-	online := h.run == r && h.state == "online"
+	ts := r.ts
+	h.mu.unlockQuiet()
+	h.probeMissingPairedWithTS(r, ts)
+}
+
+func (h *Node) probeMissingPairedWithTS(r *networkRun, ts *tsSlot) {
+	h.mu.Lock()
+	online := ts != nil && h.tsOnlineLocked(r, ts.gen)
+	var backend networkBackend
+	if online {
+		backend = ts.backend
+	}
 	missing := make(map[string][]byte)
 	staleSnap := make(map[string]bool, len(r.staleReachable))
 	backoffSnap := make(map[string]time.Time, len(r.offlineBackoff))
 	for _, grant := range h.disk.Outgoing {
-		if peer, ok := h.disk.Peers[grant.PeerID]; !ok || !peer.Online {
+		if grant.PeerID == "" {
+			continue
+		}
+		if peer, ok := r.tsPeers[grant.PeerID]; !ok || !peer.Online {
 			missing[grant.PeerID] = grant.SPKI
 		}
 	}
@@ -3632,13 +3837,13 @@ func (h *Node) probeMissingPaired(r *networkRun) {
 		backoffSnap[id] = until
 	}
 	h.mu.unlockQuiet()
-	if !online || len(missing) == 0 {
+	if !online || backend == nil || len(missing) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.ctx, defaultDiscoveryDeadline)
+	ctx, cancel := context.WithTimeout(ts.ctx, defaultDiscoveryDeadline)
 	defer cancel()
 	snapSeq := r.nextProbeSeq()
-	peers, err := r.backend.peers(ctx)
+	peers, err := backend.peers(ctx)
 	if err != nil {
 		return
 	}
@@ -3677,12 +3882,9 @@ func (h *Node) probeMissingPaired(r *networkRun) {
 	}
 }
 
-// listPairedOnline lists a paired server that answered its probe as online at
-// once, without waiting for the rest of the pass: dialling it needs nothing
-// else, and status waiters see it now. The pass saves it with everything else.
 func (h *Node) listPairedOnline(r *networkRun, found discoveredPeer, snapSeq, seq uint64) {
 	h.mu.Lock()
-	if h.run != r || h.state != "online" {
+	if !h.tsOnlineLocked(r, 0) {
 		h.mu.unlockQuiet()
 		return
 	}
@@ -3690,25 +3892,27 @@ func (h *Node) listPairedOnline(r *networkRun, found discoveredPeer, snapSeq, se
 		h.mu.unlockQuiet()
 		return
 	}
-	if peeker, ok := r.backend.(peerPeeker); ok {
+	if peeker, ok := r.tsBackendLocked().(peerPeeker); ok {
 		if present, _, seeded := peeker.peekPeer(found.PeerID); seeded && !present {
 			h.mu.unlockQuiet()
 			return
 		}
 	}
-	r.commitPeerSeqLocked(found.PeerID, seq, nil, h.disk.Peers)
+	r.commitPeerSeqLocked(found.PeerID, seq, nil, r.tsPeers)
 	r.recordShareLocked(found)
 	delete(r.controlOnlinePaired, found.PeerID)
 	delete(r.targetRetries, found.PeerID)
 	peer := found.Peer
-	if known, ok := h.disk.Peers[peer.PeerID]; ok && known == peer {
+	if known, ok := r.tsPeers[peer.PeerID]; ok && samePeer(known, peer) {
 		h.mu.unlockQuiet()
 		return
 	}
-	if h.disk.Peers == nil {
-		h.disk.Peers = map[string]Peer{}
+	if r.tsPeers == nil {
+		r.tsPeers = map[string]Peer{}
 	}
-	h.disk.Peers[peer.PeerID] = peer
+	r.tsPeers[peer.PeerID] = peer
+	h.learnTailscalePeerIDLocked(r, found)
+	h.rebuildPeersLocked()
 	h.mu.Unlock()
 }
 

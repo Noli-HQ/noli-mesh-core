@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"reflect"
@@ -86,8 +87,14 @@ func applyStatusDelta(prev mesh.Status, c statusChanges) mesh.Status {
 	if c.StateReset != nil {
 		out.StateReset = *c.StateReset
 	}
+	if c.Tailscale != nil {
+		out.Tailscale = *cloneTailscaleStatus(*c.Tailscale)
+	}
+	if c.LAN != nil {
+		out.LAN = *cloneLANStatus(*c.LAN)
+	}
 	if c.Peers != nil {
-		out.Peers = applyKeyedPatch(out.Peers, c.Peers, func(x mesh.Peer) string { return x.PeerID })
+		out.Peers = applyKeyedPatch(out.Peers, c.Peers, func(x mesh.Peer) string { return x.InstanceID })
 	}
 	if c.Servers != nil {
 		out.Servers = applyKeyedPatch(out.Servers, c.Servers, func(x mesh.PairedServer) string { return x.InstanceID })
@@ -447,25 +454,25 @@ func TestStatusStreamOverflowDeltaFallbackAndSnapshotClose(t *testing.T) {
 			for i := range n {
 				peers[i] = mesh.Peer{
 					PeerID:     prefix + strings.Repeat("x", 80) + string(rune('a'+(i/26)%26)) + string(rune('a'+i%26)) + string(rune('0'+(i/676)%10)),
-					InstanceID: strings.Repeat("a", 64),
+					InstanceID: fmt.Sprintf("%s%063x", prefix[:1], i),
 					Name:       strings.Repeat("n", 75),
 					Online:     true,
 				}
 			}
-			sort.Slice(peers, func(i, j int) bool { return peers[i].PeerID < peers[j].PeerID })
+			sort.Slice(peers, func(i, j int) bool { return peers[i].InstanceID < peers[j].InstanceID })
 			return peers
 		}
 		initial := mesh.Status{
 			State:       "online",
 			InstanceID:  strings.Repeat("a", 64),
 			Name:        "Desk",
-			Peers:       makePeers("old-", 2800),
+			Peers:       makePeers("old-", 3000),
 			Servers:     []mesh.PairedServer{},
 			Controllers: []mesh.Controller{},
 			Pairings:    []mesh.Pairing{},
 		}
 		next := initial
-		next.Peers = makePeers("new-", 2800)
+		next.Peers = makePeers("new-", 3000)
 
 		// Verify preconditions: delta > maxControlLine, snapshot < maxControlLine.
 		changes, _ := diffStatus(initial, next)
@@ -498,7 +505,7 @@ func TestStatusStreamOverflowDeltaFallbackAndSnapshotClose(t *testing.T) {
 		if !ok || errMsg != "" || frame.Type != "snapshot" || frame.Seq != 2 || frame.Status == nil {
 			t.Fatalf("delta overflow did not fall back cleanly to snapshot: ok=%v err=%q type=%q seq=%d", ok, errMsg, frame.Type, frame.Seq)
 		}
-		if len(frame.Status.Peers) != 2800 || !strings.HasPrefix(frame.Status.Peers[0].PeerID, "new-") {
+		if len(frame.Status.Peers) != 3000 || !strings.HasPrefix(frame.Status.Peers[0].PeerID, "new-") {
 			t.Fatalf("fallback snapshot had wrong peers")
 		}
 	})

@@ -31,35 +31,43 @@ const (
 var errMuxUnsupported = errors.New("peer does not support noli-mux/1")
 
 type muxUnsupportedEntry struct {
-	until  time.Time
-	peerID string
-	spki   []byte
+	until    time.Time
+	grantGen uint64
+	spki     []byte
 }
 
 type muxDialFlight struct {
-	id          string
-	peerID      string
-	spki        []byte
-	globalEpoch uint64
-	peerEpoch   uint64
+	id        string
+	peerID    string
+	spki      []byte
+	grantGen  uint64
+	tsEpoch   uint64
+	lanEpoch  uint64
+	peerEpoch uint64
 
 	cancel context.CancelFunc
 	done   chan struct{}
 
 	// Guarded by r.muxMu.
 	waiters    int
+	canUseTS   bool
+	canUseLAN  bool
 	doneFlag   bool
 	sess       *muxSession
 	legacyConn *tls.Conn
+	legacyTr   TransportKind
+	legacyGen  uint64
 	err        error
 }
 
-func (f *muxDialFlight) claimLegacyConn(r *networkRun) *tls.Conn {
+func (f *muxDialFlight) claimLegacyConn(r *networkRun) (*tls.Conn, TransportKind, uint64) {
 	r.muxMu.Lock()
 	c := f.legacyConn
+	tr := f.legacyTr
+	gen := f.legacyGen
 	f.legacyConn = nil
 	r.muxMu.Unlock()
-	return c
+	return c, tr, gen
 }
 
 func (f *muxDialFlight) release(h *Node, r *networkRun) {
@@ -340,12 +348,90 @@ func (r *networkRun) closeOutboundMux(id string) {
 	}
 }
 
+// closeMuxByTransport synchronously bumps ONLY the specified transport's mux
+// epoch and closes inbound/outbound/draining mux sessions belonging to that
+// transport, leaving the other transport's live sessions untouched.
+func (r *networkRun) closeMuxByTransport(transport TransportKind, permanent bool) {
+	if r == nil {
+		return
+	}
+	var toClose []*muxSession
+	var cancels []context.CancelFunc
+	r.muxMu.Lock()
+	if transport == TransportLAN {
+		r.lanMuxEpoch++
+	} else {
+		r.tsMuxEpoch++
+	}
+	if permanent {
+		r.muxClosed = true
+	}
+	for id, set := range r.inboundMux {
+		for s := range set {
+			if s.transport == transport {
+				delete(set, s)
+				if r.inboundMuxTotal > 0 {
+					r.inboundMuxTotal--
+				}
+				toClose = append(toClose, s)
+			}
+		}
+		if len(set) == 0 {
+			delete(r.inboundMux, id)
+		}
+	}
+	for id, s := range r.outboundMux {
+		if s != nil && s.transport == transport {
+			delete(r.outboundMux, id)
+			if r.outboundMuxTotal > 0 {
+				r.outboundMuxTotal--
+			}
+			toClose = append(toClose, s)
+		}
+	}
+	for id, set := range r.outboundMuxDraining {
+		for s := range set {
+			if s.transport == transport {
+				delete(set, s)
+				if r.outboundMuxTotal > 0 {
+					r.outboundMuxTotal--
+				}
+				toClose = append(toClose, s)
+			}
+		}
+		if len(set) == 0 {
+			delete(r.outboundMuxDraining, id)
+		}
+	}
+	for id, f := range r.outboundMuxDialing {
+		if f == nil {
+			delete(r.outboundMuxDialing, id)
+			continue
+		}
+		if transport == TransportLAN {
+			f.canUseLAN = false
+		} else if transport == TransportTailscale {
+			f.canUseTS = false
+		}
+		if permanent || (transport == TransportLAN && !f.canUseTS) || (transport == TransportTailscale && !f.canUseLAN) {
+			if f.cancel != nil {
+				cancels = append(cancels, f.cancel)
+			}
+			delete(r.outboundMuxDialing, id)
+		}
+	}
+	r.muxMu.Unlock()
+
+	for _, cancel := range cancels {
+		cancel()
+	}
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+}
+
 // closeAllMux synchronously closes every inbound, active outbound, and draining
-// outbound mux session and cancels all in-flight mux dials. When permanent is
-// true (disconnect, logout, close, suspend, stopRun, run replacement), muxClosed
-// is set permanently; when false (transient online -> starting flap), muxEpoch
-// is bumped so in-flight dials cannot publish while future dials succeed once
-// back online. Safe to call while holding Node.mu.
+// outbound mux session and cancels all in-flight mux dials.
 func (r *networkRun) closeAllMux(permanent bool) {
 	if r == nil {
 		return
@@ -353,7 +439,8 @@ func (r *networkRun) closeAllMux(permanent bool) {
 	var toClose []*muxSession
 	var cancels []context.CancelFunc
 	r.muxMu.Lock()
-	r.muxEpoch++
+	r.tsMuxEpoch++
+	r.lanMuxEpoch++
 	if permanent {
 		r.muxClosed = true
 	}
@@ -431,6 +518,7 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 	// Clear inherited http.Server ReadTimeout/WriteTimeout (15s) immediately.
 	_ = conn.SetDeadline(time.Time{})
 
+	info := extractConnTransport(conn)
 	state := conn.ConnectionState()
 	if len(state.PeerCertificates) != 1 || state.PeerCertificates[0] == nil {
 		return
@@ -440,20 +528,24 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 
 	var sess *muxSession
 	cfg := h.muxSessionConfig(false, func(st *muxStream) (bool, bool) {
-		return h.onAcceptMuxStream(r, sess, id, spki, st)
+		return h.onAcceptMuxStream(r, sess, info, id, spki, st)
 	}, nil)
 
 	var evicted *muxSession
 	h.mu.Lock()
 	grant, granted := h.disk.Incoming[id]
 	granted = granted && bytes.Equal(grant.SPKI, spki)
-	online := h.run == r && h.disk.Enabled && h.state == "online"
+	if info.transport == TransportUnknown {
+		granted = false
+	}
+	online := h.transportOnlineLocked(r, info.transport, info.gen)
 	if !granted {
-		// Leave conn in h.connections during refusal drain so ungranted tailnet
-		// peers remain bounded by ConnState's 512 cap; StateClosed cleans it up.
 		h.mu.unlockQuiet()
 		refuseMuxConn(conn, muxGoAwayDenied)
 		return
+	}
+	if info.transport == TransportLAN && info.promote != nil {
+		info.promote()
 	}
 	if !online {
 		h.mu.unlockQuiet()
@@ -474,7 +566,6 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 		refuseMuxConn(conn, muxGoAwayBusy)
 		return
 	}
-	// Admitted: atomically hand off from h.connections to r.inboundMux[id].
 	delete(h.connections, conn)
 	if r.inboundMux == nil {
 		r.inboundMux = make(map[string]map[*muxSession]struct{})
@@ -492,6 +583,8 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 		}
 	}
 	sess = allocMuxSession(conn, false, cfg)
+	sess.transport = info.transport
+	sess.slotGen = info.gen
 	r.inboundMux[id][sess] = struct{}{}
 	r.inboundMuxTotal++
 	r.muxMu.Unlock()
@@ -510,9 +603,7 @@ func (h *Node) serveMux(r *networkRun, conn *tls.Conn) {
 	sess.Wait()
 }
 
-// onAcceptMuxStream reserves node-wide & per-peer stream permits under r.muxMu
-// (strictly outside sess.mu) BEFORE spawning acceptMuxStream.
-func (h *Node) onAcceptMuxStream(r *networkRun, sess *muxSession, id string, spki []byte, st *muxStream) (bool, bool) {
+func (h *Node) onAcceptMuxStream(r *networkRun, sess *muxSession, info connTransportInfo, id string, spki []byte, st *muxStream) (bool, bool) {
 	r.muxMu.Lock()
 	if r.muxClosed || r.inboundMuxStreamsTotal >= maxInboundMuxStreamsTotal || r.inboundMuxStreamsPerPeer[id] >= maxInboundMuxStreamsPerPeer {
 		r.muxMu.Unlock()
@@ -525,9 +616,6 @@ func (h *Node) onAcceptMuxStream(r *networkRun, sess *muxSession, id string, spk
 	r.inboundMuxStreamsPerPeer[id]++
 	r.muxMu.Unlock()
 
-	// 2-party permit join: permit is released exactly once ONLY AFTER BOTH
-	// acceptMuxStream (DialIngress + ingress.Close()) AND stream flush/finalization
-	// have completed. Never acquires h.mu.
 	var (
 		permitMu    sync.Mutex
 		acceptDone  bool
@@ -558,11 +646,11 @@ func (h *Node) onAcceptMuxStream(r *networkRun, sess *muxSession, id string, spk
 	}
 
 	st.setOnFlushDone(markFlushDone)
-	go h.acceptMuxStream(r, sess, id, spki, st, markAcceptDone)
+	go h.acceptMuxStream(r, sess, info, id, spki, st, markAcceptDone)
 	return false, true
 }
 
-func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki []byte, st *muxStream, markAcceptDone func()) {
+func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, info connTransportInfo, id string, spki []byte, st *muxStream, markAcceptDone func()) {
 	defer markAcceptDone()
 	defer func() {
 		if recover() != nil {
@@ -573,7 +661,7 @@ func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki 
 	h.mu.Lock()
 	grant, granted := h.disk.Incoming[id]
 	granted = granted && bytes.Equal(grant.SPKI, spki)
-	online := h.run == r && h.state == "online"
+	online := h.transportOnlineLocked(r, info.transport, info.gen)
 	host := h.host
 	finDrainTimeout := h.muxFinDrainTimeout
 	acceptDelay := h.muxOnAcceptDelay
@@ -613,16 +701,13 @@ func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki 
 	}
 	defer ingress.Close()
 
-	// Attach reset & abrupt-transport-close callbacks immediately after
-	// DialIngress (before preface write) so a client RST or abrupt transport
-	// drop interrupts a stalled preface or bridge ingress.Write immediately.
 	st.setOnRemoteReset(func() { _ = ingress.Close() })
 	st.setOnTransportClose(func() { _ = ingress.Close() })
 
 	h.mu.Lock()
 	current, exists := h.disk.Incoming[id]
 	stillGranted := exists && bytes.Equal(current.SPKI, spki)
-	stillOnline := h.run == r && h.state == "online"
+	stillOnline := h.transportOnlineLocked(r, info.transport, info.gen)
 	r.muxMu.Lock()
 	stillRegistered := !r.muxClosed && r.hasInboundMuxLocked(id, sess)
 	r.muxMu.Unlock()
@@ -647,7 +732,7 @@ func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki 
 	}
 	h.inbound[id][st] = struct{}{}
 	h.inbound[id][ingress] = struct{}{}
-	h.connections[ingress] = struct{}{}
+	h.connections[ingress] = connMeta{transport: info.transport, gen: info.gen}
 	role, generation := current.Role, current.Generation
 	h.mu.unlockQuiet()
 
@@ -669,7 +754,8 @@ func (h *Node) acceptMuxStream(r *networkRun, sess *muxSession, id string, spki 
 		Role         string `json:"role"`
 		Generation   string `json:"generation"`
 		Forwarded    bool   `json:"forwarded,omitempty"`
-	}{1, id, role, generation, false}
+		Transport    string `json:"transport,omitempty"`
+	}{1, id, role, generation, false, info.transport.String()}
 	if writeJSON(ingress, preface) != nil {
 		st.rejectWithStatus(muxStatusUnavailable)
 		return
@@ -691,13 +777,25 @@ func (h *Node) dialAddressesMux(ctx context.Context, r *networkRun, addresses []
 	if len(addresses) == 0 {
 		return nil, errors.New("this tailnet disables IPv4; Noli Mesh needs it, so enable Tailscale IPv4 addresses in the tailnet policy")
 	}
+	h.mu.Lock()
+	ts := r.ts
+	var backend networkBackend
+	var tsGen uint64
+	if h.tsOnlineLocked(r, 0) && ts != nil {
+		backend = ts.backend
+		tsGen = ts.gen
+	}
+	h.mu.unlockQuiet()
+	if backend == nil {
+		return nil, ErrOffline
+	}
 	for _, address := range addresses {
-		raw, err := r.backend.dial(ctx, address)
+		raw, err := backend.dial(ctx, address)
 		if err != nil {
 			continue
 		}
 		conn := tls.Client(raw, r.clientMuxTLS(pin))
-		if err := h.track(r, conn); err != nil {
+		if err := h.trackTransport(r, conn, TransportTailscale, tsGen); err != nil {
 			return nil, err
 		}
 		stop := context.AfterFunc(ctx, func() { _ = raw.Close() })
@@ -715,18 +813,7 @@ func (h *Node) dialAddressesMux(ctx context.Context, r *networkRun, addresses []
 	return nil, errors.New("Noli peer unavailable or application key changed")
 }
 
-func (h *Node) dialPeerMux(ctx context.Context, r *networkRun, peerID string, pin []byte) (*tls.Conn, error) {
-	peer, found, err := lookupBackendPeer(ctx, r.backend, peerID)
-	if err != nil {
-		return nil, errors.New("Tailscale peer list unavailable")
-	}
-	if !found {
-		return nil, errors.New("paired Tailscale node is unavailable")
-	}
-	return h.dialAddressesMux(ctx, r, peer.Addresses, pin)
-}
-
-func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, globalEpoch, peerEpoch uint64, conn *tls.Conn) (net.Conn, error) {
+func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forwarded bool, grant outgoingGrant, grantGen uint64, transport TransportKind, slotGen, expectedEpoch, peerEpoch uint64, conn *tls.Conn) (net.Conn, error) {
 	var closeTarget net.Conn = conn
 	fail := func() (net.Conn, error) {
 		_ = forceCloseConn(closeTarget)
@@ -762,10 +849,10 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 	}
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[instanceID]
-	valid := exists && bytes.Equal(current.SPKI, grant.SPKI) && current.PeerID == grant.PeerID && h.run == r && h.state == "online"
+	valid := exists && bytes.Equal(current.SPKI, grant.SPKI) && h.grantGenLocked(instanceID) == grantGen && h.transportOnlineLocked(r, transport, slotGen)
 	if valid && path == "/v1/rpc" && !forwarded {
 		r.muxMu.Lock()
-		valid = !r.muxClosed && r.muxEpoch == globalEpoch && r.muxPeerEpoch[instanceID] == peerEpoch
+		valid = !r.muxClosed && r.muxEpochForLocked(transport) == expectedEpoch && r.muxPeerEpoch[instanceID] == peerEpoch
 		r.muxMu.Unlock()
 	}
 	if !valid {
@@ -781,10 +868,7 @@ func (h *Node) finishHTTPConnect(r *networkRun, instanceID, path string, forward
 	return &tunnelConn{Conn: stream, Node: h, raw: conn, id: instanceID}, nil
 }
 
-// acquireOutboundMux returns an existing or newly dialed noli-mux/1 session for
-// instanceID, or returns (nil, legacyConn, false, errMuxUnsupported) when the
-// peer negotiated HTTP/1.1 (with legacyConn non-nil for the first live waiter).
-func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID string, grant outgoingGrant, globalEpoch, peerEpoch uint64, unsupportedTTL time.Duration) (sess *muxSession, legacyConn *tls.Conn, canRedial bool, err error) {
+func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID string, grant outgoingGrant, grantGen, tsEpoch, lanEpoch, peerEpoch uint64, canUseTS, canUseLAN bool, unsupportedTTL time.Duration) (sess *muxSession, legacyConn *tls.Conn, legacyTr TransportKind, legacyGen uint64, canRedial bool, err error) {
 	now := time.Now()
 	maxOutbound := h.maxOutboundMuxLimit()
 	var staleToClose *muxSession
@@ -793,25 +877,27 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 	var isLeader bool
 
 	r.muxMu.Lock()
-	if r.muxClosed || r.muxEpoch != globalEpoch || r.muxPeerEpoch[instanceID] != peerEpoch {
+	if r.muxClosed || r.muxPeerEpoch[instanceID] != peerEpoch {
 		r.muxMu.Unlock()
-		return nil, nil, false, ErrOffline
+		return nil, nil, 0, 0, false, ErrOffline
 	}
 	if u, ok := r.muxUnsupported[instanceID]; ok {
-		if now.Before(u.until) && u.peerID == grant.PeerID && bytes.Equal(u.spki, grant.SPKI) {
+		if now.Before(u.until) && u.grantGen == grantGen && bytes.Equal(u.spki, grant.SPKI) {
 			r.muxMu.Unlock()
-			return nil, nil, false, errMuxUnsupported
+			return nil, nil, 0, 0, false, errMuxUnsupported
 		}
 		delete(r.muxUnsupported, instanceID)
 	}
 	if existing := r.outboundMux[instanceID]; existing != nil {
-		if !existing.IsClosed() && existing.peerID == grant.PeerID && bytes.Equal(existing.spki, grant.SPKI) {
+		expectedEpoch := tsEpoch
+		if existing.transport == TransportLAN {
+			expectedEpoch = lanEpoch
+		}
+		if !existing.IsClosed() && existing.grantGen == grantGen && bytes.Equal(existing.spki, grant.SPKI) && r.muxEpochForLocked(existing.transport) == expectedEpoch {
 			if !existing.IsDraining() {
 				r.muxMu.Unlock()
-				return existing, nil, true, nil
+				return existing, nil, 0, 0, true, nil
 			}
-			// Non-destructive handoff: move live draining session (e.g., concurrent
-			// stream-ID rollover) into outboundMuxDraining so live siblings stay intact.
 			r.moveOutboundToDrainingLocked(instanceID, existing)
 			drainingToMark = existing
 		} else {
@@ -823,17 +909,15 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 		}
 	}
 	if existingFlight := r.outboundMuxDialing[instanceID]; existingFlight != nil &&
-		existingFlight.globalEpoch == globalEpoch && existingFlight.peerEpoch == peerEpoch &&
-		existingFlight.peerID == grant.PeerID && bytes.Equal(existingFlight.spki, grant.SPKI) {
+		existingFlight.tsEpoch == tsEpoch && existingFlight.lanEpoch == lanEpoch &&
+		existingFlight.peerEpoch == peerEpoch && existingFlight.grantGen == grantGen &&
+		bytes.Equal(existingFlight.spki, grant.SPKI) {
 		flight = existingFlight
 		flight.waiters++
 	} else {
-		// Enforce aggregate outbound session bound before launching a new dial.
 		if r.outboundMuxTotal >= maxOutbound {
 			evicted := r.evictIdleOutboundLocked(instanceID)
 			if evicted == nil {
-				// All outbound sessions have live streams: do not drop any
-				// live session; fall back to an isolated HTTP/1.1 dial instead.
 				r.muxMu.Unlock()
 				if drainingToMark != nil {
 					drainingToMark.MarkDraining()
@@ -841,7 +925,7 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 				if staleToClose != nil {
 					_ = staleToClose.Close()
 				}
-				return nil, nil, false, errMuxStreamBusy
+				return nil, nil, 0, 0, false, errMuxStreamBusy
 			}
 			if staleToClose == nil {
 				staleToClose = evicted
@@ -851,14 +935,18 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 		}
 		flightCtx, flightCancel := context.WithTimeout(r.ctx, 10*time.Second)
 		flight = &muxDialFlight{
-			id:          instanceID,
-			peerID:      grant.PeerID,
-			spki:        bytes.Clone(grant.SPKI),
-			globalEpoch: globalEpoch,
-			peerEpoch:   peerEpoch,
-			cancel:      flightCancel,
-			done:        make(chan struct{}),
-			waiters:     1,
+			id:        instanceID,
+			peerID:    grant.PeerID,
+			spki:      bytes.Clone(grant.SPKI),
+			grantGen:  grantGen,
+			tsEpoch:   tsEpoch,
+			lanEpoch:  lanEpoch,
+			peerEpoch: peerEpoch,
+			cancel:    flightCancel,
+			done:      make(chan struct{}),
+			waiters:   1,
+			canUseTS:  canUseTS,
+			canUseLAN: canUseLAN,
 		}
 		if r.outboundMuxDialing == nil {
 			r.outboundMuxDialing = make(map[string]*muxDialFlight)
@@ -881,7 +969,7 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 	select {
 	case <-flight.done:
 	case <-ctx.Done():
-		return nil, nil, false, ctx.Err()
+		return nil, nil, 0, 0, false, ctx.Err()
 	}
 
 	r.muxMu.Lock()
@@ -890,21 +978,21 @@ func (h *Node) acquireOutboundMux(ctx context.Context, r *networkRun, instanceID
 	r.muxMu.Unlock()
 
 	if errors.Is(resErr, errMuxUnsupported) {
-		lc := flight.claimLegacyConn(r)
-		return nil, lc, false, errMuxUnsupported
+		lc, tr, gen := flight.claimLegacyConn(r)
+		return nil, lc, tr, gen, false, errMuxUnsupported
 	}
 	if resErr != nil {
-		return nil, nil, false, resErr
+		return nil, nil, 0, 0, false, resErr
 	}
-	// Singleflight followers may transparently redial once if the shared session
-	// died before their stream opened, just like reused-session callers.
-	return resSess, nil, !isLeader, nil
+	return resSess, nil, 0, 0, !isLeader, nil
 }
 
 func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, flight *muxDialFlight, unsupportedTTL time.Duration) {
 	var (
 		resSess       *muxSession
 		resLegacyConn *tls.Conn
+		resLegacyTr   TransportKind
+		resLegacyGen  uint64
 		resErr        error
 		orphanConn    *tls.Conn
 		evictedSess   *muxSession
@@ -923,6 +1011,8 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 				unownedLegacy = resLegacyConn
 			} else {
 				flight.legacyConn = resLegacyConn
+				flight.legacyTr = resLegacyTr
+				flight.legacyGen = resLegacyGen
 			}
 		}
 		flight.doneFlag = true
@@ -942,29 +1032,31 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 		}
 	}()
 
-	conn, err := h.dialPeerMux(flightCtx, r, flight.peerID, flight.spki)
+	conn, transport, slotGen, err := h.dialCandidateRoutes(flightCtx, r, flight.id, flight.peerID, flight.spki, true)
 	if err != nil {
 		resErr = err
 		return
 	}
+	expectedEpoch := flight.tsEpoch
+	if transport == TransportLAN {
+		expectedEpoch = flight.lanEpoch
+	}
 
 	proto := conn.ConnectionState().NegotiatedProtocol
 	if proto != muxALPN {
-		// Older HTTP/1.1-only server: atomically revalidate run, grant, epochs,
-		// and flight identity before publishing negative cache.
 		h.mu.Lock()
 		current, exists := h.disk.Outgoing[flight.id]
-		valid := exists && bytes.Equal(current.SPKI, flight.spki) && current.PeerID == flight.peerID && h.run == r && h.state == "online"
+		valid := exists && bytes.Equal(current.SPKI, flight.spki) && h.grantGenLocked(flight.id) == flight.grantGen && h.transportOnlineLocked(r, transport, slotGen)
 		r.muxMu.Lock()
-		valid = valid && !r.muxClosed && r.muxEpoch == flight.globalEpoch && r.muxPeerEpoch[flight.id] == flight.peerEpoch && r.outboundMuxDialing[flight.id] == flight
+		valid = valid && !r.muxClosed && r.muxEpochForLocked(transport) == expectedEpoch && r.muxPeerEpoch[flight.id] == flight.peerEpoch && r.outboundMuxDialing[flight.id] == flight
 		if valid {
 			if r.muxUnsupported == nil {
 				r.muxUnsupported = make(map[string]muxUnsupportedEntry)
 			}
 			r.muxUnsupported[flight.id] = muxUnsupportedEntry{
-				until:  time.Now().Add(unsupportedTTL),
-				peerID: flight.peerID,
-				spki:   bytes.Clone(flight.spki),
+				until:    time.Now().Add(unsupportedTTL),
+				grantGen: flight.grantGen,
+				spki:     bytes.Clone(flight.spki),
 			}
 		}
 		r.muxMu.Unlock()
@@ -976,11 +1068,12 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 			return
 		}
 		resLegacyConn = conn
+		resLegacyTr = transport
+		resLegacyGen = slotGen
 		resErr = errMuxUnsupported
 		return
 	}
 
-	// Negotiated noli-mux/1: clear inherited dial deadline before promotion.
 	_ = conn.SetDeadline(time.Time{})
 
 	cfg := h.muxSessionConfig(true, nil, func(closedSess *muxSession) {
@@ -989,10 +1082,10 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 
 	h.mu.Lock()
 	current, exists := h.disk.Outgoing[flight.id]
-	valid := exists && bytes.Equal(current.SPKI, flight.spki) && current.PeerID == flight.peerID && h.run == r && h.state == "online"
+	valid := exists && bytes.Equal(current.SPKI, flight.spki) && h.grantGenLocked(flight.id) == flight.grantGen && h.transportOnlineLocked(r, transport, slotGen)
 	maxOutbound := h.maxOutboundMuxLimitLocked()
 	r.muxMu.Lock()
-	valid = valid && !r.muxClosed && r.muxEpoch == flight.globalEpoch && r.muxPeerEpoch[flight.id] == flight.peerEpoch && r.outboundMuxDialing[flight.id] == flight
+	valid = valid && !r.muxClosed && r.muxEpochForLocked(transport) == expectedEpoch && r.muxPeerEpoch[flight.id] == flight.peerEpoch && r.outboundMuxDialing[flight.id] == flight
 	if !valid {
 		r.muxMu.Unlock()
 		h.mu.unlockQuiet()
@@ -1010,7 +1103,6 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 			return
 		}
 	}
-	// Atomically move conn out of h.connections into r.outboundMux[flight.id].
 	delete(h.connections, conn)
 	if r.outboundMux == nil {
 		r.outboundMux = make(map[string]*muxSession)
@@ -1021,7 +1113,9 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 		prevDraining = prev
 	}
 	sess := allocMuxSession(conn, true, cfg)
-	sess.peerID = flight.peerID
+	sess.transport = transport
+	sess.slotGen = slotGen
+	sess.grantGen = flight.grantGen
 	sess.spki = bytes.Clone(flight.spki)
 	r.outboundMux[flight.id] = sess
 	r.outboundMuxTotal++
@@ -1038,16 +1132,20 @@ func (h *Node) runOutboundMuxFlight(flightCtx context.Context, r *networkRun, fl
 func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 	h.mu.Lock()
 	r := h.run
-	online := r != nil && h.state == "online"
+	canUseTS := h.tsOnlineLocked(r, 0)
+	canUseLAN := h.lanOnlineLocked(r, 0)
+	online := canUseTS || canUseLAN
 	grant, exists := h.disk.Outgoing[instanceID]
+	grantGen := h.grantGenLocked(instanceID)
 	forceLegacy := h.muxForceLegacyDial
-	var globalEpoch, peerEpoch uint64
+	var tsEpoch, lanEpoch, peerEpoch uint64
 	if online && exists {
 		r.muxMu.Lock()
 		if r.muxClosed {
 			online = false
 		} else {
-			globalEpoch = r.muxEpoch
+			tsEpoch = r.tsMuxEpoch
+			lanEpoch = r.lanMuxEpoch
 			peerEpoch = r.muxPeerEpoch[instanceID]
 		}
 		r.muxMu.Unlock()
@@ -1070,18 +1168,22 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 
 	redialed := false
 	for {
-		sess, legacyConn, canRedial, err := h.acquireOutboundMux(ctx, r, instanceID, grant, globalEpoch, peerEpoch, unsupportedTTL)
+		sess, legacyConn, legacyTr, legacyGen, canRedial, err := h.acquireOutboundMux(ctx, r, instanceID, grant, grantGen, tsEpoch, lanEpoch, peerEpoch, canUseTS, canUseLAN, unsupportedTTL)
 		if errors.Is(err, errMuxUnsupported) {
 			if legacyConn != nil {
 				if deadline, ok := ctx.Deadline(); ok {
 					_ = legacyConn.SetDeadline(deadline)
 				}
-				return h.finishHTTPConnect(r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch, legacyConn)
+				expectedEpoch := tsEpoch
+				if legacyTr == TransportLAN {
+					expectedEpoch = lanEpoch
+				}
+				return h.finishHTTPConnect(r, instanceID, "/v1/rpc", false, grant, grantGen, legacyTr, legacyGen, expectedEpoch, peerEpoch, legacyConn)
 			}
-			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 		}
 		if errors.Is(err, errMuxStreamBusy) {
-			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 		}
 		if err != nil {
 			if errors.Is(err, ErrOffline) || errors.Is(err, ErrNotPaired) || errors.Is(err, ErrDenied) {
@@ -1090,7 +1192,6 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
 
-		// Determine liveness window for reused sessions (and followers sharing an existing session).
 		var checkWindow time.Duration
 		if canRedial {
 			rem := time.Until(deadlineOr(ctx, time.Now().Add(10*time.Second)))
@@ -1102,12 +1203,15 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 
 		stream, openErr := sess.OpenStream(ctx, checkWindow, staleAge)
 		if openErr == nil {
-			// Final atomic publication revalidation under Node.mu -> r.muxMu.
+			expectedEpoch := tsEpoch
+			if sess.transport == TransportLAN {
+				expectedEpoch = lanEpoch
+			}
 			h.mu.Lock()
 			current, stillExists := h.disk.Outgoing[instanceID]
-			valid := stillExists && bytes.Equal(current.SPKI, grant.SPKI) && current.PeerID == grant.PeerID && h.run == r && h.state == "online"
+			valid := stillExists && bytes.Equal(current.SPKI, grant.SPKI) && h.grantGenLocked(instanceID) == grantGen && h.transportOnlineLocked(r, sess.transport, sess.slotGen)
 			r.muxMu.Lock()
-			valid = valid && !r.muxClosed && r.muxEpoch == globalEpoch && r.muxPeerEpoch[instanceID] == peerEpoch && !sess.IsClosed()
+			valid = valid && !r.muxClosed && r.muxEpochForLocked(sess.transport) == expectedEpoch && r.muxPeerEpoch[instanceID] == peerEpoch && !sess.IsClosed()
 			r.muxMu.Unlock()
 			if !valid {
 				h.mu.unlockQuiet()
@@ -1122,35 +1226,22 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			return &tunnelConn{Conn: stream, Node: h, raw: stream, id: instanceID}, nil
 		}
 
-		// Never retry or fall back on authenticated denial.
 		if errors.Is(openErr, ErrDenied) {
 			r.removeOutboundMux(instanceID, sess)
 			_ = sess.Close()
 			return nil, ErrDenied
 		}
-
-		// Server stream cap or local stream cap: keep healthy session intact and
-		// fall back once to isolated HTTP/1.1 CONNECT /v1/rpc.
 		if errors.Is(openErr, errMuxStreamBusy) {
-			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 		}
-
-		// Server inbound mux session cap (GoAway(Busy)): remove/close the refused
-		// mux session and fall back once to isolated HTTP/1.1 CONNECT /v1/rpc.
 		if errors.Is(openErr, errMuxSessionBusy) {
 			r.removeOutboundMux(instanceID, sess)
 			_ = sess.Close()
-			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+			return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 		}
-
-		// Explicit server ingress/host unavailable or stream-level RST(0) on a live
-		// healthy session: fail ONLY this stream without destroying live siblings.
 		if errors.Is(openErr, errMuxStreamUnavail) || errors.Is(openErr, errMuxStreamReset) {
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
-
-		// Local idle-capacity eviction raced with OpenStream: retry mux once, and
-		// if evicted again under local capacity pressure, fall back to HTTP/1.1.
 		if errors.Is(openErr, errMuxEvicted) {
 			r.removeOutboundMux(instanceID, sess)
 			_ = sess.Close()
@@ -1159,13 +1250,10 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 				continue
 			}
 			if ctx.Err() == nil {
-				return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, globalEpoch, peerEpoch)
+				return h.dialTunnelHTTPContext(ctx, r, instanceID, "/v1/rpc", false, grant, grantGen, tsEpoch, lanEpoch, peerEpoch)
 			}
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
-
-		// Stream ID rollover or already-draining session: non-destructively ensure
-		// old session is in outboundMuxDraining and redial once without closing siblings.
 		if errors.Is(openErr, errMuxStreamRollover) || errors.Is(openErr, errMuxDraining) {
 			r.muxMu.Lock()
 			if r.outboundMux[instanceID] == sess {
@@ -1179,10 +1267,6 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			}
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
-
-		// Unanswered liveness ping on a reused session: close immediately ONLY if
-		// empty; if live/opening/flushing siblings exist, move to draining so
-		// siblings survive brief network roams, then transparently redial once!
 		if errors.Is(openErr, errMuxLivenessTimeout) {
 			closeNow := false
 			r.muxMu.Lock()
@@ -1209,10 +1293,6 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			}
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
-
-		// Definite transport death (EOF, write error, GoAway Normal/Unavailable):
-		// evict/close that session pointer and transparently redial ONCE if reused
-		// or if a singleflight follower received a session that died before open.
 		if errors.Is(openErr, errMuxTransportClosed) {
 			r.removeOutboundMux(instanceID, sess)
 			_ = sess.Close()
@@ -1222,9 +1302,6 @@ func (h *Node) dialControlMux(instanceID string) (net.Conn, error) {
 			}
 			return nil, errors.New("peer did not open the RPC connection or is offline")
 		}
-
-		// Caller context timeout/cancellation on an otherwise healthy session:
-		// OpenStream already reset ONLY that stream; keep the shared session alive.
 		return nil, errors.New("peer did not open the RPC connection or is offline")
 	}
 }

@@ -6,11 +6,10 @@ import (
 	"sync"
 )
 
-// lifecycleLock serializes Enable, Disconnect, Logout, Close, Suspend and
-// Resume. Unlike sync.Mutex, acquisition can honour a deadline: Suspend runs
-// on the OS's background allowance and must return when it expires, even
-// while another lifecycle call (for example a Resume waiting for a slow stop)
-// holds the lock. The zero value is ready to use.
+// lifecycleLock serializes Enable, Disconnect, Logout, Close, Suspend, Resume,
+// SetControlServer, TailscaleSignOut, and LAN config updates. Unlike sync.Mutex,
+// acquisition can honour a deadline: Suspend runs on the OS's background
+// allowance and must return when it expires.
 type lifecycleLock struct {
 	once sync.Once
 	ch   chan struct{}
@@ -39,12 +38,6 @@ func (l *lifecycleLock) Unlock() { <-l.ch }
 // retained sign-in to complete before the caller's transition.
 var testHookAfterSettle func()
 
-// settle leaves suspension and waits for every run stopped for it, so that
-// no new run and no reset overlaps an old embedded node's use of the state
-// directory. Leaving suspension and capturing the pending stop happen
-// together under mu: afterwards a retained sign-in that completes is an
-// ordinary update and can no longer schedule a stop the caller has not seen.
-// Callers hold lifecycle and run their transition after it.
 func (h *Node) settle() {
 	h.mu.Lock()
 	h.suspended = false
@@ -63,7 +56,17 @@ func (h *Node) settle() {
 // after any stop already in progress. Callers hold mu; the returned channel
 // closes once every pending stop has finished.
 func (h *Node) stopSuspendedLocked(r *networkRun) chan struct{} {
-	h.run, h.state, h.authURL, h.lastError = nil, "suspended", nil, nil
+	h.run = nil
+	if h.disk.TailscaleEnabled || h.tsState != "disabled" {
+		h.tsState = "suspended"
+	}
+	h.tsAuthURL, h.tsLastError = nil, nil
+	if h.disk.LAN.Enabled || h.lanState != "disabled" {
+		h.lanState = "suspended"
+	}
+	h.lanLastError, h.lanPort = nil, 0
+	h.lanCurrentNetworks = nil
+	h.lastError = nil
 	r.closeAllMux(true)
 	h.closeConnectionsLocked()
 	previous := h.stopping
@@ -85,10 +88,6 @@ func (h *Node) stopSuspendedRun(r *networkRun, previous, done chan struct{}) {
 	h.stopRun(r)
 }
 
-// finishSuspendedStop reclaims freed memory strictly after the suspended run
-// has stopped and done has closed, so reclamation never blocks Suspend's
-// stop-completion barrier or holds h.lifecycle. On mobile, reclamation is best
-// effort if the OS freezes the process immediately after Suspend returns.
 func (h *Node) finishSuspendedStop(r *networkRun, previous, done chan struct{}, reclaim func()) {
 	h.stopSuspendedRun(r, previous, done)
 	r = nil
@@ -96,25 +95,13 @@ func (h *Node) finishSuspendedStop(r *networkRun, previous, done chan struct{}, 
 	reclaim()
 }
 
-// keepWhileSuspended reports whether a suspended node keeps run in state.
-// The pending registration key of a browser sign-in lives only in the running
-// node's memory (tailscale control/controlclient/direct.go, tryingNewKey): a
-// new node would ask for a new sign-in. A log-policy refusal is terminal for
-// its run (upstream WantRunning=false, no connections); a new run would only
-// repeat it. Any other state, including the sign-in completing, ends the
-// exception (onUpdateWhileSuspended).
+// keepWhileSuspended reports whether a suspended node keeps tsSlot alive in state.
 func keepWhileSuspended(state string) bool {
 	return state == "needs_login" || state == statePolicyRequiresLogs
 }
 
-// onUpdateWhileSuspendedLocked runs for every backend update of the current
-// run while the app is suspended. When a kept sign-in completes (approved,
-// starting, online or failed), the node would start normal networking in the
-// background; it is stopped instead and Resume restarts it. Tailscale has
-// already saved the new node key before reporting the transition
-// (ipn/ipnlocal/local.go setControlClientStatusLocked writes prefs before the
-// state machine advances), so the restart needs no new sign-in. Callers hold
-// mu; it reports whether the update was consumed.
+// onUpdateWhileSuspendedLocked runs for every Tailscale backend update of the
+// current run while the app is suspended. Callers hold mu.
 func (h *Node) onUpdateWhileSuspendedLocked(r *networkRun, state string) bool {
 	if !h.suspended || h.run != r || keepWhileSuspended(state) {
 		return false
@@ -136,19 +123,37 @@ func (h *Node) suspend(ctx context.Context) error {
 	h.suspended = true
 	r := h.run
 	var done chan struct{}
+	var lanToStop *lanSlot
 	changed := false
-	if r != nil && !keepWhileSuspended(h.state) {
-		done = h.stopSuspendedLocked(r)
-		changed = true
+	if r != nil {
+		if h.tsNeedsLoginLocked() || h.tsPolicyRefusedLocked() {
+			// Keep tsSlot running for browser sign-in / terminal log-policy refusal,
+			// but ALWAYS stop lanSlot immediately so no LAN sockets/mDNS survive in background.
+			if r.lan != nil {
+				lanToStop = r.lan
+				r.lan = nil
+				h.lanState = "suspended"
+				h.lanPort = 0
+				h.lanCurrentNetworks = nil
+				h.closeConnectionsByTransportLocked(TransportLAN, 0)
+				r.closeMuxByTransport(TransportLAN, false)
+				changed = true
+			}
+			done = h.stopping
+		} else {
+			done = h.stopSuspendedLocked(r)
+			changed = true
+		}
 	} else {
-		// Nothing to stop now, but an earlier Suspend may have overrun its
-		// deadline: success means the old node has stopped.
 		done = h.stopping
 	}
 	if changed {
 		h.mu.Unlock()
 	} else {
 		h.mu.unlockQuiet()
+	}
+	if lanToStop != nil {
+		h.stopLANSlot(r, lanToStop)
 	}
 	if done == nil {
 		return nil
@@ -171,19 +176,20 @@ func (h *Node) resume() error {
 		return ErrClosed
 	}
 	h.suspended = false
-	if r := h.run; r != nil {
-		// Left running (sign-in) or never suspended: the OS may have frozen
-		// it across network changes, so invalidate any Android dedup state and
-		// have it re-read the network unconditionally.
-		r.networkEpoch++
-		r.notifiedGen = 0
-		h.mu.unlockQuiet()
-		return r.backend.networkChanged()
-	}
-	if !h.disk.Enabled || h.disk.ResetPending {
+	r := h.run
+	if !h.disk.Enabled || h.disk.ResetPending || (!h.disk.LAN.Enabled && !h.disk.TailscaleEnabled && (r == nil || r.ts == nil)) {
 		changed := false
-		if h.state == "suspended" {
-			h.state = "disabled"
+		if h.tsState == "suspended" {
+			h.tsState = "disabled"
+			changed = true
+		}
+		if h.lanState == "suspended" {
+			h.lanState = "disabled"
+			changed = true
+		}
+		if !h.disk.LAN.Enabled && !h.disk.TailscaleEnabled && h.disk.Enabled {
+			h.disk.Enabled = false
+			_ = h.store.save(h.disk)
 			changed = true
 		}
 		if changed {
@@ -193,11 +199,54 @@ func (h *Node) resume() error {
 		}
 		return nil
 	}
-	if err := networkReady(); err != nil {
+	wantLAN := h.disk.LAN.Enabled
+	wantTS := h.disk.TailscaleEnabled
+	if wantTS {
+		if err := networkReady(); err != nil {
+			h.mu.unlockQuiet()
+			return err
+		}
+	}
+	if r != nil && (r.ts != nil || r.lan != nil) {
+		needTS := wantTS && r.ts == nil
+		needLAN := wantLAN && r.lan == nil
+		var tsBackend networkBackend
+		if r.ts != nil {
+			// tsSlot was retained (e.g. needs_login) or never suspended: invalidate
+			// Android dedup state and kick tsnet.
+			r.networkEpoch++
+			r.notifiedGen = 0
+			tsBackend = r.ts.backend
+		}
 		h.mu.unlockQuiet()
-		return err
+		if needTS {
+			if err := h.finishPendingTailscaleReset(); err != nil {
+				return err
+			}
+		}
+		if needLAN {
+			h.startLANSlot(r)
+		}
+		if needTS {
+			h.startTailscaleSlot(r, h.newBackend(), false, nil)
+		} else if tsBackend != nil {
+			return tsBackend.networkChanged()
+		}
+		return nil
 	}
 	h.mu.unlockQuiet()
-	h.startRun(h.newBackend(), false)
+
+	if wantTS {
+		if err := h.finishPendingTailscaleReset(); err != nil {
+			return err
+		}
+	}
+	run := h.ensureRun()
+	if wantLAN {
+		h.startLANSlot(run)
+	}
+	if wantTS {
+		h.startTailscaleSlot(run, h.newBackend(), false, nil)
+	}
 	return nil
 }

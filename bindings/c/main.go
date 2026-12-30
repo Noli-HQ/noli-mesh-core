@@ -1,4 +1,4 @@
-// Command c is the Noli Mesh Core mobile C ABI (contract mobile_c_abi 2). It
+// Command c is the Noli Mesh Core mobile C ABI (contract mobile_c_abi 3). It
 // is built as an iOS c-archive and an Android c-shared library; the contract
 // is include/noli_mesh.h. Every export wraps a controller-only mesh.Node.
 //
@@ -49,7 +49,7 @@ import (
 func main() {}
 
 const (
-	abiVersion       = 2
+	abiVersion       = 3
 	maxWaitReadyMS   = 60000
 	maxSuspendMS     = 60000
 	waitForever      = 0xFFFFFFFF
@@ -111,9 +111,16 @@ func codeOf(err error, fallback C.int32_t) C.int32_t {
 		return codeKeyUnavailable
 	case errors.Is(err, mesh.ErrStateUnreadable):
 		return codeStateUnreadable
-	case errors.Is(err, mesh.ErrInvalidNetwork):
+	case errors.Is(err, mesh.ErrInvalidNetwork),
+		errors.Is(err, mesh.ErrInvalidControlURL),
+		errors.Is(err, mesh.ErrInvalidAuthKey),
+		errors.Is(err, mesh.ErrInvalidLANPeers):
 		return codeInvalidArgument
-	case errors.Is(err, mesh.ErrNetworkUnknown):
+	case errors.Is(err, mesh.ErrNetworkUnknown),
+		errors.Is(err, mesh.ErrAlreadyEnrolled),
+		errors.Is(err, mesh.ErrLANOffline),
+		errors.Is(err, mesh.ErrLANPublicNetwork),
+		errors.Is(err, mesh.ErrLANNetworkUnknown):
 		return codeState
 	case errors.Is(err, mesh.ErrSuspendIncomplete):
 		return codeUnavailable
@@ -374,7 +381,10 @@ func noli_mesh_login(handle C.noli_mesh_handle, err *C.char, errLen C.size_t) (c
 		return
 	}
 	defer release()
-	if n.node.Status().State != "needs_login" {
+	status := n.node.Status()
+	tsState := status.Tailscale.State
+	allowed := tsState == "needs_login" || tsState == "error" || (status.Enabled && tsState == "disabled")
+	if !allowed {
 		failure = errLoginState
 		return
 	}
@@ -382,6 +392,103 @@ func noli_mesh_login(handle C.noli_mesh_handle, err *C.char, errLen C.size_t) (c
 		return
 	}
 	failure = n.node.Enable(true)
+	return
+}
+
+//export noli_mesh_set_control_server
+func noli_mesh_set_control_server(handle C.noli_mesh_handle, controlURL *C.noli_mesh_cchar, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeStorage, &failure)
+	rawURL, ok := goString(controlURL)
+	if !ok {
+		failure = invalid("control server URL is required (use empty string for official Tailscale)")
+		return
+	}
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	failure = n.node.SetControlServer(rawURL)
+	return
+}
+
+//export noli_mesh_tailscale_sign_out
+func noli_mesh_tailscale_sign_out(handle C.noli_mesh_handle, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeStorage, &failure)
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	failure = n.node.TailscaleSignOut()
+	return
+}
+
+//export noli_mesh_enable_with_auth_key
+func noli_mesh_enable_with_auth_key(handle C.noli_mesh_handle, authKey *C.noli_mesh_cchar, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeState, &failure)
+	key, ok := goString(authKey)
+	if !ok || key == "" {
+		failure = invalid("pre-auth key is required")
+		return
+	}
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	if failure = ensureLogsDir(n.dir); failure != nil {
+		return
+	}
+	failure = n.node.EnableWithAuthKey(key)
+	key = ""
+	return
+}
+
+//export noli_mesh_set_lan_enabled
+func noli_mesh_set_lan_enabled(handle C.noli_mesh_handle, enabled C.int32_t, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeStorage, &failure)
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	failure = n.node.SetLANEnabled(enabled != 0)
+	return
+}
+
+//export noli_mesh_set_lan_peers
+func noli_mesh_set_lan_peers(handle C.noli_mesh_handle, peersJSON *C.noli_mesh_cchar, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeInvalidArgument, &failure)
+	raw, ok := goString(peersJSON)
+	if !ok {
+		failure = invalid("LAN peers JSON is required")
+		return
+	}
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	failure = n.node.SetLANPeers([]byte(raw))
+	return
+}
+
+//export noli_mesh_discover_lan
+func noli_mesh_discover_lan(handle C.noli_mesh_handle, err *C.char, errLen C.size_t) (code C.int32_t) {
+	var failure error
+	defer finish(&code, err, errLen, codeUnavailable, &failure)
+	n, release, failure := handles.acquire(uint64(handle))
+	if failure != nil {
+		return
+	}
+	defer release()
+	failure = n.node.DiscoverLAN()
 	return
 }
 

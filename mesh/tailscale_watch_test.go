@@ -126,7 +126,7 @@ func TestTailscaleWatchSlimIndexAndDeltaEvents(t *testing.T) {
 	})
 	var updateCalls atomic.Int32
 	updates := make(chan string, 16)
-	if err := b.startWatcher(context.Background(), client, func(state, _ string) {
+	if err := b.startWatcher(context.Background(), client, false, func(state, _ string) {
 		updateCalls.Add(1)
 		updates <- state
 	}); err != nil {
@@ -389,7 +389,7 @@ func TestTailscaleWatchResubscribeBackoffAndFatalEscape(t *testing.T) {
 				reconciles.Add(1)
 			}
 		})
-		if err := b.startWatcher(context.Background(), client, func(state, _ string) {
+		if err := b.startWatcher(context.Background(), client, false, func(state, _ string) {
 			if state == "error" {
 				errUpdates.Add(1)
 			}
@@ -470,7 +470,7 @@ func TestTailscaleWatchResubscribeBackoffAndFatalEscape(t *testing.T) {
 		}
 		t.Cleanup(b.close)
 		start := time.Now()
-		if err := b.startWatcher(context.Background(), client, func(state, _ string) {
+		if err := b.startWatcher(context.Background(), client, false, func(state, _ string) {
 			if state == "error" {
 				select {
 				case errCh <- struct{}{}:
@@ -568,7 +568,7 @@ func TestTailscaleColdMissAntiStaleAndOutageSafety(t *testing.T) {
 			watchFatalAfter:   5 * time.Second,
 		}
 		t.Cleanup(b.close)
-		if err := b.startWatcher(context.Background(), client, func(string, string) {}); err != nil {
+		if err := b.startWatcher(context.Background(), client, false, func(string, string) {}); err != nil {
 			t.Fatal(err)
 		}
 		// Wait until first watch drops so !watchConnected.
@@ -828,7 +828,7 @@ func TestTailscaleInitialStatusFunnelRelayConvergence(t *testing.T) {
 			warningEvents.Add(1)
 		}
 	})
-	if err := b.startWatcher(context.Background(), client, func(string, string) {}); err != nil {
+	if err := b.startWatcher(context.Background(), client, false, func(string, string) {}); err != nil {
 		t.Fatal(err)
 	}
 	<-watchOpen
@@ -1131,7 +1131,7 @@ func TestTailscaleRelayCursorFairnessAndHungWatchOpen(t *testing.T) {
 			relayRetryMax: 40 * time.Millisecond,
 		}
 		t.Cleanup(b.close)
-		if err := b.startWatcher(context.Background(), client, func(string, string) {}); err != nil {
+		if err := b.startWatcher(context.Background(), client, false, func(string, string) {}); err != nil {
 			t.Fatal(err)
 		}
 		<-watchOpen
@@ -1200,7 +1200,7 @@ func TestTailscaleRelayCursorFairnessAndHungWatchOpen(t *testing.T) {
 		}
 		t.Cleanup(b.close)
 		start := time.Now()
-		if err := b.startWatcher(context.Background(), client, func(state, _ string) {
+		if err := b.startWatcher(context.Background(), client, false, func(state, _ string) {
 			if state == "error" {
 				select {
 				case errCh <- struct{}{}:

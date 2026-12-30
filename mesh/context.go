@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -706,61 +705,39 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 		return nil, errors.New("context peer unavailable")
 	}
 	h.mu.Lock()
+	peer, exists := h.disk.Peers[instanceID]
 	peerID := ""
-	for _, peer := range h.disk.Peers {
-		if peer.InstanceID == instanceID && peer.Online {
-			peerID = peer.PeerID
-			break
+	var pin []byte
+	if exists && peer.Online {
+		peerID = peer.PeerID
+	}
+	if grant, ok := h.disk.Outgoing[instanceID]; ok {
+		pin = grant.SPKI
+		if peerID == "" {
+			peerID = grant.PeerID
 		}
+	} else if grant, ok := h.disk.Incoming[instanceID]; ok {
+		pin = grant.SPKI
 	}
 	h.mu.unlockQuiet()
-	if peerID == "" {
+	if !exists || !peer.Online {
 		return nil, errors.New("context peer not discovered or offline")
 	}
 	ctx, cancel := context.WithTimeout(parent, contextTimeout)
 	stopRun := context.AfterFunc(r.ctx, cancel)
 	defer stopRun()
 	defer cancel()
-	peer, found, err := lookupBackendPeer(ctx, r.backend, peerID)
+	conn, transport, slotGen, err := h.dialCandidateRoutes(ctx, r, instanceID, peerID, pin, false)
 	if err != nil {
-		return nil, errors.New("context peer unavailable")
-	}
-	var conn *tls.Conn
-	if found {
-		for _, address := range peer.Addresses {
-			raw, dialErr := r.backend.dial(ctx, address)
-			if dialErr != nil {
-				continue
-			}
-			config := r.clientTLS(nil)
-			config.VerifyConnection = func(state tls.ConnectionState) error {
-				if err := verifyConnectionState(state, nil); err != nil {
-					return err
-				}
-				if fingerprint(state.PeerCertificates[0].RawSubjectPublicKeyInfo) != instanceID {
-					return errors.New("context peer identity mismatch")
-				}
-				return nil
-			}
-			candidate := tls.Client(raw, config)
-			if h.track(r, candidate) != nil {
-				return nil, errors.New("context peer unavailable")
-			}
-			stop := context.AfterFunc(ctx, func() { _ = forceCloseConn(candidate) })
-			if candidate.HandshakeContext(ctx) != nil {
-				stop()
-				_ = forceCloseConn(candidate)
-				h.untrack(candidate)
-				continue
-			}
-			defer stop()
-			conn = candidate
-			break
-		}
-	}
-	if conn == nil {
 		return nil, errors.New("context peer unavailable or identity changed")
 	}
+	if fingerprint(conn.ConnectionState().PeerCertificates[0].RawSubjectPublicKeyInfo) != instanceID {
+		_ = forceCloseConn(conn)
+		h.untrack(conn)
+		return nil, errors.New("context peer unavailable or identity changed")
+	}
+	stopCancel := context.AfterFunc(ctx, func() { _ = forceCloseConn(conn) })
+	defer stopCancel()
 	defer h.untrack(conn)
 	defer forceCloseConn(conn)
 	deadline, _ := ctx.Deadline()
@@ -834,8 +811,8 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 	}
 
 	h.mu.Lock()
-	current := h.disk.Peers[peerID]
-	online := h.run == r && h.disk.Enabled && h.state == "online" && current.Online && current.InstanceID == instanceID
+	current := h.disk.Peers[instanceID]
+	online := h.transportOnlineLocked(r, transport, slotGen) && current.Online && current.InstanceID == instanceID
 	h.mu.unlockQuiet()
 	if !online {
 		return nil, errors.New("context peer unavailable")
@@ -844,6 +821,7 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 }
 
 func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
 	h.mu.Lock()
 	if h.contextActive >= maxContextActive {
 		h.mu.unlockQuiet()
@@ -886,7 +864,7 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	defer h.untrack(conn)
 	id := fingerprint(req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo)
 	h.mu.Lock()
-	if h.run != r || !h.disk.Enabled || h.state != "online" {
+	if !h.transportOnlineLocked(r, info.transport, info.gen) {
 		h.mu.unlockQuiet()
 		return
 	}
@@ -897,7 +875,7 @@ func (h *Node) acceptContext(r *networkRun, w http.ResponseWriter, req *http.Req
 	}
 	h.inbound[id][conn] = struct{}{}
 	h.inbound[id][ingress] = struct{}{}
-	h.connections[ingress] = struct{}{}
+	h.connections[ingress] = connMeta{transport: info.transport, gen: info.gen}
 	h.mu.unlockQuiet()
 	defer func() {
 		h.mu.Lock()

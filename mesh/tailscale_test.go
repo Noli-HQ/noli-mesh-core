@@ -1372,7 +1372,7 @@ func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 				}
 			}),
 		}
-		if err := b.startWatcher(context.Background(), client, func(string, string) {
+		if err := b.startWatcher(context.Background(), client, false, func(string, string) {
 			updateCalls.Add(1)
 		}); err != nil {
 			t.Fatal(err)
@@ -1413,7 +1413,7 @@ func TestTailscaleBackendWatcherJoinOnFailure(t *testing.T) {
 				return nil, errors.New("watch refused")
 			}),
 		}
-		if err := b.startWatcher(context.Background(), client, func(string, string) {}); err == nil {
+		if err := b.startWatcher(context.Background(), client, false, func(string, string) {}); err == nil {
 			t.Fatal("expected WatchIPNBus error")
 		}
 		done := make(chan struct{})

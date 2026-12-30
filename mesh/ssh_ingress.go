@@ -7,8 +7,8 @@ import (
 	"time"
 )
 
-func (h *Node) incomingSSHAllowed(r *networkRun, spki []byte) bool {
-	return h.sshRefusal(r, spki) == 0
+func (h *Node) incomingSSHAllowed(r *networkRun, transport TransportKind, gen uint64, spki []byte) bool {
+	return h.sshRefusal(r, transport, gen, spki) == 0
 }
 
 // sshRoleRefusal answers SSH routes for a grant whose role excludes SSH
@@ -20,8 +20,8 @@ const sshRoleRefusal = http.StatusConflict
 // sshRefusal is the status an SSH route answers before any host check: 403
 // only when this key holds no grant (controllers report ErrDenied and stop
 // retrying), sshRoleRefusal when its grant's role excludes SSH, 503 when the
-// run ended or the node is not online, 0 otherwise.
-func (h *Node) sshRefusal(r *networkRun, spki []byte) int {
+// run/slot ended or the transport is not online, 0 otherwise.
+func (h *Node) sshRefusal(r *networkRun, transport TransportKind, gen uint64, spki []byte) int {
 	grant, ok := h.disk.Incoming[fingerprint(spki)]
 	if !ok || !bytes.Equal(grant.SPKI, spki) {
 		return http.StatusForbidden
@@ -29,7 +29,7 @@ func (h *Node) sshRefusal(r *networkRun, spki []byte) int {
 	if grant.Role == RoleControlNoSSH {
 		return sshRoleRefusal
 	}
-	if h.run != r || !h.disk.Enabled || h.state != "online" {
+	if !h.transportOnlineLocked(r, transport, gen) {
 		return http.StatusServiceUnavailable
 	}
 	return 0
@@ -51,10 +51,11 @@ func refuseSSH(w http.ResponseWriter, refusal int) bool {
 }
 
 func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request) {
+	info := transportFromRequest(req)
 	spki := req.TLS.PeerCertificates[0].RawSubjectPublicKeyInfo
 	id := fingerprint(spki)
 	h.mu.Lock()
-	refusal := h.sshRefusal(r, spki)
+	refusal := h.sshRefusal(r, info.transport, info.gen, spki)
 	h.mu.unlockQuiet()
 	if refuseSSH(w, refusal) {
 		return
@@ -80,7 +81,7 @@ func (h *Node) acceptSSH(r *networkRun, w http.ResponseWriter, req *http.Request
 	defer forceCloseConn(conn)
 	defer h.untrack(conn)
 	h.mu.Lock()
-	if !h.incomingSSHAllowed(r, spki) {
+	if !h.incomingSSHAllowed(r, info.transport, info.gen, spki) {
 		h.mu.unlockQuiet()
 		return
 	}
