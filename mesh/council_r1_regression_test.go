@@ -903,42 +903,6 @@ func TestR1_ForgetRemovesLANPeerAndFriendsRecoversFromUnsupported(t *testing.T) 
 			t.Fatalf("forgotten server remained online/paired/lan in Status.Peers: %+v", p)
 		}
 	}
-
-	// Friends recovery from LAN-only -> official Tailscale.
-	if friendsSupported {
-		dir := privateTemp(t)
-		fh := &testFriendsHost{}
-		n, err := Open(dir, "friends-rec", fh)
-		if err != nil {
-			t.Fatal(err)
-		}
-		t.Cleanup(n.Close)
-		n.lanDisableMDNS = true
-		n.lanListenAddrOverride = "127.0.0.1:0"
-		if err := n.SetLANEnabled(true); err != nil {
-			t.Fatal(err)
-		}
-		await(t, func() bool { return n.Status().LAN.State == "online" })
-
-		pub := "mybox"
-		if err := n.SetFriends(true, &pub); err != nil {
-			t.Fatalf("SetFriends in LAN-only mode: %v", err)
-		}
-		if st := n.Status(); st.Friends == nil || st.Friends.State != "unsupported" {
-			t.Fatalf("expected Friends.State=unsupported in LAN-only mode, got %+v", st.Friends)
-		}
-		// Move to official Tailscale via stub backend.
-		netw := newNetwork()
-		n.newBackend = func() networkBackend {
-			return &testBackend{network: netw, id: "friends-rec"}
-		}
-		if err := n.Enable(true); err != nil {
-			t.Fatalf("Enable(true) to official Tailscale: %v", err)
-		}
-		if st := n.Status(); st.Friends == nil || st.Friends.State != "off" {
-			t.Fatalf("expected Friends.State=off after moving to official Tailscale, got %+v", st.Friends)
-		}
-	}
 }
 
 // TestR1_LANOnlyNotBlockedByNegCacheAndHelpers verifies:

@@ -12,9 +12,50 @@ package mesh
 #include <time.h>
 #include <arpa/inet.h>
 
-extern void noliMDNSBrowseCB(uint32_t ifIndex, int isAdd, char *serviceName, char *regType, char *replyDomain, uintptr_t ctx);
-extern void noliMDNSResolveCB(uint32_t ifIndex, char *hosttarget, uint16_t port, uint16_t txtLen, unsigned char *txtRecord, uintptr_t ctx);
-extern void noliMDNSAddrCB(uint32_t ifIndex, int moreComing, uint8_t b0, uint8_t b1, uint8_t b2, uint8_t b3, uintptr_t ctx);
+#define NOLI_BROWSE_BATCH_CAP 32
+#define NOLI_ADDR_BATCH_CAP   16
+#define NOLI_STR_CAP          256
+#define NOLI_TXT_CAP          512
+
+typedef struct {
+	uint32_t ifIndex;
+	int isAdd;
+	char serviceName[NOLI_STR_CAP];
+	char regType[NOLI_STR_CAP];
+	char replyDomain[NOLI_STR_CAP];
+} noliBrowseEvent;
+
+typedef struct {
+	int count;
+	noliBrowseEvent events[NOLI_BROWSE_BATCH_CAP];
+} noliBrowseBatch;
+
+typedef struct {
+	int valid;
+	uint16_t port;
+	uint16_t txtLen;
+	char hosttarget[NOLI_STR_CAP];
+	unsigned char txtRecord[NOLI_TXT_CAP];
+} noliResolveOut;
+
+typedef struct {
+	int count;
+	int moreComing;
+	uint8_t addrs[NOLI_ADDR_BATCH_CAP][4];
+} noliAddrOut;
+
+static void copyCStr(char *dst, size_t dstCap, const char *src) {
+	if (dstCap == 0) {
+		return;
+	}
+	if (src == NULL) {
+		dst[0] = '\0';
+		return;
+	}
+	size_t n = strnlen(src, dstCap - 1);
+	memcpy(dst, src, n);
+	dst[n] = '\0';
+}
 
 static void DNSSD_API cBrowseReply(
 	DNSServiceRef sdRef,
@@ -26,11 +67,19 @@ static void DNSSD_API cBrowseReply(
 	const char *replyDomain,
 	void *context
 ) {
-	if (errorCode != kDNSServiceErr_NoError || serviceName == NULL || regtype == NULL || replyDomain == NULL) {
+	if (errorCode != kDNSServiceErr_NoError || serviceName == NULL || regtype == NULL || replyDomain == NULL || context == NULL) {
 		return;
 	}
-	int isAdd = (flags & kDNSServiceFlagsAdd) ? 1 : 0;
-	noliMDNSBrowseCB(interfaceIndex, isAdd, (char *)serviceName, (char *)regtype, (char *)replyDomain, (uintptr_t)context);
+	noliBrowseBatch *batch = (noliBrowseBatch *)context;
+	if (batch->count >= NOLI_BROWSE_BATCH_CAP) {
+		return;
+	}
+	noliBrowseEvent *ev = &batch->events[batch->count++];
+	ev->ifIndex = interfaceIndex;
+	ev->isAdd = (flags & kDNSServiceFlagsAdd) ? 1 : 0;
+	copyCStr(ev->serviceName, NOLI_STR_CAP, serviceName);
+	copyCStr(ev->regType, NOLI_STR_CAP, regtype);
+	copyCStr(ev->replyDomain, NOLI_STR_CAP, replyDomain);
 }
 
 static void DNSSD_API cResolveReply(
@@ -45,10 +94,21 @@ static void DNSSD_API cResolveReply(
 	const unsigned char *txtRecord,
 	void *context
 ) {
-	if (errorCode != kDNSServiceErr_NoError) {
+	if (errorCode != kDNSServiceErr_NoError || context == NULL) {
 		return;
 	}
-	noliMDNSResolveCB(interfaceIndex, (char *)hosttarget, ntohs(port), txtLen, (unsigned char *)txtRecord, (uintptr_t)context);
+	noliResolveOut *out = (noliResolveOut *)context;
+	out->valid = 1;
+	out->port = ntohs(port);
+	copyCStr(out->hosttarget, NOLI_STR_CAP, hosttarget);
+	uint16_t copyLen = txtLen;
+	if (copyLen > NOLI_TXT_CAP) {
+		copyLen = NOLI_TXT_CAP;
+	}
+	out->txtLen = copyLen;
+	if (copyLen > 0 && txtRecord != NULL) {
+		memcpy(out->txtRecord, txtRecord, copyLen);
+	}
 }
 
 static void DNSSD_API cAddrReply(
@@ -61,14 +121,16 @@ static void DNSSD_API cAddrReply(
 	uint32_t ttl,
 	void *context
 ) {
-	if (errorCode != kDNSServiceErr_NoError || !(flags & kDNSServiceFlagsAdd) || address == NULL) {
+	if (errorCode != kDNSServiceErr_NoError || !(flags & kDNSServiceFlagsAdd) || address == NULL || context == NULL) {
 		return;
 	}
-	int moreComing = (flags & kDNSServiceFlagsMoreComing) ? 1 : 0;
-	if (address->sa_family == AF_INET) {
+	noliAddrOut *out = (noliAddrOut *)context;
+	out->moreComing = (flags & kDNSServiceFlagsMoreComing) ? 1 : 0;
+	if (address->sa_family == AF_INET && out->count < NOLI_ADDR_BATCH_CAP) {
 		const struct sockaddr_in *sin = (const struct sockaddr_in *)address;
 		const uint8_t *bytes = (const uint8_t *)&sin->sin_addr.s_addr;
-		noliMDNSAddrCB(interfaceIndex, moreComing, bytes[0], bytes[1], bytes[2], bytes[3], (uintptr_t)context);
+		memcpy(out->addrs[out->count], bytes, 4);
+		out->count++;
 	}
 }
 
@@ -101,7 +163,7 @@ static DNSServiceErrorType noliBrowseService(
 	DNSServiceRef *sdRef,
 	uint32_t interfaceIndex,
 	const char *regtype,
-	uintptr_t ctx
+	noliBrowseBatch *batch
 ) {
 	return DNSServiceBrowse(
 		sdRef,
@@ -110,7 +172,7 @@ static DNSServiceErrorType noliBrowseService(
 		regtype,
 		"local.",
 		cBrowseReply,
-		(void *)ctx
+		(void *)batch
 	);
 }
 
@@ -120,7 +182,7 @@ static DNSServiceErrorType noliResolveService(
 	const char *name,
 	const char *regtype,
 	const char *domain,
-	uintptr_t ctx
+	noliResolveOut *out
 ) {
 	return DNSServiceResolve(
 		sdRef,
@@ -130,7 +192,7 @@ static DNSServiceErrorType noliResolveService(
 		regtype,
 		domain,
 		cResolveReply,
-		(void *)ctx
+		(void *)out
 	);
 }
 
@@ -138,7 +200,7 @@ static DNSServiceErrorType noliGetAddrInfo(
 	DNSServiceRef *sdRef,
 	uint32_t interfaceIndex,
 	const char *hostname,
-	uintptr_t ctx
+	noliAddrOut *out
 ) {
 	return DNSServiceGetAddrInfo(
 		sdRef,
@@ -147,7 +209,7 @@ static DNSServiceErrorType noliGetAddrInfo(
 		kDNSServiceProtocol_IPv4,
 		hostname,
 		cAddrReply,
-		(void *)ctx
+		(void *)out
 	);
 }
 
@@ -183,7 +245,6 @@ import "C"
 
 import (
 	"net/netip"
-	"runtime/cgo"
 	"strings"
 	"sync"
 	"time"
@@ -203,6 +264,11 @@ type darwinBrowseKey struct {
 	domain  string
 }
 
+type darwinBrowseHandle struct {
+	ref   C.DNSServiceRef
+	batch *C.noliBrowseBatch
+}
+
 type darwinMDNSService struct {
 	mu           sync.Mutex
 	closed       bool
@@ -212,26 +278,12 @@ type darwinMDNSService struct {
 	interfaces   []mdnsBoundIface
 	subnetsByIf  map[int]netip.Prefix
 	regRefs      []C.DNSServiceRef
-	browseRefs   []C.DNSServiceRef
+	browseRefs   []darwinBrowseHandle
 	known        map[darwinBrowseKey]struct{}
 	resolving    map[darwinBrowseKey]struct{}
 	resolveSem   chan struct{}
-	handle       cgo.Handle
 	onDiscovered func(mdnsDiscoveredService)
 	wg           sync.WaitGroup
-}
-
-type darwinResolveResult struct {
-	host        string
-	port        uint16
-	tag         string
-	pairingOpen bool
-	valid       bool
-}
-
-type darwinAddrResult struct {
-	addrs      []netip.Addr
-	moreComing bool
 }
 
 func encodeTXTRecord(tag string, pairingOpen bool) []byte {
@@ -290,16 +342,22 @@ func startPlatformMDNS(cfg mdnsConfig) (mdnsService, error) {
 	for _, iface := range cfg.interfaces {
 		s.subnetsByIf[iface.ifaceIndex] = iface.subnet
 	}
-	s.handle = cgo.NewHandle(s)
 	s.registerAllLocked()
 	cRegType := C.CString(mdnsServiceType)
 	defer C.free(unsafe.Pointer(cRegType))
 	for _, iface := range cfg.interfaces {
+		batch := (*C.noliBrowseBatch)(C.calloc(1, C.sizeof_noliBrowseBatch))
+		if batch == nil {
+			continue
+		}
 		var ref C.DNSServiceRef
-		if C.noliBrowseService(&ref, C.uint32_t(iface.ifaceIndex), cRegType, C.uintptr_t(s.handle)) == C.kDNSServiceErr_NoError {
-			s.browseRefs = append(s.browseRefs, ref)
+		if C.noliBrowseService(&ref, C.uint32_t(iface.ifaceIndex), cRegType, batch) == C.kDNSServiceErr_NoError {
+			h := darwinBrowseHandle{ref: ref, batch: batch}
+			s.browseRefs = append(s.browseRefs, h)
 			s.wg.Add(1)
-			go s.pumpServiceRef(ref)
+			go s.pumpServiceRef(h)
+		} else {
+			C.free(unsafe.Pointer(batch))
 		}
 	}
 	s.wg.Add(1)
@@ -346,9 +404,9 @@ func (s *darwinMDNSService) registerAllLocked() {
 	}
 }
 
-func (s *darwinMDNSService) pumpServiceRef(ref C.DNSServiceRef) {
+func (s *darwinMDNSService) pumpServiceRef(h darwinBrowseHandle) {
 	defer s.wg.Done()
-	fd := C.DNSServiceRefSockFD(ref)
+	fd := C.DNSServiceRefSockFD(h.ref)
 	if fd < 0 {
 		return
 	}
@@ -360,8 +418,20 @@ func (s *darwinMDNSService) pumpServiceRef(ref C.DNSServiceRef) {
 		}
 		ready := C.noliPollFD(fd, 150)
 		if ready > 0 {
-			if C.DNSServiceProcessResult(ref) != C.kDNSServiceErr_NoError {
+			h.batch.count = 0
+			if C.DNSServiceProcessResult(h.ref) != C.kDNSServiceErr_NoError {
 				return
+			}
+			n := int(h.batch.count)
+			for i := 0; i < n && i < C.NOLI_BROWSE_BATCH_CAP; i++ {
+				ev := &h.batch.events[i]
+				s.handleBrowseEvent(
+					int(ev.ifIndex),
+					ev.isAdd != 0,
+					C.GoString(&ev.serviceName[0]),
+					C.GoString(&ev.regType[0]),
+					C.GoString(&ev.replyDomain[0]),
+				)
 			}
 		} else if ready < 0 {
 			return
@@ -398,20 +468,11 @@ func (s *darwinMDNSService) scheduleResolveLocked(key darwinBrowseKey, subnet ne
 	}()
 }
 
-//export noliMDNSBrowseCB
-func noliMDNSBrowseCB(ifIndex C.uint32_t, isAdd C.int, serviceName *C.char, regType *C.char, replyDomain *C.char, ctx C.uintptr_t) {
-	s, ok := cgo.Handle(ctx).Value().(*darwinMDNSService)
-	if !ok || s == nil {
-		return
-	}
-	name := C.GoString(serviceName)
+func (s *darwinMDNSService) handleBrowseEvent(idx int, isAdd bool, name, reg, dom string) {
 	tag, validTag := mdnsTagFromInstanceName(name)
 	if !validTag {
 		return
 	}
-	reg := C.GoString(regType)
-	dom := C.GoString(replyDomain)
-	idx := int(ifIndex)
 	key := darwinBrowseKey{ifIndex: idx, name: name, regType: reg, domain: dom}
 
 	s.mu.Lock()
@@ -425,7 +486,7 @@ func noliMDNSBrowseCB(ifIndex C.uint32_t, isAdd C.int, serviceName *C.char, regT
 		s.mu.Unlock()
 		return
 	}
-	if isAdd == 0 {
+	if !isAdd {
 		delete(s.known, key)
 		cb := s.onDiscovered
 		s.mu.Unlock()
@@ -470,9 +531,11 @@ func (s *darwinMDNSService) pollUntilReady(fd C.int, totalMs int) bool {
 }
 
 func (s *darwinMDNSService) resolveOne(ifIndex int, subnet netip.Prefix, name, regType, domain string) {
-	res := &darwinResolveResult{}
-	resHandle := cgo.NewHandle(res)
-	defer resHandle.Delete()
+	resOut := (*C.noliResolveOut)(C.calloc(1, C.sizeof_noliResolveOut))
+	if resOut == nil {
+		return
+	}
+	defer C.free(unsafe.Pointer(resOut))
 
 	cName := C.CString(name)
 	cReg := C.CString(regType)
@@ -482,7 +545,7 @@ func (s *darwinMDNSService) resolveOne(ifIndex int, subnet netip.Prefix, name, r
 	defer C.free(unsafe.Pointer(cDom))
 
 	var ref C.DNSServiceRef
-	if C.noliResolveService(&ref, C.uint32_t(ifIndex), cName, cReg, cDom, C.uintptr_t(resHandle)) != C.kDNSServiceErr_NoError {
+	if C.noliResolveService(&ref, C.uint32_t(ifIndex), cName, cReg, cDom, resOut) != C.kDNSServiceErr_NoError {
 		return
 	}
 	defer C.DNSServiceRefDeallocate(ref)
@@ -493,25 +556,35 @@ func (s *darwinMDNSService) resolveOne(ifIndex int, subnet netip.Prefix, name, r
 	if !s.pollUntilReady(fd, 1500) {
 		return
 	}
-	if C.DNSServiceProcessResult(ref) != C.kDNSServiceErr_NoError || !res.valid || res.host == "" || res.port == 0 {
+	if C.DNSServiceProcessResult(ref) != C.kDNSServiceErr_NoError || resOut.valid == 0 {
+		return
+	}
+	host := C.GoString(&resOut.hosttarget[0])
+	port := uint16(resOut.port)
+	rawTXT := C.GoBytes(unsafe.Pointer(&resOut.txtRecord[0]), C.int(resOut.txtLen))
+	tag, pairingOpen, validTXT := parseTXTRecordBytes(rawTXT)
+	if !validTXT || host == "" || port == 0 {
 		return
 	}
 
 	s.mu.Lock()
-	if s.closed || res.tag == s.tag {
+	if s.closed || tag == s.tag {
 		s.mu.Unlock()
 		return
 	}
 	s.mu.Unlock()
 
-	addrRes := &darwinAddrResult{}
-	addrHandle := cgo.NewHandle(addrRes)
-	defer addrHandle.Delete()
-	cHost := C.CString(res.host)
+	addrOut := (*C.noliAddrOut)(C.calloc(1, C.sizeof_noliAddrOut))
+	if addrOut == nil {
+		return
+	}
+	defer C.free(unsafe.Pointer(addrOut))
+
+	cHost := C.CString(host)
 	defer C.free(unsafe.Pointer(cHost))
 
 	var addrRef C.DNSServiceRef
-	if C.noliGetAddrInfo(&addrRef, C.uint32_t(ifIndex), cHost, C.uintptr_t(addrHandle)) != C.kDNSServiceErr_NoError {
+	if C.noliGetAddrInfo(&addrRef, C.uint32_t(ifIndex), cHost, addrOut) != C.kDNSServiceErr_NoError {
 		return
 	}
 	defer C.DNSServiceRefDeallocate(addrRef)
@@ -523,18 +596,21 @@ func (s *darwinMDNSService) resolveOne(ifIndex int, subnet netip.Prefix, name, r
 		return
 	}
 	for i := 0; i < 16; i++ {
-		addrRes.moreComing = false
+		addrOut.moreComing = 0
 		if C.DNSServiceProcessResult(addrRef) != C.kDNSServiceErr_NoError {
 			break
 		}
-		if !addrRes.moreComing || !s.pollUntilReady(addrFD, 150) {
+		if addrOut.moreComing == 0 || !s.pollUntilReady(addrFD, 150) {
 			break
 		}
 	}
 	var addrs []netip.AddrPort
-	for _, ip := range addrRes.addrs {
+	nAddrs := int(addrOut.count)
+	for i := 0; i < nAddrs && i < C.NOLI_ADDR_BATCH_CAP; i++ {
+		b := addrOut.addrs[i]
+		ip := netip.AddrFrom4([4]byte{byte(b[0]), byte(b[1]), byte(b[2]), byte(b[3])})
 		if isRFC1918IPv4(ip) && subnet.Contains(ip) {
-			addrs = append(addrs, netip.AddrPortFrom(ip, res.port))
+			addrs = append(addrs, netip.AddrPortFrom(ip, port))
 		}
 	}
 	if len(addrs) == 0 || s.onDiscovered == nil {
@@ -542,36 +618,11 @@ func (s *darwinMDNSService) resolveOne(ifIndex int, subnet netip.Prefix, name, r
 	}
 	s.onDiscovered(mdnsDiscoveredService{
 		instanceName: name,
-		tag:          res.tag,
-		pairingOpen:  res.pairingOpen,
+		tag:          tag,
+		pairingOpen:  pairingOpen,
 		addrs:        addrs,
 		ifaceIndex:   ifIndex,
 	})
-}
-
-//export noliMDNSResolveCB
-func noliMDNSResolveCB(ifIndex C.uint32_t, hosttarget *C.char, port C.uint16_t, txtLen C.uint16_t, txtRecord *C.uchar, ctx C.uintptr_t) {
-	res, ok := cgo.Handle(ctx).Value().(*darwinResolveResult)
-	if !ok || res == nil {
-		return
-	}
-	raw := C.GoBytes(unsafe.Pointer(txtRecord), C.int(txtLen))
-	tag, pairingOpen, valid := parseTXTRecordBytes(raw)
-	res.host = C.GoString(hosttarget)
-	res.port = uint16(port)
-	res.tag = tag
-	res.pairingOpen = pairingOpen
-	res.valid = valid
-}
-
-//export noliMDNSAddrCB
-func noliMDNSAddrCB(ifIndex C.uint32_t, moreComing C.int, b0, b1, b2, b3 C.uint8_t, ctx C.uintptr_t) {
-	res, ok := cgo.Handle(ctx).Value().(*darwinAddrResult)
-	if !ok || res == nil {
-		return
-	}
-	res.moreComing = moreComing != 0
-	res.addrs = append(res.addrs, netip.AddrFrom4([4]byte{byte(b0), byte(b1), byte(b2), byte(b3)}))
 }
 
 func (s *darwinMDNSService) Update(tag string, pairingOpen bool) {
@@ -619,9 +670,9 @@ func (s *darwinMDNSService) Close() error {
 	for _, ref := range regRefs {
 		C.DNSServiceRefDeallocate(ref)
 	}
-	for _, ref := range browseRefs {
-		C.DNSServiceRefDeallocate(ref)
+	for _, h := range browseRefs {
+		C.DNSServiceRefDeallocate(h.ref)
+		C.free(unsafe.Pointer(h.batch))
 	}
-	s.handle.Delete()
 	return nil
 }
