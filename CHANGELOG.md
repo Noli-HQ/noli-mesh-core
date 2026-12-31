@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.6
+
+- **Healthy peers stay reachable after a cut-off discovery pass:** A probe's connection carries the pass's own deadline and can time out just before the context's timer fires, so a peer that was only cut off was recorded as one that did not answer and, after its retry, was left alone for five minutes. Full, targeted and offline-fallback passes now judge their end by the deadline as well as the context.
+- **Home:** Built and released from [Noli-HQ/noli-mesh-core](https://github.com/Noli-HQ/noli-mesh-core) under AGPL-3.0-only.
+- **Contracts and compatibility:** Unchanged from `0.2.5` (`desktop_ipc: 9`, `mesh_wire: 1`, `state: 3`, `mobile_c_abi: 3`). `go.mod` and `go.sum` are unchanged.
+
 ## 0.2.5
 
 - **Canonical `InstanceID` identity & state schema v2 (`state: 3`):** Decouples peer identity (`InstanceID = SHA-256(SPKI)`) from transport-specific addresses (`PeerID` / Tailscale vs LAN `ip:port`), persists `diskState.Version: 2` with fail-closed downgrade detection, preserves `TailscaleEnabled` on v1→v2 migration for enrolled-but-disconnected nodes, replaces `Node.state` with independent `tsSlot` and `lanSlot` lifecycles, and tracks grant rotations via `grantGen` + SPKI validation.
