@@ -32,7 +32,7 @@ jobs:
             go: 1.27.4
           - runner: windows-11-arm
             go: 1.27.4
-    runs-on: ${{ matrix.runner == 'macos-15' && github.actor == github.repository_owner && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
+    runs-on: ${{ matrix.runner == 'macos-15' && github.actor == 'MelonSmasher' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -145,7 +145,7 @@ jobs:
             runner: macos-15
           - platform: android
             runner: ubuntu-22.04
-    runs-on: ${{ matrix.runner == 'macos-15' && github.actor == github.repository_owner && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
+    runs-on: ${{ matrix.runner == 'macos-15' && github.actor == 'MelonSmasher' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || matrix.runner }}
     env:
       ANDROID_HOME: ${{ github.workspace }}/build/android-sdk
       ANDROID_NDK: ${{ github.workspace }}/build/android-sdk/ndk/30.0.16248370
@@ -175,7 +175,7 @@ jobs:
   mobile-consumer:
     if: github.ref_type != 'tag'
     needs: mobile
-    runs-on: ${{ github.actor == github.repository_owner && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || 'macos-15' }}
+    runs-on: ${{ github.actor == 'MelonSmasher' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.APPLE_SILICON_RUNNER && fromJSON(vars.APPLE_SILICON_RUNNER) || 'macos-15' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
