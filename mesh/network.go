@@ -2234,7 +2234,7 @@ func (h *Node) discoverPassLocked(parentCtx context.Context, r *networkRun, mode
 						h.listPairedOnline(r, found, snapSeq, seq)
 					}
 					results <- sequencedResult{found: found, seq: seq, tailnetOnline: job.peer.Online}
-				} else if ctx.Err() == nil {
+				} else if !passOver(ctx) {
 					failed <- sequencedFailure{id: job.peer.ID, seq: seq, tailnetOnline: job.peer.Online, addresses: job.peer.Addresses}
 				}
 			}
@@ -2904,7 +2904,7 @@ func (h *Node) discoverTargetsLocked(parentCtx context.Context, r *networkRun, p
 					if saveErr == nil || stateSaveCommitted(saveErr) {
 						finished[idx].Store(true)
 					}
-				} else if ctx.Err() == nil {
+				} else if !passOver(ctx) {
 					saveErr := h.applyTargetedProbeResult(r, peer.ID, peer.Online, peer.Addresses, discoveredPeer{}, false, snapSeq, seq, pins[peer.ID] != nil, true)
 					recordErr(saveErr)
 					if saveErr == nil || stateSaveCommitted(saveErr) {
@@ -3668,7 +3668,7 @@ func (h *Node) runOfflineFallbackWave(waveCtx context.Context, r *networkRun, fu
 				var saveErr error
 				if answered {
 					saveErr = h.applyTargetedProbeResult(r, peer.ID, false, peer.Addresses, found, true, snapSeq, seq, pins[peer.ID] != nil, false)
-				} else if waveCtx.Err() == nil {
+				} else if !passOver(waveCtx) {
 					// Per-probe 2 s timeout/refusal while the wave itself was NOT cancelled/preempted.
 					saveErr = h.applyTargetedProbeResult(r, peer.ID, false, peer.Addresses, discoveredPeer{}, false, snapSeq, seq, pins[peer.ID] != nil, false)
 				} else {
@@ -3761,6 +3761,17 @@ func (r *networkRun) recordShareLocked(peer discoveredPeer) {
 		r.sharePeers = make(map[string]string)
 	}
 	r.sharePeers[peer.PeerID] = peer.InstanceID
+}
+
+// passOver reports whether a pass has ended. A connection carries the pass's own
+// deadline and can time out just before the context's timer fires, so Err alone
+// would record a peer that was cut off as one that did not answer.
+func passOver(ctx context.Context) bool {
+	if ctx.Err() != nil {
+		return true
+	}
+	deadline, ok := ctx.Deadline()
+	return ok && !time.Now().Before(deadline)
 }
 
 // probe asks one peer, within 2 s, whether it is a Noli application and which.

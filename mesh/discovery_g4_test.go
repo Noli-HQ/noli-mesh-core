@@ -3440,3 +3440,24 @@ func TestDiscoveryCouncilRound5Regressions(t *testing.T) {
 		_ = srv
 	})
 }
+
+// lateTimerContext is a context whose deadline has passed but whose timer has not fired yet.
+type lateTimerContext struct{ context.Context }
+
+func (lateTimerContext) Deadline() (time.Time, bool) { return time.Now().Add(-time.Millisecond), true }
+
+func TestPassOverBeforeContextTimerFires(t *testing.T) {
+	if !passOver(lateTimerContext{context.Background()}) {
+		t.Fatal("a pass past its deadline must count as over before its context reports it")
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if !passOver(cancelled) {
+		t.Fatal("a cancelled pass must count as over")
+	}
+	running, stop := context.WithTimeout(context.Background(), time.Hour)
+	defer stop()
+	if passOver(running) || passOver(context.Background()) {
+		t.Fatal("a running pass must not count as over")
+	}
+}
