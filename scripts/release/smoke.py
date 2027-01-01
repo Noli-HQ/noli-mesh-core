@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Download and exercise the published native helper without enrollment.
 
-  smoke.py TARGET            # tagged pipeline: registry download, integrity, native run
-  smoke.py --local HELPER    # branch pipeline: the native run only, for a local build
+  smoke.py TARGET                                        # tagged pipeline: registry download, integrity, native run
+  smoke.py TARGET --track {canary|nightly} --tag TAG     # prerelease pipeline: prerelease download, integrity, native run
+  smoke.py --local HELPER                                # branch pipeline: the native run only, for a local build
 """
 
 import hashlib
@@ -18,7 +19,8 @@ import tarfile
 import tempfile
 import time
 
-from build import executable_name
+from build import ReleaseError, desktop_targets_for, executable_name
+import mobile
 from publish import DESKTOP_CONTRACTS, GitHub, PublishError, SHA_PATTERN, TAG_PATTERN, release_contracts, require, source_abi, validate_archive
 
 WINDOWS = platform.system() == "Windows"
@@ -112,29 +114,79 @@ def scratch_directory():
     return tempfile.TemporaryDirectory(prefix="mesh-registry-", dir=None if WINDOWS else "/tmp")
 
 
+def parse_cli(argv):
+    if len(argv) == 2 and argv[0] == "--local":
+        return ("local", argv[1])
+    if len(argv) == 1:
+        return ("remote", argv[0], None, None)
+    if len(argv) == 5:
+        opts = {}
+        for index in (1, 3):
+            key, value = argv[index], argv[index + 1]
+            require(key in ("--track", "--tag") and key not in opts, "Invalid smoke arguments")
+            opts[key] = value
+        return ("remote", argv[0], opts["--track"], opts["--tag"])
+    raise PublishError("Usage: smoke.py TARGET [--track {canary|nightly} --tag TAG] | smoke.py --local HELPER")
+
+
+def validate_manifest(combined, target, track, version, tag, commit, root):
+    try:
+        expected_desktop = desktop_targets_for(track)
+    except ReleaseError as error:
+        raise PublishError(str(error)) from None
+    expected_targets = set(expected_desktop) | set(mobile.PLATFORMS)
+    require(combined and combined.get("version") == version and combined.get("tag") == tag
+            and combined.get("source_commit") == commit
+            and combined.get("contracts") == release_contracts(source_abi(root)),
+            "Published source/contracts mismatch")
+    artifacts = combined.get("artifacts")
+    require(isinstance(artifacts, list) and len(artifacts) == len(expected_targets),
+            "Published artifact count mismatch")
+    artifact_targets = [m.get("target") for m in artifacts if isinstance(m, dict)]
+    require(len(artifact_targets) == len(expected_targets) and set(artifact_targets) == expected_targets,
+            "Published artifact target set mismatch")
+    manifests = [m for m in artifacts if m.get("target") == target]
+    require(len(manifests) == 1, "Published native target is missing or duplicated")
+    manifest = manifests[0]
+    require(manifest.get("version") == version and manifest.get("tag") == tag
+            and manifest.get("source_commit") == commit, "Published target metadata mismatch")
+    require(manifest.get("contracts") == DESKTOP_CONTRACTS, "Published desktop contracts mismatch")
+    require(manifest.get("archive", {}).get("filename") == "noli-mesh-" + target + ".tar.gz",
+            "Published archive filename mismatch")
+    return manifest
+
+
 def main():
-    if len(sys.argv) == 3 and sys.argv[1] == "--local":
+    parsed = parse_cli(sys.argv[1:])
+    if parsed[0] == "local":
         with scratch_directory() as td:
-            evidence = exercise(Path(sys.argv[2]).resolve(), None, Path(td))
+            evidence = exercise(Path(parsed[1]).resolve(), None, Path(td))
         print("Local helper native status and owner shutdown passed" + host() + ": " + "; ".join(evidence))
         return
-    require(len(sys.argv) == 2, "Native target is required")
-    target = sys.argv[1]
+    _, target, track, prerelease_tag = parsed
     native = platform.system().lower() + "-" + {"arm64": "arm64", "aarch64": "arm64", "x86_64": "amd64", "amd64": "amd64"}.get(platform.machine().lower(), "unknown")
     require(target == native, "Registry smoke requires the native target")
-    tag = (os.environ.get("GITHUB_REF_NAME", "") if os.environ.get("GITHUB_REF_TYPE") == "tag" else "")
     commit = os.environ.get("GITHUB_SHA", "")
-    require(TAG_PATTERN.fullmatch(tag) and SHA_PATTERN.fullmatch(commit), "Tagged source identity is required")
+    if track is None:
+        tag = (os.environ.get("GITHUB_REF_NAME", "") if os.environ.get("GITHUB_REF_TYPE") == "tag" else "")
+        try:
+            version, _ = mobile.parse_release_tag(tag, track=None)
+        except mobile.MobileError:
+            raise PublishError("Tagged source identity is required") from None
+        require(SHA_PATTERN.fullmatch(commit), "Tagged source identity is required")
+    else:
+        require(os.environ.get("GITHUB_REF_TYPE") != "tag", "Prerelease smoke must not run from a tag ref")
+        try:
+            require(target in desktop_targets_for(track), "Target " + target + " is not enabled for track " + track)
+            version, _ = mobile.parse_release_tag(prerelease_tag, track=track)
+        except (ReleaseError, mobile.MobileError) as error:
+            raise PublishError(str(error)) from None
+        tag = prerelease_tag
+        require(SHA_PATTERN.fullmatch(commit), "Prerelease source commit is required")
     client = GitHub(tag)
     base = ""
     combined = client.get_json(base + "manifest.json")
-    require(combined and combined.get("source_commit") == commit and combined.get("tag") == tag
-            and combined.get("contracts") == release_contracts(source_abi(Path(__file__).resolve().parents[2])), "Published source/contracts mismatch")
-    manifests = [m for m in combined.get("artifacts", []) if m.get("target") == target]
-    require(len(manifests) == 1, "Published native target is missing or duplicated")
-    manifest = manifests[0]
-    require(manifest.get("contracts") == DESKTOP_CONTRACTS, "Published desktop contracts mismatch")
-    require(manifest.get("archive", {}).get("filename") == "noli-mesh-" + target + ".tar.gz", "Published archive filename mismatch")
+    manifest = validate_manifest(combined, target, track, version, tag, commit, Path(__file__).resolve().parents[2])
     response = client.request("GET", base + manifest["archive"]["filename"])
     require(response is not None, "Published archive is missing")
     with response:
@@ -148,14 +200,14 @@ def main():
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
             executable.write_bytes(tar.extractfile(name).read())
         executable.chmod(0o755)
-        evidence = exercise(executable, tag[1:], scratch)
+        evidence = exercise(executable, version, scratch)
     print("Registry download, integrity, native status and owner shutdown passed: " + target + host() + ": " + "; ".join(evidence))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except PublishError as error:
+    except (PublishError, mobile.MobileError) as error:
         print("Registry smoke failed: " + str(error), file=sys.stderr)
         sys.exit(1)
     except Exception:

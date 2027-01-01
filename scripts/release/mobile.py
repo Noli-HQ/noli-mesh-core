@@ -7,11 +7,13 @@ publisher re-checks 16 KiB alignment and slice identity from the bytes it is
 about to upload, and a consumer can do the same from the bytes it downloaded.
 
 Command line (used by scripts/mobile/build-{ios,android}.sh and check-16k-controls.sh):
+  mobile.py abi
   mobile.py minimum {ios|android}
   mobile.py tags
   mobile.py aar OUT.aar MIN_SDK ABI=LIB.so... [--phase N]
 """
 
+import datetime
 import hashlib
 import io
 import json
@@ -164,6 +166,25 @@ MODINFO_END = bytes.fromhex("f932433186182072008242104116d8f2")
 UNPACKED_LIMIT = 1024 * 1024 * 1024
 DIGEST = re.compile(r"[0-9a-f]{64}")
 SHA = re.compile(r"[0-9a-f]{40}")
+PRERELEASE_TRACKS = ("canary", "nightly")
+_SEMVER_CORE = r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)"
+_SEMVER_PRERELEASE = r"(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)"
+_SEMVER_BUILD = r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)"
+BASE_VERSION = re.compile(_SEMVER_CORE + r"\Z")
+SEMVER = re.compile(_SEMVER_CORE + _SEMVER_PRERELEASE + "?" + _SEMVER_BUILD + r"?\Z")
+# Stable v* tags accept any SemVer except the reserved -canary / -nightly
+# prerelease track namespaces, keeping version <-> tag strictly bijective.
+STABLE_TAG = re.compile(
+    r"v" + _SEMVER_CORE + r"(?!-(?:canary|nightly)(?:[.+]|\Z))" + _SEMVER_PRERELEASE + "?" + _SEMVER_BUILD + r"?\Z"
+)
+PRERELEASE_VERSION = {
+    track: re.compile(_SEMVER_CORE + r"-" + track + r"\.([1-9][0-9]{7})\.([1-9][0-9]*)\Z")
+    for track in PRERELEASE_TRACKS
+}
+PRERELEASE_TAG = {
+    track: re.compile(track + r"-" + PRERELEASE_VERSION[track].pattern)
+    for track in PRERELEASE_TRACKS
+}
 
 
 class MobileError(Exception):
@@ -173,6 +194,79 @@ class MobileError(Exception):
 def require(condition, message):
     if not condition:
         raise MobileError(message)
+
+
+def _first_prerelease_id(version):
+    if not isinstance(version, str):
+        return None
+    before_build = version.split("+", 1)[0]
+    if "-" not in before_build:
+        return None
+    return before_build.split("-", 1)[1].split(".", 1)[0]
+
+
+def parse_prerelease_version(version, track=None):
+    """Validates a strict canary/nightly prerelease version and returns
+    (track, (major, minor, patch), yyyymmdd_int, run_number_int)."""
+    require(isinstance(version, str), "Prerelease version is invalid")
+    if track is not None:
+        require(track in PRERELEASE_TRACKS, "Unsupported prerelease track")
+        tracks = (track,)
+    else:
+        tracks = PRERELEASE_TRACKS
+    for candidate in tracks:
+        match = PRERELEASE_VERSION[candidate].fullmatch(version)
+        if match is None:
+            continue
+        base = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        date_str = match.group(4)
+        run_number = int(match.group(5))
+        try:
+            datetime.date(int(date_str[:4]), int(date_str[4:6]), int(date_str[6:8]))
+        except ValueError:
+            raise MobileError("Prerelease version contains an invalid UTC date") from None
+        return candidate, base, int(date_str), run_number
+    raise MobileError("Prerelease version is invalid")
+
+
+def prerelease_track(version):
+    """Returns the track name for a valid canary/nightly version, or None."""
+    first = _first_prerelease_id(version)
+    if first not in PRERELEASE_TRACKS:
+        return None
+    try:
+        track, _, _, _ = parse_prerelease_version(version, track=first)
+        return track
+    except MobileError:
+        return None
+
+
+def tag_for_version(version):
+    """Maps a release version to its unique GitHub Release tag (None for dry-run)."""
+    require(isinstance(version, str), "Version is invalid")
+    if version == DRY_RUN_VERSION:
+        return None
+    first = _first_prerelease_id(version)
+    if first in PRERELEASE_TRACKS:
+        track, _, _, _ = parse_prerelease_version(version, track=first)
+        return track + "-" + version
+    require(SEMVER.fullmatch(version) is not None, "Version is invalid")
+    return "v" + version
+
+
+def parse_release_tag(tag, track=None):
+    """Validates a release tag for stable (track=None) or a specific prerelease track.
+    Returns (version, track)."""
+    require(isinstance(tag, str), "Release tag is invalid")
+    if track is None:
+        require(STABLE_TAG.fullmatch(tag) is not None, "Not a supported stable release tag")
+        return tag[1:], None
+    require(track in PRERELEASE_TRACKS, "Unsupported prerelease track")
+    prefix = track + "-"
+    require(tag.startswith(prefix), "Release tag does not match track " + track)
+    version = tag[len(prefix):]
+    parse_prerelease_version(version, track=track)
+    return version, track
 
 
 def sha256(data):
@@ -607,6 +701,11 @@ def validate(manifest, archive, platform, version, tag, commit, abi, minimum=Non
 
 def main():
     args = sys.argv[1:]
+    if len(args) == 1 and args[0] == "abi":
+        header_path = Path(__file__).resolve().parents[2] / "bindings" / "c" / HEADER
+        require(header_path.is_file(), "Header " + HEADER + " is missing")
+        print(header_abi(header_path.read_bytes().replace(b"\r\n", b"\n")))
+        return
     if len(args) == 2 and args[0] == "minimum" and args[1] in MINIMUM:
         print(MINIMUM[args[1]])
         return
@@ -616,7 +715,7 @@ def main():
     phase = 0
     if len(args) >= 2 and args[-2] == "--phase":
         phase, args = int(args[-1]), args[:-2]
-    require(len(args) >= 4 and args[0] == "aar", "usage: mobile.py minimum {ios|android} | tags | aar OUT.aar MIN_SDK ABI=LIB.so... [--phase N]")
+    require(len(args) >= 4 and args[0] == "aar", "usage: mobile.py abi | minimum {ios|android} | tags | aar OUT.aar MIN_SDK ABI=LIB.so... [--phase N]")
     libraries = {}
     for spec in args[3:]:
         abi, path = spec.split("=", 1)
