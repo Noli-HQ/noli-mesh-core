@@ -181,10 +181,6 @@ PRERELEASE_VERSION = {
     track: re.compile(_SEMVER_CORE + r"-" + track + r"\.([1-9][0-9]{7})\.([1-9][0-9]*)\Z")
     for track in PRERELEASE_TRACKS
 }
-PRERELEASE_TAG = {
-    track: re.compile(track + r"-" + PRERELEASE_VERSION[track].pattern)
-    for track in PRERELEASE_TRACKS
-}
 
 
 class MobileError(Exception):

@@ -119,6 +119,11 @@ class NamespaceAndTagTest(unittest.TestCase):
         self.assertEqual(mobile.tag_for_version(CANARY_VERSION), CANARY_TAG)
         self.assertEqual(mobile.tag_for_version(NIGHTLY_VERSION), NIGHTLY_TAG)
         self.assertIsNone(mobile.tag_for_version(mobile.DRY_RUN_VERSION))
+        self.assertEqual(mobile.prerelease_track(CANARY_VERSION), "canary")
+        self.assertEqual(mobile.prerelease_track(NIGHTLY_VERSION), "nightly")
+        self.assertIsNone(mobile.prerelease_track("0.2.6"))
+        self.assertIsNone(mobile.prerelease_track("0.2.7-canary.20270230.1"))
+        self.assertIsNone(mobile.prerelease_track("0.2.7+build-canary"))
 
         self.assertEqual(mobile.parse_release_tag("v0.2.6"), ("0.2.6", None))
         self.assertEqual(mobile.parse_release_tag("v0.2.0-rc.10"), ("0.2.0-rc.10", None))
@@ -312,7 +317,7 @@ class PublishAndPruneTest(unittest.TestCase):
 
             # Extra unexpected desktop target dir in Canary dist/ is rejected.
             (root / "dist" / "darwin-amd64").mkdir()
-            with self.assertRaisesRegex(publish.PublishError, "Unexpected candidate directories"):
+            with self.assertRaisesRegex(publish.PublishError, "Unexpected candidate entries"):
                 publish.load_candidates(root, CANARY_TAG, COMMIT, version=CANARY_VERSION,
                                         desktop=True, desktop_targets=build.CANARY_TARGETS)
 
@@ -323,11 +328,11 @@ class PublishAndPruneTest(unittest.TestCase):
                                             desktop=True, desktop_targets=tuple(build.TARGETS))
             self.assertEqual(len(files), 17)
             # Dry run (desktop=False) rejects stray desktop directories in dist/.
-            with self.assertRaisesRegex(publish.PublishError, "Unexpected candidate directories"):
+            with self.assertRaisesRegex(publish.PublishError, "Unexpected candidate entries"):
                 publish.load_candidates(root, None, COMMIT, version=mobile.DRY_RUN_VERSION, desktop=False)
 
     def test_canary_release_notes_list_only_canary_targets(self):
-        notes = publish.release_description(build.CANARY_TARGETS, track="canary", version=CANARY_VERSION,
+        notes = publish.release_description(build.CANARY_TARGETS, track="canary",
                                             tag=CANARY_TAG, commit=COMMIT, ref_name="canary",
                                             run_url="https://github.com/Noli-HQ/noli-mesh-core/actions/runs/99")
         for present in ("darwin-arm64", "linux-amd64", "windows-amd64", "Uncertified prerelease", CANARY_TAG):
@@ -356,10 +361,13 @@ class PublishAndPruneTest(unittest.TestCase):
         with mock.patch.object(publish, "gh_api", return_value=make_result(0, stdout=prefix_list)):
             self.assertIsNone(publish.remote_tag_commit(CANARY_TAG))
 
-        # Non-404 API errors fail fast.
-        with mock.patch.object(publish, "gh_api", return_value=make_result(1, stderr=b"HTTP 500 Internal Server Error")):
-            with self.assertRaises(publish.PublishError):
-                publish.remote_tag_commit(CANARY_TAG)
+        # Non-404 API errors fail fast, even if stderr mentions "404" in an ID or timestamp.
+        for stderr in (b"HTTP 500 Internal Server Error", b"HTTP 500: request id 40412345 failed",
+                       b"HTTP 403: resource not found in policy"):
+            with self.subTest(stderr=stderr):
+                with mock.patch.object(publish, "gh_api", return_value=make_result(1, stderr=stderr)):
+                    with self.assertRaises(publish.PublishError):
+                        publish.remote_tag_commit(CANARY_TAG)
 
     def test_publish_prerelease_end_to_end_and_recovery_paths(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -519,6 +527,64 @@ class PublishAndPruneTest(unittest.TestCase):
                 with self.assertRaisesRegex(publish.PublishError, "promote workflow changes to main first"):
                     publish.publish_prerelease("canary", CANARY_TAG, root=root)
 
+            # 7. Partial existing draft recovery uploads only missing assets; byte conflict rejects.
+            existing_name = sorted(expected)[0]
+            partial_uploads = []
+
+            def fake_partial_gh(*args):
+                if args[:2] == ("release", "view"):
+                    return make_result(0, stdout=json.dumps({
+                        "isDraft": True, "isPrerelease": True, "targetCommitish": head,
+                        "assets": [{"name": existing_name}],
+                    }).encode())
+                if args[:2] == ("release", "download"):
+                    out_dir = Path(args[args.index("--dir") + 1])
+                    if "--clobber" in args:
+                        for name, data in expected.items():
+                            (out_dir / name).write_bytes(data)
+                    else:
+                        (out_dir / existing_name).write_bytes(expected[existing_name])
+                    return make_result(0)
+                if args[:2] == ("release", "upload"):
+                    partial_uploads.append([Path(p).name for p in args[3:]])
+                    return make_result(0)
+                if args[:2] == ("release", "edit"):
+                    published_state["done"] = True
+                    return make_result(0)
+                raise AssertionError("Unexpected gh call: " + repr(args))
+
+            published_state["done"] = False
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(publish, "RETRY_DELAY", 0), \
+                    mock.patch.object(publish, "gh_run", side_effect=fake_partial_gh), \
+                    mock.patch.object(publish, "gh_api", side_effect=fake_gh_api):
+                publish.publish_prerelease("canary", CANARY_TAG, root=root)
+            self.assertEqual(len(partial_uploads), 1)
+            self.assertNotIn(existing_name, partial_uploads[0])
+            self.assertEqual(len(partial_uploads[0]), len(expected) - 1)
+
+            # Asset byte conflict on existing prerelease (e.g., "Re-run all jobs") must fail closed.
+            def fake_conflict_gh(*args):
+                if args[:2] == ("release", "view"):
+                    return make_result(0, stdout=json.dumps({
+                        "isDraft": False, "isPrerelease": True, "targetCommitish": head,
+                        "assets": [{"name": name} for name in sorted(expected)],
+                    }).encode())
+                if args[:2] == ("release", "download"):
+                    out_dir = Path(args[args.index("--dir") + 1])
+                    for name, data in expected.items():
+                        (out_dir / name).write_bytes(b"tampered" if name == existing_name else data)
+                    return make_result(0)
+                raise AssertionError("Unexpected gh call: " + repr(args))
+
+            published_state["done"] = True
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(publish, "RETRY_DELAY", 0), \
+                    mock.patch.object(publish, "gh_run", side_effect=fake_conflict_gh), \
+                    mock.patch.object(publish, "gh_api", side_effect=fake_gh_api):
+                with self.assertRaisesRegex(publish.PublishError, "Immutable release asset conflict"):
+                    publish.publish_prerelease("canary", CANARY_TAG, root=root)
+
     def test_select_prunable_releases_isolation_and_draft_safety(self):
         releases = [
             # Stable and rc releases must never be touched.
@@ -553,11 +619,38 @@ class PublishAndPruneTest(unittest.TestCase):
         self.assertEqual(publish.select_prunable_releases(releases, "canary", 10, "canary-0.2.7-canary.20261201.1", latest_tag="v0.2.6"),
                          ([], []))
 
-        # Stale rerun of run #1 (still present) protects #1 without displacing #3..#12 (keeps top 10 + current).
-        pub_del_old, _ = publish.select_prunable_releases(releases, "canary", 10, "canary-0.2.7-canary.20270101.1", latest_tag="v0.2.6")
-        self.assertEqual(pub_del_old, ["canary-0.2.7-canary.20270101.2"])
+        # Stale rerun of an older release outside the newest 10 still enforces newest-10 retention.
+        nightly_11 = [
+            {"id": 200 + run, "tag_name": f"nightly-0.2.7-nightly.202701{run:02d}.{run}",
+             "draft": False, "prerelease": True, "published_at": f"2027-01-{run:02d}T00:00:00Z"}
+            for run in range(1, 12)
+        ]
+        oldest_nightly = "nightly-0.2.7-nightly.20270101.1"
+        pub_del_old, _ = publish.select_prunable_releases(nightly_11, "nightly", 10, oldest_nightly, latest_tag="v0.2.6")
+        self.assertEqual(pub_del_old, [oldest_nightly])
 
-    def test_prune_prereleases_pagination_and_residual_tag_cleanup(self):
+        # Retention orders newest-first across dates and base versions (YYYYMMDD, then run_number).
+        cross_date = [
+            {"id": 1, "tag_name": "canary-0.2.7-canary.20261231.99", "draft": False, "prerelease": True, "published_at": "2026-12-31T23:00:00Z"},
+            {"id": 2, "tag_name": "canary-0.3.0-canary.20270102.1", "draft": False, "prerelease": True, "published_at": "2027-01-02T01:00:00Z"},
+            {"id": 3, "tag_name": "canary-0.2.7-canary.20270101.5", "draft": False, "prerelease": True, "published_at": "2027-01-01T05:00:00Z"},
+        ]
+        pub_cross, _ = publish.select_prunable_releases(cross_date, "canary", 2, "canary-0.3.0-canary.20270102.1")
+        self.assertEqual(pub_cross, ["canary-0.2.7-canary.20261231.99"])
+
+    def test_prune_cli_and_pagination_and_residual_tag_cleanup(self):
+        self.assertEqual(publish.parse_cli(["prune", "--track", "canary", "--tag", CANARY_TAG]),
+                         ("prune", "canary", CANARY_TAG, 10))
+        self.assertEqual(publish.parse_cli(["prune", "--track", "nightly", "--tag", NIGHTLY_TAG, "--keep", "5"]),
+                         ("prune", "nightly", NIGHTLY_TAG, 5))
+        for bad_args in (
+            ["prune", "--track", "canary"],
+            ["prune", "--track", "canary", "--tag", CANARY_TAG, "--keep", "0"],
+            ["prune", "--track", "canary", "--tag", CANARY_TAG, "--keep", "5", "--keep", "10"],
+        ):
+            with self.subTest(args=bad_args), self.assertRaises(publish.PublishError):
+                publish.parse_cli(bad_args)
+
         page1 = [{"id": 100 + r, "tag_name": f"canary-0.2.7-canary.20270101.{r}", "draft": False, "prerelease": True,
                   "published_at": f"2027-01-01T00:{r:02d}:00Z"} for r in range(1, 3)]
         page2 = [{"id": 103, "tag_name": "canary-0.2.7-canary.20270101.3", "draft": False, "prerelease": True,
@@ -565,12 +658,17 @@ class PublishAndPruneTest(unittest.TestCase):
                  {"id": 500, "tag_name": "canary-0.2.7-canary.20270101.99", "draft": True, "prerelease": True,
                   "created_at": "2027-01-01T00:00:00Z"}]
         slurped = json.dumps([page1, page2]).encode()
-        deleted_releases = []
+        gh_calls = []
         api_calls = []
 
-        def fake_gh(*args):
-            deleted_releases.append(args)
-            return b""
+        # Case 1: gh release delete removes release then fails on tag step; residual DELETE returns 422 "Reference does not exist".
+        def fake_gh_run(*args):
+            gh_calls.append(args)
+            if args[:2] == ("release", "delete"):
+                return make_result(1, stderr=b"failed to delete tag")
+            if args[:2] == ("release", "view"):
+                return make_result(1, stderr=b"release not found")
+            raise AssertionError("Unexpected gh call: " + repr(args))
 
         def fake_gh_api(*args):
             api_calls.append(args)
@@ -579,11 +677,12 @@ class PublishAndPruneTest(unittest.TestCase):
             if args[0].endswith("/releases/latest"):
                 return make_result(0, stdout=json.dumps({"tag_name": "v0.2.6"}).encode())
             if args[0].endswith("/git/ref/tags/canary-0.2.7-canary.20270101.1"):
-                # Simulate leftover git tag after release deletion.
                 return make_result(0, stdout=json.dumps({
                     "ref": "refs/tags/canary-0.2.7-canary.20270101.1",
                     "object": {"type": "commit", "sha": COMMIT},
                 }).encode())
+            if args == ("-X", "DELETE", "repos/" + publish.REPOSITORY + "/git/refs/tags/canary-0.2.7-canary.20270101.1"):
+                return make_result(1, stderr=b"gh: Reference does not exist (HTTP 422)")
             if args[:2] == ("-X", "DELETE"):
                 return make_result(0)
             raise AssertionError("Unexpected api call: " + repr(args))
@@ -596,12 +695,36 @@ class PublishAndPruneTest(unittest.TestCase):
             "GITHUB_TOKEN": "tok",
         }
         with mock.patch.dict(os.environ, env, clear=True), \
-                mock.patch.object(publish, "gh", side_effect=fake_gh), \
+                mock.patch.object(publish, "gh_run", side_effect=fake_gh_run), \
                 mock.patch.object(publish, "gh_api", side_effect=fake_gh_api):
             publish.prune_prereleases("canary", "canary-0.2.7-canary.20270101.3", keep=2)
-        self.assertEqual(deleted_releases, [("release", "delete", "canary-0.2.7-canary.20270101.1", "--cleanup-tag", "--yes")])
+        self.assertIn(("release", "delete", "canary-0.2.7-canary.20270101.1", "--cleanup-tag", "--yes"), gh_calls)
         self.assertIn(("-X", "DELETE", "repos/" + publish.REPOSITORY + "/git/refs/tags/canary-0.2.7-canary.20270101.1"), api_calls)
         self.assertIn(("-X", "DELETE", "repos/" + publish.REPOSITORY + "/releases/500"), api_calls)
+
+        # Case 2: If release delete failed and the release STILL exists, never delete its git tag.
+        api_calls_live = []
+        def fake_gh_run_live(*args):
+            if args[:2] == ("release", "delete"):
+                return make_result(1, stderr=b"HTTP 500")
+            if args[:2] == ("release", "view"):
+                return make_result(0, stdout=b'{"id":"R_1"}')
+            raise AssertionError("Unexpected gh call: " + repr(args))
+
+        def fake_gh_api_live(*args):
+            api_calls_live.append(args)
+            if args[:2] == ("--paginate", "--slurp"):
+                return make_result(0, stdout=slurped)
+            if args[0].endswith("/releases/latest"):
+                return make_result(0, stdout=json.dumps({"tag_name": "v0.2.6"}).encode())
+            raise AssertionError("Unexpected api call: " + repr(args))
+
+        with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(publish, "gh_run", side_effect=fake_gh_run_live), \
+                mock.patch.object(publish, "gh_api", side_effect=fake_gh_api_live):
+            with self.assertRaisesRegex(publish.PublishError, "Unable to delete pruned prerelease"):
+                publish.prune_prereleases("canary", "canary-0.2.7-canary.20270101.3", keep=2)
+        self.assertFalse(any(c[:2] == ("-X", "DELETE") for c in api_calls_live))
 
 
 class SmokeAndConsumerTest(unittest.TestCase):
@@ -734,7 +857,7 @@ class WorkflowSanityTest(unittest.TestCase):
         for line in shared_text.splitlines():
             stripped = line.lstrip()
             indent = len(line) - len(stripped)
-            if stripped.startswith("run:"):
+            if stripped.startswith(("run:", "- run:")):
                 in_run = True
                 run_indent = indent
                 self.assertNotIn("${{", stripped, "Expression interpolated directly in run: " + line)

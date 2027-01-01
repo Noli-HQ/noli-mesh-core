@@ -32,7 +32,7 @@ DESKTOP_CONTRACTS = {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi
 DRY_RUN_VERSION = mobile.DRY_RUN_VERSION
 
 
-def release_description(desktop_targets=None, track=None, version=None, tag=None, commit=None, ref_name=None, run_url=None):
+def release_description(desktop_targets=None, track=None, tag=None, commit=None, ref_name=None, run_url=None):
     targets = tuple(TARGETS) if desktop_targets is None else tuple(desktop_targets)
     macos = [(t, MACOS_MINIMUM[t]) for t in targets if t in MACOS_MINIMUM]
     windows = [(t, WINDOWS_MINIMUM[t]) for t in targets if t in WINDOWS_MINIMUM]
@@ -224,7 +224,7 @@ def load_candidates(root, tag, commit, version=None, desktop=True, desktop_targe
     expected_dirs = set(selected_desktop) | set(mobile.PLATFORMS)
     if dist_dir.is_dir():
         found_dirs = {entry.name for entry in dist_dir.iterdir()}
-        require(found_dirs <= expected_dirs, "Unexpected candidate directories in dist")
+        require(found_dirs <= expected_dirs, "Unexpected candidate entries in dist")
     abi = source_abi(root)
     manifests = []
     files = []
@@ -322,8 +322,11 @@ def _is_release_not_found(result):
 
 
 def _is_api_not_found(result):
-    stderr = _stderr_lower(result)
-    return "404" in stderr or "not found" in stderr
+    return re.search(r"\bhttp 404\b", _stderr_lower(result)) is not None
+
+
+def _is_ref_missing(result):
+    return _is_api_not_found(result) or "reference does not exist" in _stderr_lower(result)
 
 
 def _is_workflow_scope_denied(result):
@@ -464,7 +467,7 @@ def select_prunable_releases(releases, track, keep, current_tag, latest_tag=None
         return [], []
 
     published.sort(reverse=True)
-    kept = {item[3] for item in published[:keep]} | {current_tag}
+    kept = {item[3] for item in published[:keep]}
     published_to_delete = [item[3] for item in published if item[3] not in kept]
     return published_to_delete, sorted(draft_ids)
 
@@ -532,7 +535,7 @@ def publish_prerelease(track, tag, root=None):
     server_url = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
     run_id = os.environ.get("GITHUB_RUN_ID", "")
     run_url = (server_url + "/" + REPOSITORY + "/actions/runs/" + run_id) if re.fullmatch(r"[0-9]+", run_id) else None
-    notes = release_description(desktop_targets, track=track, version=version, tag=tag, commit=commit,
+    notes = release_description(desktop_targets, track=track, tag=tag, commit=commit,
                                 ref_name=os.environ.get("GITHUB_REF_NAME"), run_url=run_url)
     title = track.capitalize() + " " + version
 
@@ -596,10 +599,17 @@ def prune_prereleases(track, tag, keep=10):
         releases, track, keep, tag, latest_tag=latest_tag
     )
     for old_tag in published_to_delete:
-        gh("release", "delete", old_tag, "--cleanup-tag", "--yes")
+        del_rel = gh_run("release", "delete", old_tag, "--cleanup-tag", "--yes")
+        release_gone = del_rel.returncode == 0 or _is_release_not_found(del_rel)
+        if not release_gone:
+            # gh release delete removes the release before its tag; if it failed on
+            # the tag step, the release is already gone and we still clean up the ref.
+            check = gh_run("release", "view", old_tag, "--json", "id")
+            release_gone = check.returncode != 0 and _is_release_not_found(check)
+        require(release_gone, "Unable to delete pruned prerelease; details withheld")
         if remote_tag_commit(old_tag) is not None:
             del_ref = gh_api("-X", "DELETE", "repos/" + REPOSITORY + "/git/refs/tags/" + old_tag)
-            require(del_ref.returncode == 0 or _is_api_not_found(del_ref), "Unable to delete pruned release tag")
+            require(del_ref.returncode == 0 or _is_ref_missing(del_ref), "Unable to delete pruned release tag")
         print("Pruned prerelease " + old_tag)
     for draft_id in draft_ids_to_delete:
         del_draft = gh_api("-X", "DELETE", "repos/" + REPOSITORY + "/releases/" + str(draft_id))
@@ -616,7 +626,7 @@ def parse_cli(argv):
         return ("dry-run",)
     if argv[0] == "prune":
         track = tag = None
-        keep = 10
+        keep = None
         index = 1
         while index < len(argv):
             key = argv[index]
@@ -626,14 +636,14 @@ def parse_cli(argv):
                 track = value
             elif key == "--tag" and tag is None:
                 tag = value
-            elif key == "--keep":
+            elif key == "--keep" and keep is None:
                 require(re.fullmatch(r"[1-9][0-9]*", value) is not None, "Invalid --keep value")
                 keep = int(value)
             else:
                 raise PublishError("Invalid prune arguments")
             index += 2
         require(track is not None and tag is not None, "prune requires --track and --tag")
-        return ("prune", track, tag, keep)
+        return ("prune", track, tag, 10 if keep is None else keep)
     if len(argv) == 4:
         opts = {}
         for index in (0, 2):

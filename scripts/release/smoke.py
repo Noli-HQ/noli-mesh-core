@@ -21,7 +21,7 @@ import time
 
 from build import ReleaseError, desktop_targets_for, executable_name
 import mobile
-from publish import DESKTOP_CONTRACTS, GitHub, PublishError, SHA_PATTERN, TAG_PATTERN, release_contracts, require, source_abi, validate_archive
+from publish import DESKTOP_CONTRACTS, GitHub, PublishError, SHA_PATTERN, release_contracts, require, source_abi, validate_archive
 
 WINDOWS = platform.system() == "Windows"
 if WINDOWS:
