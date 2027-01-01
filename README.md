@@ -196,12 +196,27 @@ Both run `scripts/mobile/check-symbols.sh`, which fails unless the library's glo
 
 ## Tagged packages
 
-**Publish through CI, not a local upload.** Push a semver tag (`v0.1.0`, including semver prerelease/build-metadata forms). The release workflow validates the tag, runs CI and the VPN MTU gate, builds all eight targets, revalidates every package, uploads a draft release's assets, downloads and byte-compares them, then publishes the GitHub Release. Only the publisher job has `contents: write`; all others use `contents: read`. No Apple credentials or external secret is required. Post-publication native desktop smokes and mobile consumer verification download public release assets.
+**Publish through CI, not a local upload.** Push a semver tag (`v0.1.0`, including semver prerelease/build-metadata forms other than the reserved `-canary` and `-nightly` track identifiers). The release workflow validates the tag, runs CI and the VPN MTU gate, builds all eight targets, revalidates every package, uploads a draft release's assets, downloads and byte-compares them, then publishes the GitHub Release. Only the publisher job has `contents: write`; all others use `contents: read`. No Apple credentials or external secret is required. Post-publication native desktop smokes and mobile consumer verification download public release assets.
 
-Public download base (version excludes the `v`):
+### Prerelease tracks (Nightly and Canary)
+
+Manual pointer-branch prerelease tracks build and publish uncertified GitHub **prereleases** (`--prerelease --latest=false`, never touching `/releases/latest`) without auto-building on `staging` pushes or a cron schedule:
+
+| Track | Trigger | Version & Tag | Targets | Retention |
+| --- | --- | --- | --- | --- |
+| **Stable** (`release.yml`) | Push `v*.*.*` tag | `<version>`, tag `v<version>` | 6 desktop + `ios`, `android` (8 targets) | Permanent |
+| **Nightly** (`nightly.yml`) | Force-push `nightly` branch or `workflow_dispatch` | `<base>-nightly.YYYYMMDD.<run_number>`, tag `nightly-<version>` | 6 desktop + `ios`, `android` (8 targets) | Newest 10 `nightly-*` |
+| **Canary** (`canary.yml`) | Force-push `canary` branch or `workflow_dispatch` | `<base>-canary.YYYYMMDD.<run_number>`, tag `canary-<version>` | 3 desktop (`darwin-arm64`, `linux-amd64`, `windows-amd64`) + `ios`, `android` (5 targets) | Newest 10 `canary-*` |
+
+- **Base version:** Derived as `max(next patch after highest vX.Y.Z tag, highest X.Y.Z heading in CHANGELOG.md)`, or overridden via `workflow_dispatch`'s `base_version` input (strict `X.Y.Z` strictly greater than the latest stable tag).
+- **Qualification trade-off:** Nightly and Canary skip the 30-minute Intel 24-cycle race suite (`ci.yml`) and 15-minute privileged Linux VPN MTU gate (`vpn-mtu-release.sh`) for fast rapid-dev turnaround. Because pointer branches and `workflow_dispatch` can target any branch commit, prereleases are uncertified; they still enforce `scripts/release` unit tests, release-tagged builds, Mach-O/PE/SBOM/notice checks, mobile pin-test/symbol/16 KiB/link gates, publisher byte-for-byte re-verification, and live post-publish desktop + mobile consumer smokes.
+- **Concurrency, reruns & retention:** Each track has its own `cancel-in-progress: true` concurrency group (a manual `workflow_dispatch` cancels an in-flight pointer-branch run on that track). A cancelled or failed post-publish smoke can leave a prerelease published without passing smoke and skips pruning. Prefer starting a new dispatch rather than "Re-run all jobs" after publication ("Re-run failed jobs" preserves the original stamped tag). Pruning runs after both smoke jobs pass, deletes only that track's excess prereleases (never `v*` or the other track), and causes pruned tags to return HTTP 404 unless cached—track pins are temporary and must never ship in a stable consumer release.
+- **Consumer contract & rollout:** Prerelease assets use download base `https://github.com/Noli-HQ/noli-mesh-core/releases/download/<tag>/` (`nightly-*` or `canary-*`) with the exact same `schema_version: 1` manifest and archive layout. Desktop consumers pinning a prerelease track must derive the download URL from the pinned `tag` rather than assuming `v<version>`, and Canary omits `darwin-amd64`, `linux-arm64`, and `windows-arm64` (so universal macOS or ARM desktop builds require Nightly or Stable). The reference mobile consumer (`scripts/release/mobile_consumer.py` + `scripts/release/mobile.py`) pins and fetches stable, nightly, and canary locks cleanly. `workflow_dispatch` appears in the GitHub UI once `canary.yml`/`nightly.yml` reach `main`; if GitHub refuses `GITHUB_TOKEN` tag creation on a commit with workflow-file diffs relative to `main`, promote workflow changes to `main` first.
+
+Public download base (stable excludes the `v` in `version`; prerelease tracks use `<tag>` directly):
 
 ```text
-https://github.com/Noli-HQ/noli-mesh-core/releases/download/v<version>/
+https://github.com/Noli-HQ/noli-mesh-core/releases/download/<tag>/
 ```
 
 Assets: `manifest.json`, plus each pair below:

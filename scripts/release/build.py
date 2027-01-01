@@ -24,6 +24,27 @@ ROOT = Path(__file__).resolve().parents[2]
 TARGETS = {"darwin-arm64": ("darwin", "arm64"), "darwin-amd64": ("darwin", "amd64"), "linux-amd64": ("linux", "amd64"),
            "linux-arm64": ("linux", "arm64"), "windows-amd64": ("windows", "amd64"),
            "windows-arm64": ("windows", "arm64")}
+# Canary prereleases build the fast 3-desktop subset (plus both mobile platforms);
+# Nightly and Stable build all 6 desktop targets plus both mobile platforms.
+CANARY_TARGETS = ("darwin-arm64", "linux-amd64", "windows-amd64")
+BUILD_RUNNERS = {
+    "darwin-arm64": "macos-15",
+    "darwin-amd64": "macos-15-intel",
+    "linux-amd64": "ubuntu-22.04",
+    "linux-arm64": "ubuntu-22.04-arm",
+    "windows-amd64": "ubuntu-22.04",
+    "windows-arm64": "ubuntu-22.04",
+    "ios": "macos-15",
+    "android": "ubuntu-22.04",
+}
+SMOKE_RUNNERS = {
+    "darwin-arm64": "macos-15",
+    "darwin-amd64": "macos-15-intel",
+    "linux-amd64": "ubuntu-22.04",
+    "linux-arm64": "ubuntu-22.04-arm",
+    "windows-amd64": "windows-2022",
+    "windows-arm64": "windows-11-arm",
+}
 # Targets built on another host, as (GOHOSTOS, GOHOSTARCH). The Windows helpers are
 # pure Go (cgo off), so they cross-compile with the release Go 1.27 image on Linux.
 # The build can't run them; it checks the embedded version and the PE header
@@ -48,7 +69,9 @@ PLATFORM_MACOS = 1
 # Windows 11 (arm64).
 WINDOWS_MINIMUM = {"windows-amd64": "10.0", "windows-arm64": "10.0"}
 PE_MACHINE = {"amd64": 0x8664, "arm64": 0xAA64}
-TAG = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\Z')
+TAG = mobile.STABLE_TAG
+STRICT_STABLE_TAG = re.compile(r"v" + mobile.BASE_VERSION.pattern)
+CHANGELOG_HEADING = re.compile(r"^## (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\s*$")
 NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|authors)([._-].*)?$", re.I)
 # desktop_ipc 9 and state 3 add canonical InstanceID-keyed peers, tandem
 # LAN-direct transport + trust/pairing-window controls, and self-hosted
@@ -68,11 +91,20 @@ class ReleaseError(Exception):
     pass
 
 
-def run(args, env=None):
+def desktop_targets_for(track=None):
+    """Ordered desktop target names for stable (track=None) or a prerelease track."""
+    if track is None or track == "nightly":
+        return tuple(TARGETS)
+    if track == "canary":
+        return CANARY_TARGETS
+    raise ReleaseError("Unsupported release track")
+
+
+def run(args, env=None, cwd=None):
     # Captured diagnostics may contain private module URLs or credentials. Never
     # surface them, nor arbitrary environment or command argument values.
     try:
-        result = subprocess.run(args, cwd=ROOT, stdout=subprocess.PIPE,
+        result = subprocess.run(args, cwd=ROOT if cwd is None else cwd, stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, check=False, env=env)
     except OSError:
         raise ReleaseError("Required release command is unavailable") from None
@@ -299,21 +331,132 @@ def archive_bytes(files):
     return output.getvalue()
 
 
-def release_identity():
+def release_identity(root=ROOT):
     """(tag, commit, created) of the checked-out tagged CI release source."""
     tag = (os.environ.get("GITHUB_REF_NAME", "") if os.environ.get("GITHUB_REF_TYPE") == "tag" else "")
     commit = os.environ.get("GITHUB_SHA", "")
-    if not TAG.fullmatch(tag) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+    try:
+        mobile.parse_release_tag(tag, track=None)
+    except mobile.MobileError as error:
+        raise ReleaseError("A supported CI release tag and full source commit are required") from None
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
         raise ReleaseError("A supported CI release tag and full source commit are required")
-    if run(["git", "rev-parse", "HEAD"]).strip() != commit:
+    if run(["git", "rev-parse", "HEAD"], cwd=root).strip() != commit:
         raise ReleaseError("CI source commit differs from checked-out source")
-    if run(["git", "rev-parse", "refs/tags/" + tag + "^{commit}"]).strip() != commit:
+    if run(["git", "rev-parse", "refs/tags/" + tag + "^{commit}"], cwd=root).strip() != commit:
         raise ReleaseError("Release tag differs from checked-out source")
-    return tag, commit, commit_time(commit)
+    return tag, commit, commit_time(commit, root=root)
 
 
-def commit_time(commit):
-    return datetime.datetime.fromtimestamp(int(run(["git", "show", "-s", "--format=%ct", commit]).strip()),
+def prerelease_identity(track, tag, root=ROOT):
+    """(version, tag, commit, created) of a canary/nightly branch prerelease build."""
+    if track not in mobile.PRERELEASE_TRACKS:
+        raise ReleaseError("Unsupported prerelease track")
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    if event not in ("push", "workflow_dispatch"):
+        raise ReleaseError("Prerelease build requires push or workflow_dispatch")
+    if os.environ.get("GITHUB_REF_TYPE") != "branch":
+        raise ReleaseError("Prerelease build must run from a branch, not a tag")
+    if event == "push" and os.environ.get("GITHUB_REF") != "refs/heads/" + track:
+        raise ReleaseError("Prerelease push build must run from the " + track + " branch")
+    try:
+        version, _ = mobile.parse_release_tag(tag, track=track)
+    except mobile.MobileError as error:
+        raise ReleaseError(str(error)) from None
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ReleaseError("Prerelease build requires the full lowercase source commit SHA")
+    if run(["git", "rev-parse", "HEAD"], cwd=root).strip() != commit:
+        raise ReleaseError("CI source commit differs from checked-out source")
+    return version, tag, commit, commit_time(commit, root=root)
+
+
+def latest_stable_tag_version(root=ROOT):
+    """Highest strict vX.Y.Z tag across the repository; fails if none are present."""
+    versions = []
+    for line in run(["git", "tag", "--list", "v*.*.*"], cwd=root).splitlines():
+        match = STRICT_STABLE_TAG.fullmatch(line.strip())
+        if match:
+            versions.append((int(match.group(1)), int(match.group(2)), int(match.group(3))))
+    if not versions:
+        raise ReleaseError("No stable vX.Y.Z release tags found in repository")
+    return max(versions)
+
+
+def derive_base_version(root=ROOT, override=None):
+    """Base X.Y.Z version for prereleases: max(next patch after latest vX.Y.Z tag,
+    highest strict X.Y.Z heading in CHANGELOG.md), or a strictly greater override."""
+    latest = latest_stable_tag_version(root=root)
+    if override is not None:
+        if not isinstance(override, str) or not mobile.BASE_VERSION.fullmatch(override):
+            raise ReleaseError("Override base version must be strict X.Y.Z")
+        parsed = tuple(int(part) for part in override.split("."))
+        if parsed <= latest:
+            raise ReleaseError("Override base version must be greater than the latest stable release")
+        return override
+    candidate = (latest[0], latest[1], latest[2] + 1)
+    changelog = Path(root) / "CHANGELOG.md"
+    if changelog.is_file():
+        for line in changelog.read_text(encoding="utf-8").splitlines():
+            match = CHANGELOG_HEADING.fullmatch(line)
+            if match:
+                parsed = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+                if parsed > candidate:
+                    candidate = parsed
+    return "%d.%d.%d" % candidate
+
+
+def stamp_prerelease(track, base_override=None, root=ROOT, today=None):
+    """Computes prerelease version, tag, ABI and CI matrices for one track run."""
+    if track not in mobile.PRERELEASE_TRACKS:
+        raise ReleaseError("Unsupported prerelease track")
+    event = os.environ.get("GITHUB_EVENT_NAME", "")
+    if event not in ("push", "workflow_dispatch"):
+        raise ReleaseError("Prerelease stamp requires push or workflow_dispatch")
+    if os.environ.get("GITHUB_REF_TYPE") != "branch":
+        raise ReleaseError("Prerelease stamp must run from a branch, not a tag")
+    if event == "push" and os.environ.get("GITHUB_REF") != "refs/heads/" + track:
+        raise ReleaseError("Prerelease push must run from the " + track + " branch")
+    commit = os.environ.get("GITHUB_SHA", "")
+    if not re.fullmatch(r"[0-9a-f]{40}", commit):
+        raise ReleaseError("Prerelease stamp requires the full lowercase source commit SHA")
+    if run(["git", "rev-parse", "HEAD"], cwd=root).strip() != commit:
+        raise ReleaseError("CI source commit differs from checked-out source")
+    run_number = os.environ.get("GITHUB_RUN_NUMBER", "")
+    if not re.fullmatch(r"[1-9][0-9]*", run_number):
+        raise ReleaseError("Prerelease stamp requires a positive integer GITHUB_RUN_NUMBER")
+    base = derive_base_version(root=root, override=base_override)
+    date_str = today if today is not None else datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d")
+    version = base + "-" + track + "." + date_str + "." + run_number
+    tag = track + "-" + version
+    try:
+        mobile.parse_release_tag(tag, track=track)
+    except mobile.MobileError as error:
+        raise ReleaseError(str(error)) from None
+    try:
+        header = (Path(root) / "bindings" / "c" / mobile.HEADER).read_bytes().replace(b"\r\n", b"\n")
+        abi = mobile.header_abi(header)
+    except (OSError, mobile.MobileError):
+        raise ReleaseError("Unable to read mobile C ABI version") from None
+    desktop_targets = desktop_targets_for(track)
+    build_matrix = [{"target": target, "runner": BUILD_RUNNERS[target]} for target in desktop_targets] + [
+        {"target": name, "runner": BUILD_RUNNERS[name]} for name in mobile.PLATFORMS
+    ]
+    desktop_smoke_matrix = [{"target": target, "runner": SMOKE_RUNNERS[target]} for target in desktop_targets]
+    return {
+        "track": track,
+        "base": base,
+        "version": version,
+        "tag": tag,
+        "source_commit": commit,
+        "mobile_c_abi": abi,
+        "build_matrix": build_matrix,
+        "desktop_smoke_matrix": desktop_smoke_matrix,
+    }
+
+
+def commit_time(commit, root=ROOT):
+    return datetime.datetime.fromtimestamp(int(run(["git", "show", "-s", "--format=%ct", commit], cwd=root).strip()),
                                            datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
@@ -401,16 +544,50 @@ def windows_executable_minimum(data, goarch):
     return "%d.%d" % subsystem_version
 
 
+def parse_cli(argv):
+    usage = ("Usage: build.py {" + "|".join(TARGETS) + "} [--track {canary|nightly} --tag TAG]"
+             " | build.py stamp {canary|nightly} [--base X.Y.Z] | build.py tags")
+    if argv == ["tags"]:
+        return ("tags",)
+    if argv and argv[0] == "stamp":
+        if len(argv) == 2 and argv[1] in mobile.PRERELEASE_TRACKS:
+            return ("stamp", argv[1], None)
+        if len(argv) == 4 and argv[1] in mobile.PRERELEASE_TRACKS and argv[2] == "--base":
+            return ("stamp", argv[1], argv[3])
+        raise ReleaseError(usage)
+    if len(argv) == 1 and argv[0] in TARGETS:
+        return ("build", argv[0], None, None)
+    if len(argv) == 5 and argv[0] in TARGETS:
+        target = argv[0]
+        opts = {}
+        for index in (1, 3):
+            key, value = argv[index], argv[index + 1]
+            if key not in ("--track", "--tag") or key in opts:
+                raise ReleaseError(usage)
+            opts[key] = value
+        return ("build", target, opts["--track"], opts["--tag"])
+    raise ReleaseError(usage)
+
+
 def main():
-    if len(sys.argv) == 2 and sys.argv[1] == "tags":
+    parsed = parse_cli(sys.argv[1:])
+    if parsed[0] == "tags":
         print(DESKTOP_TAG_ARG)
         return
-    if len(sys.argv) != 2 or sys.argv[1] not in TARGETS:
-        raise ReleaseError("Usage: build.py {" + "|".join(TARGETS) + "} | build.py tags")
-    target = sys.argv[1]
+    if parsed[0] == "stamp":
+        _, track, base_override = parsed
+        print(json.dumps(stamp_prerelease(track, base_override=base_override), sort_keys=True, separators=(",", ":")))
+        return
+    _, target, track, prerelease_tag = parsed
     goos, goarch = TARGETS[target]
     host = CROSS_HOSTS.get(target, (goos, goarch))
-    tag, commit, created = release_identity()
+    if track is None:
+        tag, commit, created = release_identity()
+        version = tag[1:]
+    else:
+        if target not in desktop_targets_for(track):
+            raise ReleaseError("Target " + target + " is not enabled for track " + track)
+        version, tag, commit, created = prerelease_identity(track, prerelease_tag)
     machine = {"aarch64": "arm64", "arm64": "arm64", "amd64": "amd64", "x86_64": "amd64"}.get(platform.machine().lower())
     if (platform.system().lower(), machine) != host:
         raise ReleaseError("Release target must build on its release runner")
@@ -432,7 +609,6 @@ def main():
         raise ReleaseError("Cross-compiled helpers must build without cgo")
     if environment["CGO_ENABLED"] not in ("0", "1"):
         raise ReleaseError("Invalid cgo build setting")
-    version = tag[1:]
     flags = module_flags + tag_flags + ["-trimpath", "-buildvcs=false", "-ldflags", "-s -w -X main.version=" + version]
     with tempfile.TemporaryDirectory(prefix="noli-mesh-release-") as temporary:
         executable = Path(temporary) / executable_name(target)
@@ -500,7 +676,7 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except ReleaseError as error:
+    except (ReleaseError, mobile.MobileError) as error:
         print("Release artifact build failed: " + str(error), file=sys.stderr)
         sys.exit(1)
     except (OSError, ValueError, KeyError, TypeError, IndexError):

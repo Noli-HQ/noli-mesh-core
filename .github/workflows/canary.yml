@@ -1,0 +1,25 @@
+name: Canary
+on:
+  push:
+    branches: [canary]
+  workflow_dispatch:
+    inputs:
+      base_version:
+        description: Optional base X.Y.Z version override (must be greater than the latest stable vX.Y.Z tag)
+        required: false
+        type: string
+        default: ''
+permissions:
+  contents: read
+concurrency:
+  group: prerelease-canary
+  cancel-in-progress: true
+jobs:
+  prerelease:
+    if: github.event_name != 'push' || github.event.deleted != true
+    permissions:
+      contents: write
+    uses: ./.github/workflows/_prerelease.yml
+    with:
+      track: canary
+      base_version: ${{ inputs.base_version || '' }}

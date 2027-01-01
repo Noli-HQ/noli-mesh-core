@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Build a mobile release package from one source revision; Python standard library only.
 
-  build_mobile.py ios --release       # tagged CI pipeline: version = tag
-  build_mobile.py android --dry-run   # branch pipeline: never publishable
+  build_mobile.py ios --release                          # tagged CI pipeline: version = tag
+  build_mobile.py ios --track canary --tag canary-...    # prerelease track pipeline
+  build_mobile.py android --dry-run                      # branch pipeline: never publishable
 
 Runs the platform build script (scripts/mobile/build-<platform>.sh, which
 gates on exports, SSH/desktop exclusion and, for Android, 16 KiB alignment),
@@ -36,10 +37,12 @@ GO_FLAGS = "-mod=readonly -buildvcs=false"
 SETTINGS = ("-buildmode", "-compiler", "-tags", "-trimpath", "CGO_ENABLED", "GOOS", "GOARCH", "GOARM64", "GOAMD64")
 
 
-def identity(mode):
+def identity(mode, track=None, tag=None):
     if mode == "--release":
         tag, commit, created = build.release_identity()
         return tag[1:], tag, commit, created
+    if mode == "--prerelease":
+        return build.prerelease_identity(track, tag)
     if os.environ.get("GITHUB_REF_TYPE") == "tag":
         raise ReleaseError("A tag pipeline must build a release, not a dry run")
     commit = run(["git", "rev-parse", "HEAD"]).strip()
@@ -87,18 +90,32 @@ def library_modules(data, toolchain):
     return modules, {key: public(settings[key]) for key in SETTINGS if key in settings}
 
 
+def parse_cli(argv):
+    usage = ("Usage: build_mobile.py {ios|android} {--release|--dry-run}"
+             " | build_mobile.py {ios|android} --track {canary|nightly} --tag TAG")
+    if len(argv) == 2 and argv[0] in mobile.PLATFORMS and argv[1] in ("--release", "--dry-run"):
+        return argv[0], argv[1], None, None
+    if len(argv) == 5 and argv[0] in mobile.PLATFORMS:
+        opts = {}
+        for index in (1, 3):
+            key, value = argv[index], argv[index + 1]
+            if key not in ("--track", "--tag") or key in opts:
+                raise ReleaseError(usage)
+            opts[key] = value
+        return argv[0], "--prerelease", opts["--track"], opts["--tag"]
+    raise ReleaseError(usage)
+
+
 def main():
-    if len(sys.argv) != 3 or sys.argv[1] not in mobile.PLATFORMS or sys.argv[2] not in ("--release", "--dry-run"):
-        raise ReleaseError("Usage: build_mobile.py {ios|android} {--release|--dry-run}")
-    target, mode = sys.argv[1], sys.argv[2]
+    target, mode, track, prerelease_tag = parse_cli(sys.argv[1:])
     spec = mobile.PLATFORMS[target]
-    version, tag, commit, created = identity(mode)
+    version, tag, commit, created = identity(mode, track=track, tag=prerelease_tag)
     if os.environ.get("GOFLAGS"):
         raise ReleaseError("GOFLAGS must be unset; the release build sets its own flags")
     environment = json.loads(run(["go", "env", "-json", "GOVERSION", "GOROOT", "GOEXPERIMENT", "GOHOSTOS", "GOHOSTARCH"]))
     toolchain_go = environment["GOVERSION"]
     pin = pin_test(None)
-    if mode == "--release" and pin != "pass":
+    if mode != "--dry-run" and pin != "pass":
         raise ReleaseError("A release requires the tailscale.com pin test to run and pass")
     header = (ROOT / "bindings" / "c" / mobile.HEADER).read_bytes()
     abi = mobile.header_abi(header)

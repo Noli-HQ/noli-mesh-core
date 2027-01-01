@@ -37,7 +37,6 @@ import ctypes
 import errno
 import os
 from pathlib import Path
-import re
 import shutil
 import sys
 import tempfile
@@ -47,12 +46,18 @@ import urllib.request
 import mobile
 from mobile import MobileError, require
 
-REGISTRY = "https://github.com/Noli-HQ/noli-mesh-core/releases/download/v"
-VERSION = re.compile('(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?')
+DOWNLOAD_BASE = "https://github.com/Noli-HQ/noli-mesh-core/releases/download/"
+REGISTRY = DOWNLOAD_BASE + "v"
+VERSION = mobile.SEMVER
 
 
 def tag_for(version):
-    return None if version == mobile.DRY_RUN_VERSION else "v" + version
+    return mobile.tag_for_version(version)
+
+
+def registry_for(version):
+    tag = tag_for(version)
+    return REGISTRY + version if tag is None else DOWNLOAD_BASE + tag
 
 
 def check_lock(lock):
@@ -60,7 +65,7 @@ def check_lock(lock):
     version = lock.get("version")
     require(isinstance(version, str) and (VERSION.fullmatch(version) or version == mobile.DRY_RUN_VERSION), "Lock version is invalid")
     require(lock.get("tag") == tag_for(version), "Lock tag does not match its version")
-    require(lock.get("registry") == REGISTRY + version, "Lock registry is not the Mesh Core package for its version")
+    require(lock.get("registry") == registry_for(version), "Lock registry is not the Mesh Core package for its version")
     require(isinstance(lock.get("source_commit"), str) and mobile.SHA.fullmatch(lock["source_commit"]), "Lock source commit is invalid")
     require(type(lock.get("mobile_c_abi")) is int and lock["mobile_c_abi"] > 0, "Lock mobile_c_abi is invalid")
     platforms = lock.get("platforms")
@@ -225,8 +230,10 @@ def exchange(first, second):
 def pin_command(args):
     version = args.version
     require(VERSION.fullmatch(version) or version == mobile.DRY_RUN_VERSION, "Version is invalid")
-    source = Source(REGISTRY + version, args.mirror, args.cache)
-    lock = {"schema_version": 1, "registry": REGISTRY + version, "version": version, "tag": tag_for(version),
+    tag = tag_for(version)
+    registry = registry_for(version)
+    source = Source(registry, args.mirror, args.cache)
+    lock = {"schema_version": 1, "registry": registry, "version": version, "tag": tag,
             "source_commit": args.source_commit, "mobile_c_abi": args.mobile_c_abi, "platforms": {}}
     for platform in args.platform:
         spec = mobile.PLATFORMS[platform]
