@@ -1988,10 +1988,24 @@ func TestSSHContainerRemoteBindSlugAndSetupCancel(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	b.Node.mu.Lock()
-	inSessions := len(b.Node.containers.c2cInboundByID[gid])
-	pendingGlobal := b.Node.containers.c2cPendingSessionsGlobal
-	b.Node.mu.unlockQuiet()
+	// Wait briefly for server goroutines to finish transferring post-ACK pending slots
+	// into active mux sessions while continuously checking the combined cap.
+	var inSessions, pendingGlobal int
+	capDeadline := time.Now().Add(2 * time.Second)
+	for {
+		b.Node.mu.Lock()
+		inSessions = len(b.Node.containers.c2cInboundByID[gid])
+		pendingGlobal = b.Node.containers.c2cPendingSessionsGlobal
+		b.Node.mu.unlockQuiet()
+		if inSessions+pendingGlobal > maxC2CSessionsPerGrant {
+			t.Fatalf("inbound C2C session cap overshot: inSessions=%d pendingGlobal=%d (max=%d) ok=%d busy=%d",
+				inSessions, pendingGlobal, maxC2CSessionsPerGrant, okCount.Load(), busyCnt.Load())
+		}
+		if pendingGlobal == 0 || !time.Now().Before(capDeadline) {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if inSessions > maxC2CSessionsPerGrant || pendingGlobal != 0 {
 		t.Fatalf("inbound C2C session cap overshot: inSessions=%d (max=%d) pendingGlobal=%d ok=%d busy=%d",
 			inSessions, maxC2CSessionsPerGrant, pendingGlobal, okCount.Load(), busyCnt.Load())
