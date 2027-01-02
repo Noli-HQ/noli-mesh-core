@@ -759,19 +759,17 @@ func (b *r2CallbackTestBackend) start(ctx context.Context, _ bool, update func(s
 func (b *r2CallbackTestBackend) listen() (net.Listener, error) {
 	return net.Listen("tcp4", "127.0.0.1:0")
 }
-func (b *r2CallbackTestBackend) dial(context.Context, string) (net.Conn, error) {
-	return nil, ErrOffline
-}
-func (b *r2CallbackTestBackend) peers(context.Context) ([]networkPeer, error) { return nil, nil }
+func (b *r2CallbackTestBackend) dial(context.Context, string) (net.Conn, error) { return nil, ErrOffline }
+func (b *r2CallbackTestBackend) peers(context.Context) ([]networkPeer, error)   { return nil, nil }
 func (b *r2CallbackTestBackend) peerID(context.Context, string, bool) (string, error) {
 	return "", ErrOffline
 }
 func (b *r2CallbackTestBackend) sameTailnetPeer(context.Context, string) (networkPeer, bool, error) {
 	return networkPeer{}, false, nil
 }
-func (b *r2CallbackTestBackend) networkChanged() error        { return nil }
+func (b *r2CallbackTestBackend) networkChanged() error       { return nil }
 func (b *r2CallbackTestBackend) logout(context.Context) error { return nil }
-func (b *r2CallbackTestBackend) close()                       {}
+func (b *r2CallbackTestBackend) close()                      {}
 
 // TestR1_MDNSGoodbyeExpiryAndQUUnicastBit verifies:
 //   - RFC 6762 QU unicast bit is preserved on dnsQuestion.Unicast.

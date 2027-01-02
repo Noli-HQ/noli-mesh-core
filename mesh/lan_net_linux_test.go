@@ -64,8 +64,8 @@ func TestR1_LinuxNetlinkAndProcParsers(t *testing.T) {
 	msgs := []syscall.NetlinkMessage{
 		buildRouteNLMsg(2, [4]byte{192, 168, 1, 254}, true, 100, 0, unix.RT_TABLE_MAIN),
 		buildRouteNLMsg(2, [4]byte{192, 168, 1, 1}, false, 0, 0, unix.RT_TABLE_MAIN), // metric 0 must win!
-		buildRouteNLMsg(3, [4]byte{10, 0, 0, 1}, true, 10, 24, unix.RT_TABLE_MAIN),   // non-default ignored
-		buildRouteNLMsg(4, [4]byte{10, 1, 0, 1}, true, 5, 0, 52),                     // VPN table ignored
+		buildRouteNLMsg(3, [4]byte{10, 0, 0, 1}, true, 10, 24, unix.RT_TABLE_MAIN),  // non-default ignored
+		buildRouteNLMsg(4, [4]byte{10, 1, 0, 1}, true, 5, 0, 52),                    // VPN table ignored
 	}
 	routes := parseLinuxRoutesNetlinkMsgs(msgs)
 	if len(routes) != 1 || routes[2].GatewayIP != netip.MustParseAddr("192.168.1.1") {

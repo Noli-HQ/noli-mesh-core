@@ -208,21 +208,15 @@ type ipc9RecordingNode struct {
 	pairTarget    string
 }
 
-func (n *ipc9RecordingNode) SetControlServer(u string) error  { n.controlURL = u; return nil }
-func (n *ipc9RecordingNode) TailscaleSignOut() error          { n.signedOut = true; return nil }
-func (n *ipc9RecordingNode) EnableWithAuthKey(k string) error { n.authKey = k; return nil }
-func (n *ipc9RecordingNode) SetLANEnabled(e bool) error       { n.lanEnabled = e; return nil }
-func (n *ipc9RecordingNode) TrustLANNetwork(id, label string) error {
-	n.trustedID, n.trustedLabel = id, label
-	return nil
-}
-func (n *ipc9RecordingNode) ForgetLANNetwork(id string) error { n.forgottenID = id; return nil }
-func (n *ipc9RecordingNode) OpenPairingWindow(d time.Duration) (int64, error) {
-	n.winDur = d
-	return 123, nil
-}
-func (n *ipc9RecordingNode) ClosePairingWindow() error { n.winClosed = true; return nil }
-func (n *ipc9RecordingNode) DiscoverLAN() error        { n.lanDiscovered = true; return nil }
+func (n *ipc9RecordingNode) SetControlServer(u string) error         { n.controlURL = u; return nil }
+func (n *ipc9RecordingNode) TailscaleSignOut() error                 { n.signedOut = true; return nil }
+func (n *ipc9RecordingNode) EnableWithAuthKey(k string) error        { n.authKey = k; return nil }
+func (n *ipc9RecordingNode) SetLANEnabled(e bool) error              { n.lanEnabled = e; return nil }
+func (n *ipc9RecordingNode) TrustLANNetwork(id, label string) error  { n.trustedID, n.trustedLabel = id, label; return nil }
+func (n *ipc9RecordingNode) ForgetLANNetwork(id string) error        { n.forgottenID = id; return nil }
+func (n *ipc9RecordingNode) OpenPairingWindow(d time.Duration) (int64, error) { n.winDur = d; return 123, nil }
+func (n *ipc9RecordingNode) ClosePairingWindow() error               { n.winClosed = true; return nil }
+func (n *ipc9RecordingNode) DiscoverLAN() error                      { n.lanDiscovered = true; return nil }
 func (n *ipc9RecordingNode) StartPair(target string) (mesh.Pairing, error) {
 	n.pairTarget = target
 	return mesh.Pairing{RequestID: strings.Repeat("1", 64), InstanceID: target}, nil
