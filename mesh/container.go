@@ -324,6 +324,7 @@ type retiredGrantRecord struct {
 type fencedGrantRecord struct {
 	binding   containerBinding
 	expiresAt time.Time
+	deadline  time.Time
 	fencedAt  time.Time
 }
 
@@ -506,7 +507,9 @@ func (h *Node) ContainerCapabilities() ContainerCapabilities {
 	if h.closed || h.controller || privilegedProcess() || !h.containerPlatformSupportedLocked() {
 		return caps
 	}
-	caps.C2CAPI = ContainerC2CAPI
+	if !h.localOnly {
+		caps.C2CAPI = ContainerC2CAPI
+	}
 	caps.ContainerSSHAPI = ContainerSSHAPI
 	if h.containers != nil && h.containers.policy != nil && h.containers.brokerReady && h.containers.brokerAPI >= MinMeshBrokerAPI {
 		if _, configured := h.containerHost(); configured {
@@ -782,7 +785,7 @@ type BrokerStateRequest struct {
 	MeshBrokerAPI int      `json:"mesh_broker_api"`
 	C2C           bool     `json:"c2c"`
 	ContainerSSH  bool     `json:"container_ssh"`
-	Ops           []string `json:"ops,omitempty"`
+	Ops           []string `json:"ops"`
 }
 
 type BrokerStateReply struct {
@@ -1275,22 +1278,12 @@ func (h *Node) installGrantLocked(
 		return GrantLeaseReply{}, validationErr("grant_id is already active")
 	}
 	// If previously fenced, first check whether its original lease already expired
-	// (lease expiry is terminal and permanently blocks grant_id reuse), otherwise
-	// allow re-registration ONLY with an identical binding.
+	// (wall-clock OR monotonic deadline; expiry is terminal and permanently blocks
+	// grant_id reuse), otherwise allow re-registration ONLY with an identical binding.
 	wasFenced := false
 	if fenced, ok := reg.fenced[grantID]; ok {
-		if !wallNow.Before(fenced.expiresAt) {
-			delete(reg.fenced, grantID)
-			reg.retired[grantID] = retiredGrantRecord{
-				direction:    fenced.binding.Direction,
-				kind:         fenced.binding.Kind,
-				sourcePeerID: fenced.binding.SourcePeerID,
-				targetPeerID: fenced.binding.TargetPeerID,
-				targetSlug:   fenced.binding.TargetSlug,
-				reason:       "expired",
-				expiresAt:    fenced.expiresAt,
-				retiredAt:    wallNow,
-			}
+		if h.fencedExpiredAtLocked(fenced, now) {
+			h.retireFencedGrantLocked(grantID, fenced, "expired", true, now)
 			return GrantLeaseReply{}, ErrContainerGrantRevoked
 		}
 		if fenced.binding != binding {
@@ -1414,10 +1407,6 @@ func (s *ContainerPolicySession) RenewGrant(seq uint64, req GrantRenewRequest) (
 		if wallDeadline.Before(newDeadline) {
 			newDeadline = wallDeadline
 		}
-		if !newDeadline.After(g.deadline) {
-			h.mu.unlockQuiet()
-			return GrantLeaseReply{}, validationErr("renewal must extend monotonic deadline")
-		}
 		g.expiresAt = newExpiresAt
 		g.deadline = newDeadline
 		if g.liveAccessCount > 0 {
@@ -1460,17 +1449,7 @@ func (s *ContainerPolicySession) RevokeGrant(seq uint64, grantID string) (GrantR
 		if g := reg.active[grantID]; g != nil {
 			h.retireGrantLocked(grantID, g, "revoked", false, now, &td)
 		} else if fenced, ok := reg.fenced[grantID]; ok {
-			delete(reg.fenced, grantID)
-			reg.retired[grantID] = retiredGrantRecord{
-				direction:    fenced.binding.Direction,
-				kind:         fenced.binding.Kind,
-				sourcePeerID: fenced.binding.SourcePeerID,
-				targetPeerID: fenced.binding.TargetPeerID,
-				targetSlug:   fenced.binding.TargetSlug,
-				reason:       "revoked",
-				expiresAt:    fenced.expiresAt,
-				retiredAt:    now,
-			}
+			h.retireFencedGrantLocked(grantID, fenced, "revoked", false, now)
 		} else if _, already := reg.retired[grantID]; !already {
 			// Record durable denial for an offline/restart-replayed revocation; fail
 			// closed with ErrContainerBusy if the bounded tombstone registry is full.
@@ -1529,17 +1508,7 @@ func (s *ContainerPolicySession) InvalidateAttachment(seq uint64, threadID strin
 		}
 		for id, fenced := range reg.fenced {
 			if localThread, ok := fenced.binding.localAttachmentThread(); ok && localThread == threadID && fenced.binding.LocalGeneration == generation {
-				delete(reg.fenced, id)
-				reg.retired[id] = retiredGrantRecord{
-					direction:    fenced.binding.Direction,
-					kind:         fenced.binding.Kind,
-					sourcePeerID: fenced.binding.SourcePeerID,
-					targetPeerID: fenced.binding.TargetPeerID,
-					targetSlug:   fenced.binding.TargetSlug,
-					reason:       "attachment_invalidated",
-					expiresAt:    fenced.expiresAt,
-					retiredAt:    now,
-				}
+				h.retireFencedGrantLocked(id, fenced, "attachment_invalidated", false, now)
 				count++
 			}
 		}
@@ -1561,6 +1530,36 @@ func (h *Node) grantExpiredAtLocked(g *containerGrant, now time.Time) bool {
 	}
 	wallNow := now.Round(0)
 	return !wallNow.Before(g.expiresAt) || !now.Before(g.deadline)
+}
+
+func (h *Node) fencedExpiredAtLocked(f fencedGrantRecord, now time.Time) bool {
+	wallNow := now.Round(0)
+	if !wallNow.Before(f.expiresAt) {
+		return true
+	}
+	return !f.deadline.IsZero() && !now.Before(f.deadline)
+}
+
+func (h *Node) retireFencedGrantLocked(id string, f fencedGrantRecord, reason string, emitPolicyEvent bool, now time.Time) {
+	reg := h.containers
+	if reg == nil {
+		return
+	}
+	wallNow := now.Round(0)
+	delete(reg.fenced, id)
+	reg.retired[id] = retiredGrantRecord{
+		direction:    f.binding.Direction,
+		kind:         f.binding.Kind,
+		sourcePeerID: f.binding.SourcePeerID,
+		targetPeerID: f.binding.TargetPeerID,
+		targetSlug:   f.binding.TargetSlug,
+		reason:       reason,
+		expiresAt:    f.expiresAt,
+		retiredAt:    wallNow,
+	}
+	if emitPolicyEvent && reg.policy != nil {
+		reg.policy.enqueueEvent(id, "retired", reason)
+	}
 }
 
 func (h *Node) grantPairingValidLocked(g *containerGrant) bool {
@@ -1717,12 +1716,14 @@ func (h *Node) fenceGrantLocked(grantID string, g *containerGrant, now time.Time
 			delete(reg.editorIdx, key)
 		}
 	}
-	// Preserve immutable binding so a subsequent policy epoch may re-register the
-	// same grant_id ONLY with an unchanged binding (before its original expiry).
+	// Preserve immutable binding + both wall-clock and monotonic deadlines so a
+	// subsequent policy epoch may re-register the same grant_id ONLY with an
+	// unchanged binding and strictly before either original lease deadline elapses.
 	if _, alreadyRetired := reg.retired[grantID]; !alreadyRetired {
 		reg.fenced[grantID] = fencedGrantRecord{
 			binding:   g.binding,
 			expiresAt: g.expiresAt,
+			deadline:  g.deadline,
 			fencedAt:  now.Round(0),
 		}
 	}
@@ -1819,33 +1820,23 @@ func (h *Node) cancelAllDialFlightsLocked(td *containerTeardown) {
 }
 
 // sweepExpiredActiveGrantsLocked lazily retires expired idle active grants (and
-// promotes expired fenced grants to terminal retired records) without periodic
-// timers at rest. Terminal retired records are preserved for the helper lifetime
-// and never evicted to permit grant_id reuse.
+// promotes expired fenced grants to terminal retired records, emitting policy
+// events when a policy session is active) without periodic timers at rest.
+// Terminal retired records are preserved for the helper lifetime and never
+// evicted to permit grant_id reuse.
 func (h *Node) sweepExpiredActiveGrantsLocked(now time.Time, td *containerTeardown) {
 	reg := h.containers
 	if reg == nil {
 		return
 	}
-	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		if h.grantExpiredAtLocked(g, now) {
 			h.retireGrantLocked(id, g, "expired", true, now, td)
 		}
 	}
 	for id, f := range reg.fenced {
-		if !wallNow.Before(f.expiresAt) {
-			delete(reg.fenced, id)
-			reg.retired[id] = retiredGrantRecord{
-				direction:    f.binding.Direction,
-				kind:         f.binding.Kind,
-				sourcePeerID: f.binding.SourcePeerID,
-				targetPeerID: f.binding.TargetPeerID,
-				targetSlug:   f.binding.TargetSlug,
-				reason:       "expired",
-				expiresAt:    f.expiresAt,
-				retiredAt:    wallNow,
-			}
+		if h.fencedExpiredAtLocked(f, now) {
+			h.retireFencedGrantLocked(id, f, "expired", true, now)
 		}
 	}
 }
@@ -1918,7 +1909,6 @@ func (h *Node) retireIncomingContainerGrantsLocked(controllerID, reason string) 
 		return td
 	}
 	now := reg.now()
-	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		if g.binding.Direction == grantDirInbound && g.binding.SourcePeerID == controllerID {
 			h.retireGrantLocked(id, g, reason, true, now, &td)
@@ -1926,17 +1916,7 @@ func (h *Node) retireIncomingContainerGrantsLocked(controllerID, reason string) 
 	}
 	for id, fenced := range reg.fenced {
 		if fenced.binding.Direction == grantDirInbound && fenced.binding.SourcePeerID == controllerID {
-			delete(reg.fenced, id)
-			reg.retired[id] = retiredGrantRecord{
-				direction:    fenced.binding.Direction,
-				kind:         fenced.binding.Kind,
-				sourcePeerID: fenced.binding.SourcePeerID,
-				targetPeerID: fenced.binding.TargetPeerID,
-				targetSlug:   fenced.binding.TargetSlug,
-				reason:       reason,
-				expiresAt:    fenced.expiresAt,
-				retiredAt:    wallNow,
-			}
+			h.retireFencedGrantLocked(id, fenced, reason, true, now)
 		}
 	}
 	return td
@@ -1978,7 +1958,6 @@ func (h *Node) retireOutgoingContainerGrantsLocked(serverID, reason string) cont
 		return td
 	}
 	now := reg.now()
-	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		if g.binding.Direction == grantDirOutbound && g.binding.TargetPeerID == serverID {
 			h.retireGrantLocked(id, g, reason, true, now, &td)
@@ -1986,17 +1965,7 @@ func (h *Node) retireOutgoingContainerGrantsLocked(serverID, reason string) cont
 	}
 	for id, fenced := range reg.fenced {
 		if fenced.binding.Direction == grantDirOutbound && fenced.binding.TargetPeerID == serverID {
-			delete(reg.fenced, id)
-			reg.retired[id] = retiredGrantRecord{
-				direction:    fenced.binding.Direction,
-				kind:         fenced.binding.Kind,
-				sourcePeerID: fenced.binding.SourcePeerID,
-				targetPeerID: fenced.binding.TargetPeerID,
-				targetSlug:   fenced.binding.TargetSlug,
-				reason:       reason,
-				expiresAt:    fenced.expiresAt,
-				retiredAt:    wallNow,
-			}
+			h.retireFencedGrantLocked(id, fenced, reason, true, now)
 		}
 	}
 	return td
@@ -2009,22 +1978,11 @@ func (h *Node) retireAllContainerGrantsLocked(reason string) containerTeardown {
 		return td
 	}
 	now := reg.now()
-	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		h.retireGrantLocked(id, g, reason, true, now, &td)
 	}
 	for id, fenced := range reg.fenced {
-		delete(reg.fenced, id)
-		reg.retired[id] = retiredGrantRecord{
-			direction:    fenced.binding.Direction,
-			kind:         fenced.binding.Kind,
-			sourcePeerID: fenced.binding.SourcePeerID,
-			targetPeerID: fenced.binding.TargetPeerID,
-			targetSlug:   fenced.binding.TargetSlug,
-			reason:       reason,
-			expiresAt:    fenced.expiresAt,
-			retiredAt:    wallNow,
-		}
+		h.retireFencedGrantLocked(id, fenced, reason, true, now)
 	}
 	h.cancelAllDialFlightsLocked(&td)
 	return td

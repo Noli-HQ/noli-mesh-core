@@ -626,23 +626,12 @@ func (h *Node) hasFencedEditorLocked(dir grantDirection, peerID, slug string, no
 	if reg == nil {
 		return false
 	}
-	wallNow := now.Round(0)
 	found := false
 	for id, f := range reg.fenced {
 		if f.binding.Kind == grantKindEditor && f.binding.Direction == dir && f.binding.TargetSlug == slug {
 			if f.binding.editorKey(h.id).peerID == peerID {
-				if !wallNow.Before(f.expiresAt) {
-					delete(reg.fenced, id)
-					reg.retired[id] = retiredGrantRecord{
-						direction:    f.binding.Direction,
-						kind:         f.binding.Kind,
-						sourcePeerID: f.binding.SourcePeerID,
-						targetPeerID: f.binding.TargetPeerID,
-						targetSlug:   f.binding.TargetSlug,
-						reason:       "expired",
-						expiresAt:    f.expiresAt,
-						retiredAt:    wallNow,
-					}
+				if h.fencedExpiredAtLocked(f, now) {
+					h.retireFencedGrantLocked(id, f, "expired", true, now)
 					continue
 				}
 				found = true

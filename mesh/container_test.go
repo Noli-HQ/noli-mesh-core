@@ -482,6 +482,47 @@ func TestContainerRegistryLeasesAndValidation(t *testing.T) {
 			t.Fatalf("ValidStrictJSONUTF8 rejected valid JSON %q", okJSON)
 		}
 	}
+
+	// 8. Conflicting broker_state retry with omitted ops (nil) vs explicit ops:[] MUST fail
+	// (never collide in runSeq fingerprint), AND sleep-then-shorter-TTL renewal succeeds!
+	seq++
+	if _, err := pa.ApplyBrokerState(seq, BrokerStateRequest{
+		Ready: true, MeshBrokerAPI: 1, C2C: true, ContainerSSH: true, Ops: nil,
+	}); err != nil {
+		t.Fatalf("broker_state with nil ops failed: %v", err)
+	}
+	if _, err := pa.ApplyBrokerState(seq, BrokerStateRequest{
+		Ready: true, MeshBrokerAPI: 1, C2C: true, ContainerSSH: true, Ops: []string{},
+	}); !errors.Is(err, ErrContainerValidation) {
+		t.Fatalf("same-seq retry with explicit ops:[] must conflict with omitted ops, got %v", err)
+	}
+
+	// Sleep-then-shorter-TTL renewal: 4h lease sleeps 3h (monotonic stays ~4h ahead),
+	// then renews to wallNow+2h (strictly later wall clock, shorter than stale monotonic).
+	seq++
+	sleepRenGID := makeGrantHex('7')
+	t0 := time.Now()
+	a.Node.mu.Lock()
+	a.Node.containers.nowFn = func() time.Time { return t0 }
+	a.Node.mu.unlockQuiet()
+	if _, err := pa.RegisterC2C(seq, C2CRegisterRequest{
+		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: sleepRenGID, SourcePeerID: a.Node.id, SourceThreadID: "sr", TargetThreadID: "tr", TargetPort: 3099, ExpiresAt: t0.Round(0).Add(4 * time.Hour).UnixMilli()},
+	}); err != nil {
+		t.Fatalf("register sleep-renew grant: %v", err)
+	}
+	// Simulate 3h host sleep: wall clock advances 3h while monotonic stays pinned near t0.
+	tAfterSleep := t0.Round(0).Add(3 * time.Hour)
+	a.Node.mu.Lock()
+	a.Node.containers.nowFn = func() time.Time { return tAfterSleep }
+	a.Node.mu.unlockQuiet()
+	seq++
+	if rep, err := pa.RenewGrant(seq, GrantRenewRequest{
+		GrantID:   sleepRenGID,
+		ExpiresAt: tAfterSleep.Add(2 * time.Hour).UnixMilli(),
+	}); err != nil || rep.ExpiresAt != tAfterSleep.Add(2*time.Hour).UnixMilli() {
+		t.Fatalf("post-sleep shorter-TTL renewal should succeed: rep=%+v err=%v", rep, err)
+	}
 }
 
 func TestContainerRegistryTerminalVsFenced(t *testing.T) {
@@ -706,6 +747,65 @@ func TestContainerRegistryTerminalVsFenced(t *testing.T) {
 		ExpiresAt:        curNow.Add(time.Hour).UnixMilli(),
 	}); !errors.Is(err, ErrContainerGrantRevoked) {
 		t.Fatalf("retired grant_id must never become reusable under capacity pressure, got %v", err)
+	}
+
+	// 8. Fencing preserves monotonic deadline even if wall clock rolls backward,
+	// AND retiring a fenced grant while policy is live emits grant_state retired!
+	a.Node.mu.Lock()
+	a.Node.containers.nowFn = nil
+	a.Node.mu.unlockQuiet()
+	// Open a clean node so retired-ID saturation from step 7 doesn't interfere.
+	cNode := startNode(t, network, "fence-mono", "", "")
+	attachMockContainerHost(t, cNode)
+	pc := openReadyPolicy(t, cNode.Node, true, true)
+	shortTTL := int64(25)
+	if _, err := pc.RegisterEditor(2, EditorRegisterRequest{
+		GrantID:          "mono-fenced",
+		Direction:        "local",
+		SourcePeerID:     cNode.Node.id,
+		TargetPeerID:     cNode.Node.id,
+		TargetThreadID:   "mono-t",
+		TargetGeneration: int64Ptr(1),
+		TTLMS:            &shortTTL,
+	}); err != nil {
+		t.Fatalf("register mono-fenced: %v", err)
+	}
+	// Fence while policy stays live via broker_state ready:false!
+	if _, err := pc.ApplyBrokerState(3, BrokerStateRequest{Ready: false}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(40 * time.Millisecond) // Monotonic deadline has elapsed!
+	// Simulate wall clock rolling backward by pushing fenced.expiresAt +1h into the future;
+	// monotonic deadline MUST still reject re-registration AND emit retired(expired)!
+	cNode.Node.mu.Lock()
+	frec := cNode.Node.containers.fenced["mono-fenced"]
+	frec.expiresAt = time.Now().Round(0).Add(time.Hour)
+	cNode.Node.containers.fenced["mono-fenced"] = frec
+	cNode.Node.mu.unlockQuiet()
+	if _, err := pc.ApplyBrokerState(4, BrokerStateRequest{Ready: true, MeshBrokerAPI: 1, C2C: true, ContainerSSH: true}); err != nil {
+		t.Fatal(err)
+	}
+	oneHour := time.Hour.Milliseconds()
+	if _, err := pc.RegisterEditor(5, EditorRegisterRequest{
+		GrantID:          "mono-fenced",
+		Direction:        "local",
+		SourcePeerID:     cNode.Node.id,
+		TargetPeerID:     cNode.Node.id,
+		TargetThreadID:   "mono-t",
+		TargetGeneration: int64Ptr(1),
+		TTLMS:            &oneHour,
+	}); !errors.Is(err, ErrContainerGrantRevoked) {
+		t.Fatalf("fenced grant past monotonic deadline must fail with ErrContainerGrantRevoked even if wall clock rolled back, got %v", err)
+	}
+	fencedEvs, _ := pc.DrainEvents()
+	sawFencedRetired := false
+	for _, ev := range fencedEvs {
+		if ev.GrantID == "mono-fenced" && ev.State == "retired" && ev.Reason == "expired" {
+			sawFencedRetired = true
+		}
+	}
+	if !sawFencedRetired {
+		t.Fatalf("expected retired(expired) event when fenced grant retired under live policy, got %+v", fencedEvs)
 	}
 }
 
@@ -1601,6 +1701,10 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 	if st.Enabled || st.State != "disabled" || st.InstanceID != seedID {
 		t.Fatalf("local-only status should report disabled with preserved identity, got %+v", st)
 	}
+	loCaps := lo.ContainerCapabilities()
+	if loCaps.DesktopIPC != DesktopIPCVersion || loCaps.C2CAPI != 0 || loCaps.ContainerSSHAPI != ContainerSSHAPI {
+		t.Fatalf("local-only capabilities should omit C2CAPI and advertise ContainerSSHAPI: %+v", loCaps)
+	}
 
 	// Verify ALL remote RPCs fail closed with ErrLocalOnly!
 	otherID := makeGrantHex('f')
@@ -1945,6 +2049,7 @@ func TestSSHContainerRemoteBindSlugAndSetupCancel(t *testing.T) {
 		a.Node.mu.unlockQuiet()
 		return !active
 	})
+	_ = rs.Close()
 
 	// 4. Stalled discovery peer during DialContainerSSH is interrupted immediately on grant revoke!
 	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -2015,4 +2120,72 @@ func TestSSHContainerRemoteBindSlugAndSetupCancel(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("stalled DialContainerSSH did not interrupt on grant revoke")
 	}
+
+	// 5. Blocked source local broker write during BridgeC2C MUST tear down immediately on grant
+	// revocation and recover all C2C stream permits (C2 R2 #1)!
+	network.mu.Lock()
+	network.addresses[outPair.PeerID] = origAddr
+	network.mu.Unlock()
+	for _, n := range []*Node{a.Node, b.Node} {
+		n.mu.Lock()
+		n.containers.nowFn = nil
+		n.mu.unlockQuiet()
+	}
+	// Make target broker proactively push a frame into the C2C stream so source BridgeC2C
+	// blocks writing to the stalled local broker pipe while the reverse pump blocks reading it.
+	mockDone := make(chan struct{})
+	t.Cleanup(func() { close(mockDone) })
+	hostB := attachMockContainerHost(t, b)
+	hostB.dialLocalFn = func(_ context.Context, _, _ string, _ int64, _ uint16) (net.Conn, error) {
+		c1, c2 := net.Pipe()
+		go func() {
+			defer c2.Close()
+			_ = writeTestFrame(c2, ContainerFrameData, []byte("block-source-broker-write"))
+			<-mockDone
+		}()
+		return c1, nil
+	}
+	stallBrkGID := makeGrantHex('a')
+	freshExp := time.Now().Add(time.Hour).UnixMilli()
+	if _, err := pa.RegisterC2C(8, C2CRegisterRequest{
+		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: stallBrkGID, SourcePeerID: a.Node.id, SourceThreadID: "sb", TargetThreadID: "tb", TargetPort: 3333, ExpiresAt: freshExp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pb.RegisterC2C(5, C2CRegisterRequest{
+		Direction: "inbound", TargetPeerID: b.Node.id, TargetGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: stallBrkGID, SourcePeerID: a.Node.id, SourceThreadID: "sb", TargetThreadID: "tb", TargetPort: 3333, ExpiresAt: freshExp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	stBlocked, err := a.Node.DialC2C(context.Background(), stallBrkGID, "sb", 1)
+	if err != nil {
+		t.Fatalf("DialC2C stallBrkGID: %v", err)
+	}
+	// Unbuffered net.Pipe whose peer side NEVER reads or writes -> BridgeC2C blocks on write AND read!
+	localBrokerSide, stalledPeer := net.Pipe()
+	defer stalledPeer.Close()
+	bridgeFinished := make(chan struct{})
+	go func() {
+		defer close(bridgeFinished)
+		defer stBlocked.Close()
+		defer localBrokerSide.Close()
+		BridgeC2C(localBrokerSide, stBlocked)
+	}()
+	time.Sleep(40 * time.Millisecond)
+
+	if _, err := pa.RevokeGrant(9, stallBrkGID); err != nil {
+		t.Fatalf("RevokeGrant stallBrkGID: %v", err)
+	}
+	select {
+	case <-bridgeFinished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("BridgeC2C hung on stalled local broker socket after source grant revocation")
+	}
+	await(t, func() bool {
+		a.Node.mu.Lock()
+		defer a.Node.mu.unlockQuiet()
+		return a.Node.containers.c2cStreamsGlobal == 0 && a.Node.containers.c2cStreamsPeer[b.Node.id] == 0
+	})
 }

@@ -617,6 +617,30 @@ func bridgeFramedC2C(left, right net.Conn, halfCloseTimeout time.Duration) {
 		}
 	}
 
+	// Independent abort watcher: if either endpoint exposes Done() (for example
+	// *c2cClientStream signaling grant revocation, transport loss, or remote RST),
+	// immediately force-close both sides even if one side is blocked writing to
+	// a stalled local broker socket while the other waits for broker reads.
+	bridgeDone := make(chan struct{})
+	var watchWg sync.WaitGroup
+	watchAbort := func(c net.Conn) {
+		if aw, ok := c.(interface{ Done() <-chan struct{} }); ok {
+			if ch := aw.Done(); ch != nil {
+				watchWg.Add(1)
+				go func() {
+					defer watchWg.Done()
+					select {
+					case <-ch:
+						abortBoth()
+					case <-bridgeDone:
+					}
+				}()
+			}
+		}
+	}
+	watchAbort(left)
+	watchAbort(right)
+
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
@@ -628,6 +652,8 @@ func bridgeFramedC2C(left, right net.Conn, halfCloseTimeout time.Duration) {
 		pump(right, left, false)
 	}()
 	wg.Wait()
+	close(bridgeDone)
+	watchWg.Wait()
 
 	mu.Lock()
 	stopTimerLocked()

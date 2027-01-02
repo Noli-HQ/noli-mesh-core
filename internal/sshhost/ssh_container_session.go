@@ -77,6 +77,17 @@ func (b *containerExecBridge) writeFrame(kind byte, payload []byte, bounded bool
 		}
 	}
 	defer func() { <-b.writeSem }()
+	if bounded {
+		_ = b.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		err := WriteContainerFrame(b.conn, kind, payload)
+		_ = b.conn.SetWriteDeadline(time.Time{})
+		if err != nil {
+			// A timed-out or failed write may leave a partial frame on the stream;
+			// terminate the bridge immediately so framing cannot desynchronize.
+			b.closeConn()
+		}
+		return err
+	}
 	return WriteContainerFrame(b.conn, kind, payload)
 }
 
@@ -92,13 +103,20 @@ func (b *containerExecBridge) signal(name string) error {
 	return b.writeFrame(ContainerFrameSignal, []byte(name), true)
 }
 
-func (b *containerExecBridge) close() {
+// closeConn closes the broker connection once and is safe to invoke from
+// context.AfterFunc concurrently with startContainerExecBridge initialization.
+func (b *containerExecBridge) closeConn() {
 	b.stop.Do(func() {
-		if b.stopCtx != nil {
-			b.stopCtx()
-		}
 		_ = b.conn.Close()
 	})
+}
+
+// close must be called only by the session owner after startContainerExecBridge returns.
+func (b *containerExecBridge) close() {
+	if b.stopCtx != nil {
+		b.stopCtx()
+	}
+	b.closeConn()
 }
 
 func startContainerExecBridge(ctx context.Context, channel ssh.Channel, brokerConn net.Conn) *containerExecBridge {
@@ -109,9 +127,9 @@ func startContainerExecBridge(ctx context.Context, channel ssh.Channel, brokerCo
 		done:      make(chan containerExecResult, 1),
 		stdinDone: make(chan struct{}),
 	}
-	// Independent revocation/cancellation watcher: guarantees a stalled broker
-	// write is interrupted immediately even if stdin holds writeSem.
-	bridge.stopCtx = context.AfterFunc(ctx, bridge.close)
+	// Independent revocation/cancellation watcher: closeConn never reads
+	// bridge.stopCtx, so even an already-cancelled ctx executes race-free.
+	bridge.stopCtx = context.AfterFunc(ctx, bridge.closeConn)
 
 	// Channel stdin -> broker Frame 1 (stdin) + Frame 6 (EOF).
 	go func() {
@@ -136,7 +154,7 @@ func startContainerExecBridge(ctx context.Context, channel ssh.Channel, brokerCo
 
 	// Broker frames -> SSH channel stdout/stderr/EOF/exit-status.
 	go func() {
-		defer bridge.close()
+		defer bridge.closeConn()
 		var hdr [5]byte
 		buf := make([]byte, sshChannelDataChunkSize)
 		defer clear(buf)

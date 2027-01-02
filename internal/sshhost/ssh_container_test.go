@@ -550,9 +550,45 @@ func TestSSHContainerUnexpectedEOFAndStalledBrokerRevocation(t *testing.T) {
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		if hostStall.ActiveChannels() == 0 {
-			return
+			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	t.Fatalf("stalled broker revocation leaked ActiveChannels: %d", hostStall.ActiveChannels())
+	if hostStall.ActiveChannels() != 0 {
+		t.Fatalf("stalled broker revocation leaked ActiveChannels: %d", hostStall.ActiveChannels())
+	}
+
+	// 3. Already-cancelled and concurrently-cancelled contexts in startContainerExecBridge
+	// MUST execute completely race-free under -race (C2 R2 #2).
+	for i := range 50 {
+		ctx, cancel := context.WithCancel(context.Background())
+		if i%2 == 0 {
+			cancel() // Already cancelled before startContainerExecBridge!
+		} else {
+			go cancel() // Concurrently cancelled while startContainerExecBridge initializes!
+		}
+		c1, c2 := net.Pipe()
+		ch1, ch2 := net.Pipe()
+		fakeCh := &pipeSSHChannel{Conn: ch1}
+		b := startContainerExecBridge(ctx, fakeCh, c1)
+		_ = ch2.Close()
+		_ = c2.Close()
+		b.close()
+		<-b.done
+		<-b.stdinDone
+		cancel()
+	}
+}
+
+type pipeSSHChannel struct {
+	net.Conn
+}
+
+func (p *pipeSSHChannel) CloseWrite() error                              { return p.Conn.Close() }
+func (p *pipeSSHChannel) SendRequest(string, bool, []byte) (bool, error) { return true, nil }
+func (p *pipeSSHChannel) Stderr() io.ReadWriter {
+	return struct {
+		io.Reader
+		io.Writer
+	}{bytes.NewReader(nil), io.Discard}
 }
