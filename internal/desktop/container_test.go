@@ -389,13 +389,18 @@ func TestContainerPolicyControlAndSlowReader(t *testing.T) {
 		t.Fatal("failed to open epoch 2 policy session after closing epoch 1")
 	}
 	defer slowConn.Close()
-	// Flood large mutation replies without reading until the kernel socket buffer fills
-	// and policyWriteTimeout fences the slow reader.
+	if uc, ok := slowConn.(*net.UnixConn); ok {
+		_ = uc.SetReadBuffer(4096)
+	}
+	// Flood mutation replies without reading until the kernel socket buffer fills
+	// (Linux defaults to ~212-425 KiB vs macOS 8 KiB) and policyWriteTimeout fences
+	// the slow reader. Reusing one grant_id avoids hitting active grant limits.
 	bigThread := strings.Repeat("x", 400)
 	bigSlug := mesh.ContainerThreadSlug(bigThread)
-	for seq := 1; seq <= 256; seq++ {
-		msg := fmt.Sprintf(`{"op":"editor_register","seq":%d,"grant_id":"slow-%d","direction":"local","source_peer_id":%q,"target_peer_id":%q,"target_thread_id":%q,"target_slug":%q,"target_generation":1,"expires_at":%d}`+"\n",
-			seq, seq, node.Status().InstanceID, node.Status().InstanceID, bigThread, bigSlug, exp)
+	floodDeadline := time.Now().Add(2 * time.Second)
+	for seq := 1; seq <= 32768 && time.Now().Before(floodDeadline); seq++ {
+		msg := fmt.Sprintf(`{"op":"editor_register","seq":%d,"grant_id":"slow-flood","direction":"local","source_peer_id":%q,"target_peer_id":%q,"target_thread_id":%q,"target_slug":%q,"target_generation":1,"expires_at":%d}`+"\n",
+			seq, node.Status().InstanceID, node.Status().InstanceID, bigThread, bigSlug, exp)
 		_ = slowConn.SetWriteDeadline(time.Now().Add(200 * time.Millisecond))
 		if _, err := io.WriteString(slowConn, msg); err != nil {
 			break
