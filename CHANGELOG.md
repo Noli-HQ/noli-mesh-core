@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Noli Containers M4 — C2C multiplexing, host-terminated container SSH, and Desktop IPC 10:**
+  - **Connection-bound container discovery:** Independently advertises `Noli-C2C: 1` and `Noli-Container-SSH: 1` headers on ordinary `GET /v1/discovery` (preserving discovery JSON unchanged) with strict bounded persistent HTTP/1.1 parsing before upgrading over the same pinned mutual-TLS 1.3 connection.
+  - **Desktop-only container registry & single-owner policy session (`container_policy`):** Enforces renewable leases up to a hard 24h ceiling (rejecting over-limit requests without clamping), sleep-safe wall-clock expiry timers armed in `<= 60s` slices only while live access exists (zero timers at rest), separate terminal retirement vs non-terminal fencing, coalesced ordered `grant_state` (`attached` / `detached` / `retired`) events on editor `0 <-> 1` transport edges and Mesh-initiated retirements, reserved-port rejection (`4096`, `18080`, `18081`, `18082`), and centralized lifecycle/pairing-generation teardown.
+  - **Grant-scoped C2C transport (`CONNECT /v1/container-c2c` + `noli-c2c/1`):** Reuses `muxSession` unchanged with nonblocking delayed-ACK stream admission, framed `Data(1)` / `EOF(6)` half-close propagation (no 5-minute cutoff on open streams; bounded half-close timeout only), per-peer stream cap `64` (per-grant `32`, global `128`), and strict C2C-scoped error isolation from pairing `ErrDenied`.
+  - **Host-terminated container SSH (`CONNECT /v1/ssh-container`, `ssh_container_dial`, `ssh-stdio --container <24-hex-slug>`):** Supports local (works offline and under `--local-only`) and remote container editing via shared `sshhost` handshake with an isolated container backend (`exec_stdio` with unified `tty: true` + 4-byte `uint16 BE` Frame 7 resize clamped to `[1,1000] x [1,500]`, broker-owned `sftp_stdio`, and dynamic container-loopback `direct-tcpip` over framed `dial_local`), local `ssh_info`, and strict single-assignment `--container` validation.
+  - **Local-only mode (`serve --local-only`) & endpoint hardening:** Enforces `localOnly` directly inside `mesh.Node` (failing closed on remote/control RPCs while allowing `--ingress` to be omitted), validates cross-endpoint collisions and platform `SUN_LEN` bounds, and keeps all container code behind `!ios && !android` with mobile stubs verified by `bindings/c/deps_test.go`.
+  - **Contracts and compatibility:** `desktop_ipc` advances to `10` with full IPC 9 backward compatibility; `mesh_wire: 1`, `state: 3`, and `mobile_c_abi: 3` are unchanged.
+
 ## 0.2.6
 
 - **Healthy peers stay reachable after a cut-off discovery pass:** A probe's connection carries the pass's own deadline and can time out just before the context's timer fires, so a peer that was only cut off was recorded as one that did not answer and, after its retry, was left alone for five minutes. Full, targeted and offline-fallback passes now judge their end by the deadline as well as the context.

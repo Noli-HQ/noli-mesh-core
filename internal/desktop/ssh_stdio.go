@@ -14,27 +14,140 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/Noli-HQ/noli-mesh-core/mesh"
 )
 
 const sshStdioHandshakeTimeout = 15 * time.Second
 
+// singleStringFlag rejects duplicate assignments (including mixed --flag=x and
+// --flag x) and empty values.
+type singleStringFlag struct {
+	set   bool
+	value string
+}
+
+func (f *singleStringFlag) String() string { return f.value }
+
+func (f *singleStringFlag) Set(v string) error {
+	if f.set {
+		return errors.New("duplicate flag")
+	}
+	if v == "" {
+		return errors.New("empty flag value")
+	}
+	f.set = true
+	f.value = v
+	return nil
+}
+
 func runSSHStdio(args []string, stdin io.Reader, stdout io.Writer) error {
 	flags := flag.NewFlagSet("ssh-stdio", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	control := flags.String("control", "", "private control endpoint path")
-	if flags.Parse(args) != nil || flags.NArg() != 1 || *control == "" {
-		return errors.New("usage: noli-mesh ssh-stdio --control SOCKET INSTANCE_ID")
+	var control singleStringFlag
+	var container singleStringFlag
+	flags.Var(&control, "control", "private control endpoint path")
+	flags.Var(&container, "container", "24-hex container target slug")
+	if flags.Parse(args) != nil || flags.NArg() != 1 || !control.set {
+		return errors.New("usage: noli-mesh ssh-stdio --control SOCKET [--container SLUG] INSTANCE_ID")
 	}
 	instanceID := flags.Arg(0)
 	if !isCanonicalInstanceID(instanceID) {
 		return errors.New("invalid ssh-stdio instance id")
+	}
+	if container.set && !mesh.IsValidContainerThreadSlug(container.value) {
+		return errors.New("invalid ssh-stdio container slug")
 	}
 	if err := secureProcess(); err != nil {
 		return err
 	}
 	sigCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
-	return runSSHStdioContext(sigCtx, *control, instanceID, stdin, stdout)
+	if container.set {
+		return runSSHContainerStdioContext(sigCtx, control.value, instanceID, container.value, stdin, stdout)
+	}
+	return runSSHStdioContext(sigCtx, control.value, instanceID, stdin, stdout)
+}
+
+func runSSHContainerStdioContext(ctx context.Context, controlPath, instanceID, targetSlug string, stdin io.Reader, stdout io.Writer) error {
+	dialCtx, cancel := context.WithTimeout(ctx, sshStdioHandshakeTimeout)
+	conn, err := dialControl(dialCtx, controlPath)
+	cancel()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	stream, err := handshakeSSHContainerStdio(ctx, conn, instanceID, targetSlug)
+	if err != nil {
+		_ = conn.Close()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return err
+	}
+	return bridgeStdio(ctx, stdin, stdout, stream)
+}
+
+func handshakeSSHContainerStdio(ctx context.Context, conn net.Conn, instanceID, targetSlug string) (net.Conn, error) {
+	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopClose()
+
+	_ = conn.SetDeadline(time.Now().Add(sshStdioHandshakeTimeout))
+	reqBytes, err := json.Marshal(struct {
+		Op         string `json:"op"`
+		InstanceID string `json:"instance_id"`
+		Payload    struct {
+			TargetSlug string `json:"target_slug"`
+		} `json:"payload"`
+	}{
+		Op:         "ssh_container_dial",
+		InstanceID: instanceID,
+		Payload: struct {
+			TargetSlug string `json:"target_slug"`
+		}{TargetSlug: targetSlug},
+	})
+	if err != nil {
+		return nil, errors.New("cannot encode ssh_container_dial request")
+	}
+	reqBytes = append(reqBytes, '\n')
+	if _, err := conn.Write(reqBytes); err != nil {
+		return nil, errors.New("cannot send ssh_container_dial request")
+	}
+	reader := bufio.NewReaderSize(conn, 4096)
+	line, err := readLine(reader, maxControlLine)
+	if err != nil {
+		return nil, errors.New("invalid ssh_container_dial reply")
+	}
+	var reply struct {
+		OK    bool                 `json:"ok"`
+		Value *sshContainerDialAck `json:"value"`
+		Error string               `json:"error"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(line))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&reply) != nil || decoder.Decode(new(any)) != io.EOF {
+		return nil, errors.New("invalid ssh_container_dial reply")
+	}
+	if !reply.OK {
+		if reply.Error != "" {
+			return nil, errors.New(reply.Error)
+		}
+		return nil, errors.New("container SSH tunnel refused")
+	}
+	if reply.Value == nil ||
+		reply.Value.ContainerSSHAPI != mesh.ContainerSSHAPI ||
+		reply.Value.InstanceID != instanceID ||
+		reply.Value.TargetSlug != targetSlug {
+		return nil, errors.New("container SSH binding mismatch")
+	}
+	if !stopClose() {
+		_ = conn.Close()
+		return nil, ctx.Err()
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return unwrapBufferedConn(conn, reader), nil
 }
 
 func runSSHStdioContext(ctx context.Context, controlPath, instanceID string, stdin io.Reader, stdout io.Writer) error {

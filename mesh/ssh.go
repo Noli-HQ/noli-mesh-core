@@ -66,6 +66,9 @@ func (h *Node) DialSSH(instanceID string) (net.Conn, error) {
 	if h.controller {
 		return nil, ErrControllerOnly
 	}
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
 	return h.dialTunnelPath(instanceID, "/v1/ssh", false)
 }
 
@@ -78,6 +81,31 @@ func (h *Node) SSHInfo(instanceID string) (SSHInfo, error) {
 
 func (h *Node) sshInfo(instanceID string) (SSHInfo, error) {
 	var info SSHInfo
+	h.mu.Lock()
+	closed := h.closed
+	localID := h.id
+	localLeaf := h.identity.Leaf
+	localOnly := h.localOnly
+	h.mu.unlockQuiet()
+	if closed {
+		return info, ErrClosed
+	}
+	if instanceID == localID {
+		if privilegedProcess() {
+			return info, errors.New("SSH requires an unprivileged Noli user")
+		}
+		if localLeaf == nil {
+			return info, errors.New("SSH identity unavailable")
+		}
+		key, err := sshPublicKey(localLeaf.RawSubjectPublicKeyInfo)
+		if err != nil {
+			return info, err
+		}
+		return SSHInfo{HostKey: strings.TrimSpace(string(ssh.MarshalAuthorizedKey(key)))}, nil
+	}
+	if localOnly {
+		return info, ErrLocalOnly
+	}
 	r, err := h.currentRun()
 	if err != nil {
 		return info, err

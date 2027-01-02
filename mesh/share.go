@@ -114,6 +114,9 @@ func (h *Node) acceptShare(r *networkRun, w http.ResponseWriter, req *http.Reque
 // Requires Tailscale to be online (never LAN-only) and checks Tailscale-specific
 // peer availability from r.tsPeers rather than merged Peer.Online.
 func (h *Node) DialShare(id string) (net.Conn, error) {
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
 	if _, ok := h.host.(ShareHost); !ok || h.controller {
 		return nil, ErrControllerOnly
 	}

@@ -59,6 +59,10 @@ var (
 	// again can. A server that is offline, stopping or unreachable is never
 	// reported this way.
 	ErrDenied = errors.New("the paired server refused this device; pair with it again")
+	// ErrLocalOnly: the helper was started with --local-only (managed policy
+	// forbids remote Mesh networking). Only local identity and local container
+	// operations are permitted.
+	ErrLocalOnly = errors.New("remote mesh networking is disabled in local-only mode")
 )
 
 // IsStorageError reports whether err is a failure to persist mesh state.
@@ -150,17 +154,28 @@ func (h *Node) AcknowledgeStateReset() error { return h.acknowledgeStateReset() 
 // (up to 32 concurrent probes, 60 s wave limit) that updates Status and wakes
 // WaitStatus.
 func (h *Node) Discover() error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	r, err := h.currentRun()
 	if err != nil {
 		return err
 	}
 	return h.discover(r)
 }
-func (h *Node) StartPair(peerID string) (Pairing, error) { return h.startPair(peerID) }
+func (h *Node) StartPair(peerID string) (Pairing, error) {
+	if h.localOnly {
+		return Pairing{}, ErrLocalOnly
+	}
+	return h.startPair(peerID)
+}
 
 // DecidePair confirms ("confirm") or cancels ("reject") an active request.
 // Approval goes through ApprovePair, which records the host's role.
 func (h *Node) DecidePair(requestID, decision string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	if decision == "approve" {
 		return ErrInvalidRole
 	}
@@ -172,6 +187,9 @@ func (h *Node) DecidePair(requestID, decision string) error {
 // controller then stores the grant with this request's ID and role, replacing
 // any older grant for the same controller without inheriting its role.
 func (h *Node) ApprovePair(requestID, role string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	return h.decidePair(requestID, "approve", role)
 }
 
@@ -181,12 +199,20 @@ func (h *Node) ApprovePair(requestID, role string) error {
 func (h *Node) SetRole(id, role string) error            { return h.setRole(id, role) }
 func (h *Node) Revoke(id string) error                   { return h.revoke(id) }
 func (h *Node) Forget(id string) error                   { return h.forget(id) }
-func (h *Node) Dial(instanceID string) (net.Conn, error) { return h.dialTunnel(instanceID) }
+func (h *Node) Dial(instanceID string) (net.Conn, error) {
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
+	return h.dialTunnel(instanceID)
+}
 
 // DialBulk opens a paired RPC tunnel on an isolated HTTP/1.1 connection off the
 // persistent control mux lane, for large or long-lived transfers that must not
 // share a TCP connection with interactive RPCs.
 func (h *Node) DialBulk(instanceID string) (net.Conn, error) {
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
 	return h.dialTunnelHTTP(instanceID, "/v1/rpc", false)
 }
 
@@ -196,6 +222,9 @@ func (h *Node) DialBulk(instanceID string) (net.Conn, error) {
 // grant anything on this device's identity alone over that tunnel. Forwarded
 // streams always use an isolated HTTP/1.1 connection off the control mux lane.
 func (h *Node) DialForwarded(instanceID string) (net.Conn, error) {
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
 	return h.dialTunnelHTTP(instanceID, "/v1/rpc", true)
 }
 
@@ -206,6 +235,9 @@ func (h *Node) DialForwarded(instanceID string) (net.Conn, error) {
 // performs the pinned handshake. Closing the node while waiting returns
 // ErrClosed.
 func (h *Node) WaitServer(ctx context.Context, instanceID string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	return h.waitServer(ctx, instanceID)
 }
 func (h *Node) Close() { h.close() }

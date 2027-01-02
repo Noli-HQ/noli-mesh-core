@@ -693,6 +693,9 @@ func (h *Node) ContextRequest(parent context.Context, instanceID string, payload
 	if h.controller {
 		return nil, ErrControllerOnly
 	}
+	if h.localOnly {
+		return nil, ErrLocalOnly
+	}
 	if err := validateContextPayload(payload); err != nil {
 		return nil, err
 	}

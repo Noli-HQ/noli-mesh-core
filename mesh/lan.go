@@ -1077,6 +1077,9 @@ func (h *Node) reconcileLANAfterNetworkChange(ctx context.Context) {
 }
 
 func (h *Node) setLANEnabled(enabled bool) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
@@ -1188,6 +1191,9 @@ func (h *Node) setLANEnabled(enabled bool) error {
 }
 
 func (h *Node) trustLANNetwork(fingerprintID, label string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
@@ -1294,6 +1300,9 @@ func (h *Node) trustLANNetwork(fingerprintID, label string) error {
 }
 
 func (h *Node) forgetLANNetwork(fingerprintID string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
@@ -1379,6 +1388,9 @@ func (h *Node) openPairingWindow(duration time.Duration) (int64, error) {
 	if h.controller {
 		return 0, ErrControllerOnly
 	}
+	if h.localOnly {
+		return 0, ErrLocalOnly
+	}
 	if duration <= 0 {
 		duration = defaultLANPairingWindow
 	}
@@ -1436,6 +1448,9 @@ func (h *Node) closePairingWindow() error {
 	if h.controller {
 		return ErrControllerOnly
 	}
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.unlockQuiet()
@@ -1472,6 +1487,9 @@ type lanPeerSnapshotInput struct {
 // tag against disk.Outgoing) become auto-dialable; unpaired p=1 entries are
 // stored as candidates and probed strictly on explicit DiscoverLAN().
 func (h *Node) setLANPeers(rawJSON []byte) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	if len(rawJSON) > maxLANPeersJSONBytes {
 		return ErrInvalidLANPeers
 	}
@@ -1587,6 +1605,9 @@ func (h *Node) setLANPeers(rawJSON []byte) error {
 //   - Records verified candidates in r.lanPeers (in-memory, scoped to lanGen) so
 //     they appear in Status.Peers and can be paired via StartPair(instanceID).
 func (h *Node) discoverLAN() error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.mu.Lock()
 	if h.closed {
 		h.mu.unlockQuiet()

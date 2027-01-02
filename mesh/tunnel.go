@@ -386,6 +386,7 @@ func (h *Node) revoke(id string) error {
 	if h.run != nil {
 		h.run.closeInboundMux(id)
 	}
+	h.retireIncomingContainerGrantsLocked(id, "pairing_revoked")
 	for _, p := range h.pairs {
 		if p.view.Direction == "incoming" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
@@ -442,6 +443,11 @@ func (h *Node) setRole(id, role string) error {
 	if h.run != nil {
 		h.run.closeInboundMux(id)
 	}
+	if role == RoleControlNoSSH {
+		h.retireIncomingContainerGrantsLocked(id, "role_downgraded")
+	} else {
+		h.closeIncomingContainerTransportsLocked(id)
+	}
 	return err
 }
 
@@ -489,6 +495,7 @@ func (h *Node) forget(id string) error {
 	if h.run != nil {
 		h.run.closeOutboundMux(id)
 	}
+	h.retireOutgoingContainerGrantsLocked(id, "pairing_forgotten")
 	for _, p := range h.pairs {
 		if p.view.Direction == "outgoing" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""

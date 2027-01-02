@@ -192,11 +192,11 @@ class PublisherTargetsTest(unittest.TestCase):
         self.assertIn("windows-amd64 10.0", publish.RELEASE_DESCRIPTION)
         self.assertIn("windows-arm64 10.0", publish.RELEASE_DESCRIPTION)
 
-    def test_desktop_ipc_contract_is_9_and_state_is_3(self):
-        expected_desktop = {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
+    def test_desktop_ipc_contract_is_10_and_state_is_3(self):
+        expected_desktop = {"desktop_ipc": 10, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
         self.assertEqual(build.CONTRACTS, expected_desktop)
         self.assertEqual(publish.DESKTOP_CONTRACTS, expected_desktop)
-        self.assertEqual(publish.release_contracts(3), {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi": 3})
+        self.assertEqual(publish.release_contracts(3), {"desktop_ipc": 10, "mesh_wire": 1, "state": 3, "mobile_c_abi": 3})
 
 
 if __name__ == "__main__":

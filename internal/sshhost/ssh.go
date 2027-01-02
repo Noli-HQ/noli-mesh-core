@@ -105,11 +105,34 @@ func (h *Host) sshSigner(key crypto.PrivateKey) (ssh.Signer, error) {
 	return signer, nil
 }
 
+type channelBackend interface {
+	AllowsChannel(string) bool
+	ServeChannel(context.Context, ssh.NewChannel)
+}
+
+type nativeBackend struct{}
+
+func (nativeBackend) AllowsChannel(kind string) bool {
+	return kind == "session" || kind == "direct-tcpip" || kind == "direct-streamlocal@openssh.com"
+}
+
+func (nativeBackend) ServeChannel(ctx context.Context, channel ssh.NewChannel) {
+	if channel.ChannelType() == "session" {
+		serveSSHSession(ctx, channel)
+	} else {
+		serveSSHForward(ctx, channel)
+	}
+}
+
 // ServeSSH consumes an already authenticated application tunnel. The private
 // identity key stays within the native Go host and is used only as its SSH key.
 func (h *Host) ServeSSH(parent context.Context, conn net.Conn, key crypto.PrivateKey) {
+	h.serveSSHWithBackend(parent, conn, key, nativeBackend{})
+}
+
+func (h *Host) serveSSHWithBackend(parent context.Context, conn net.Conn, key crypto.PrivateKey, backend channelBackend) {
 	defer conn.Close()
-	if privilegedProcess() || parent.Err() != nil {
+	if backend == nil || privilegedProcess() || parent.Err() != nil {
 		return
 	}
 	signer, err := h.sshSigner(key)
@@ -143,8 +166,7 @@ func (h *Host) ServeSSH(parent context.Context, conn net.Conn, key crypto.Privat
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	for channel := range channels {
-		kind := channel.ChannelType()
-		if kind != "session" && kind != "direct-tcpip" && kind != "direct-streamlocal@openssh.com" {
+		if !backend.AllowsChannel(channel.ChannelType()) {
 			channel.Reject(ssh.UnknownChannelType, "unsupported SSH channel")
 			continue
 		}
@@ -165,11 +187,7 @@ func (h *Host) ServeSSH(parent context.Context, conn net.Conn, key crypto.Privat
 		go func(channel ssh.NewChannel) {
 			defer workers.Done()
 			defer func() { <-permits; <-h.channels }()
-			if channel.ChannelType() == "session" {
-				serveSSHSession(ctx, channel)
-			} else {
-				serveSSHForward(ctx, channel)
-			}
+			backend.ServeChannel(ctx, channel)
 		}(channel)
 	}
 	cancel()

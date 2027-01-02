@@ -398,6 +398,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 						_ = forceCloseConn(live)
 					}
 					r.closeInboundMux(controllerID)
+					h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
 				}
 				message := err.Error()
 				p.view.State, p.view.Code, p.view.Error = "error", "", &message
@@ -411,6 +412,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 					_ = forceCloseConn(live)
 				}
 				r.closeInboundMux(controllerID)
+				h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
 			}
 			p.view.State, p.view.Code = "complete", ""
 			h.mu.Unlock()
@@ -499,6 +501,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 						}
 						delete(h.outbound, p.view.InstanceID)
 						r.closeOutboundMux(p.view.InstanceID)
+						h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
 					}
 					message := err.Error()
 					p.view.State, p.view.Code, p.view.Error = "error", "", &message
@@ -512,6 +515,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 					}
 					delete(h.outbound, p.view.InstanceID)
 					r.closeOutboundMux(p.view.InstanceID)
+					h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
 				}
 				p.view.State, p.view.Code = "complete", ""
 				h.mu.Unlock()

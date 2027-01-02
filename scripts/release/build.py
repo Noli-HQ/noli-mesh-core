@@ -73,6 +73,11 @@ TAG = mobile.STABLE_TAG
 STRICT_STABLE_TAG = re.compile(r"v" + mobile.BASE_VERSION.pattern)
 CHANGELOG_HEADING = re.compile(r"^## (0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\s*$")
 NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|authors)([._-].*)?$", re.I)
+# desktop_ipc 10 adds optional container capability discovery (Noli-C2C /
+# Noli-Container-SSH), grant-scoped C2C multiplexing over CONNECT /v1/container-c2c,
+# host-terminated container SSH over CONNECT /v1/ssh-container and local control,
+# single-owner container_policy with coalesced grant_state events, --container-broker,
+# --local-only, and ssh-stdio --container <24-hex-slug>.
 # desktop_ipc 9 and state 3 add canonical InstanceID-keyed peers, tandem
 # LAN-direct transport + trust/pairing-window controls, and self-hosted
 # Headscale control server + pre-auth key controls (diskState.Version 2).
@@ -84,7 +89,7 @@ NOTICE = re.compile(r"^(licen[cs]e|copying|copyright|notice|authors)([._-].*)?$"
 # desktop_ipc 4 and state 2 (0.2.0): the status_wait and set_role ops, dial's
 # forwarded field (rc.8) and the control_no_ssh controller role, which an older
 # core cannot read from state.
-CONTRACTS = {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
+CONTRACTS = {"desktop_ipc": 10, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
 
 
 class ReleaseError(Exception):

@@ -52,6 +52,21 @@ func TestMobileDependencyGraphExcludesSSHAndDesktop(t *testing.T) {
 			if output, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("mesh does not build for %s: %v\n%s", goos, err, output)
 			}
+			verifyMobileMeshFileSelection(t, goos, "")
+		})
+	}
+	// Positive desktop control: desktop builds select desktop container files and exclude container_mobile.go.
+	for _, goos := range []string{"darwin", "linux", "windows"} {
+		t.Run("desktop_files_"+goos, func(t *testing.T) {
+			files := listMeshGoFiles(t, goos, "amd64", "")
+			for _, want := range []string{"container.go", "container_wire.go", "container_c2c.go", "container_ssh.go"} {
+				if !files[want] {
+					t.Errorf("desktop %s mesh build missing %s", goos, want)
+				}
+			}
+			if files["container_mobile.go"] {
+				t.Errorf("desktop %s mesh build unexpectedly selected container_mobile.go", goos)
+			}
 		})
 	}
 	// Negative control: the desktop helper does link SSH.
@@ -153,7 +168,41 @@ func TestMobileTaggedDependencyGraphExcludesSlimmedFeatures(t *testing.T) {
 			if output, err := build.CombinedOutput(); err != nil {
 				t.Fatalf("mesh does not build for %s with MOBILE_TAGS: %v\n%s", goos, err, output)
 			}
+			verifyMobileMeshFileSelection(t, goos, tags)
 		})
+	}
+}
+
+func listMeshGoFiles(t *testing.T, goos, goarch, tags string) map[string]bool {
+	t.Helper()
+	args := []string{"list", "-f", `{{join .GoFiles " "}}`}
+	if tags != "" {
+		args = append(args, "-tags", tags)
+	}
+	args = append(args, "../../mesh")
+	cmd := exec.Command(filepath.Join(runtime.GOROOT(), "bin", "go"), args...)
+	cmd.Env = append(os.Environ(), "GOOS="+goos, "GOARCH="+goarch, "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("go list GoFiles for %s/%s (tags=%q) failed: %v\n%s", goos, goarch, tags, err, out)
+	}
+	present := map[string]bool{}
+	for _, f := range strings.Fields(string(out)) {
+		present[f] = true
+	}
+	return present
+}
+
+func verifyMobileMeshFileSelection(t *testing.T, goos, tags string) {
+	t.Helper()
+	files := listMeshGoFiles(t, goos, "arm64", tags)
+	if !files["container_mobile.go"] {
+		t.Errorf("%s mobile mesh build (tags=%q) did not select container_mobile.go", goos, tags)
+	}
+	for _, forbidden := range []string{"container.go", "container_wire.go", "container_c2c.go", "container_ssh.go", "ssh.go"} {
+		if files[forbidden] {
+			t.Errorf("%s mobile mesh build (tags=%q) unexpectedly selected %s", goos, tags, forbidden)
+		}
 	}
 }
 

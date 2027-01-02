@@ -362,6 +362,8 @@ type Node struct {
 	contextActive           int
 	closed                  bool
 	controller              bool
+	localOnly               bool
+	containers              containerState
 	// udpPort caches the last locally bound Tailscale UDP port in memory across
 	// Suspend/Resume (cleared on Logout). Guarded by mu.
 	udpPort uint16
@@ -629,6 +631,7 @@ type Option func(*openOptions)
 type openOptions struct {
 	protector    KeyProtector
 	protectorSet bool
+	localOnly    bool
 }
 
 // WithKeyProtector seals the identity, grants and tsnet state under data keys
@@ -636,6 +639,14 @@ type openOptions struct {
 // makes opening fail rather than fall back to plaintext.
 func WithKeyProtector(protector KeyProtector) Option {
 	return func(o *openOptions) { o.protector, o.protectorSet = protector, true }
+}
+
+// WithLocalOnly loads the existing application identity and serves only local
+// control and local container SSH without activating remote networking,
+// listeners, discovery, or remote dialing. Saved remote configuration is
+// preserved untouched on disk.
+func WithLocalOnly() Option {
+	return func(o *openOptions) { o.localOnly = true }
 }
 
 func openNode(dir, name string, host Host, controller bool, options []Option) (*Node, error) {
@@ -697,6 +708,7 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		outbound:    map[string]map[net.Conn]struct{}{},
 		grantGen:    map[string]uint64{},
 		controller:  controller,
+		localOnly:   opts.localOnly,
 	}
 	if friendsSupported {
 		if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
@@ -859,6 +871,19 @@ func (h *Node) statusLocked() (Status, bool) {
 	sort.Slice(s.Servers, func(i, j int) bool { return s.Servers[i].InstanceID < s.Servers[j].InstanceID })
 	sort.Slice(s.Controllers, func(i, j int) bool { return s.Controllers[i].ControllerID < s.Controllers[j].ControllerID })
 	sort.Slice(s.Pairings, func(i, j int) bool { return s.Pairings[i].RequestID < s.Pairings[j].RequestID })
+	if h.localOnly {
+		s.Enabled = false
+		s.State = "disabled"
+		s.AuthURL = nil
+		s.Tailscale.Enabled = false
+		s.Tailscale.State = "disabled"
+		s.Tailscale.AuthURL = nil
+		s.LAN.Enabled = false
+		s.LAN.State = "disabled"
+		s.LAN.Port = 0
+		s.LAN.PairingWindowUntil = 0
+		s.LAN.CurrentNetworks = nil
+	}
 	return s, expired
 }
 
@@ -924,6 +949,9 @@ func (h *Node) enable(interactive bool) error {
 }
 
 func (h *Node) enableInternal(interactive bool, authKey string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
@@ -1483,6 +1511,7 @@ func (h *Node) closeConnectionsByTransportLocked(transport TransportKind, gen ui
 			_ = forceCloseConn(conn)
 		}
 	}
+	h.closeContainerByTransportLocked(transport, gen)
 	for _, p := range h.pairs {
 		if p.transport == transport && (gen == 0 || p.slotGen == gen) && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
@@ -1516,6 +1545,7 @@ func (h *Node) closeConnectionsLocked() {
 	for conn := range h.shareIngress {
 		_ = forceCloseConn(conn)
 	}
+	h.closeAllRemoteContainerLocked()
 	for _, p := range h.pairs {
 		if p.view.State == "pending" || p.view.State == "approved" {
 			p.view.State, p.view.Code = "rejected", ""
@@ -1642,6 +1672,7 @@ func (h *Node) stopRun(r *networkRun) {
 	r.ts = nil
 	r.lan = nil
 	h.closeConnectionsLocked()
+	h.fenceAllContainerGrantsLocked("shutdown")
 	h.mu.Unlock()
 	if lan != nil {
 		h.stopLANSlot(r, lan)
@@ -1690,6 +1721,7 @@ func (h *Node) disconnect() error {
 		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
+	h.fenceAllContainerGrantsLocked("shutdown")
 	h.mu.Unlock()
 	if r != nil {
 		h.stopRun(r)
@@ -1763,6 +1795,7 @@ func (h *Node) logout() error {
 		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
+	h.retireAllContainerGrantsLocked("logout")
 	h.disk, h.identity, h.id = state, identity, id
 	h.pairs = map[string]*pendingPair{}
 	h.grantGen = map[string]uint64{}
@@ -1852,6 +1885,7 @@ func (h *Node) close() {
 		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
+	h.fenceAllContainerGrantsLocked("shutdown")
 	h.mu.Unlock()
 	if r != nil {
 		h.stopRun(r)

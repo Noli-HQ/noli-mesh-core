@@ -227,6 +227,14 @@ func validControlRequest(req controlRequest) bool {
 		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
 			return false
 		}
+	case "container_capabilities", "container_policy":
+		if req.InstanceID != "" || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) != 0 {
+			return false
+		}
+	case "ssh_container_dial":
+		if !isCanonicalInstanceID(req.InstanceID) || req.PeerID != "" || req.RequestID != "" || req.ControllerID != "" || len(req.Payload) == 0 {
+			return false
+		}
 	}
 	return req.TimeoutMS == nil || *req.TimeoutMS >= 0
 }
@@ -274,6 +282,7 @@ func serveControl(h controlNode, listener net.Listener) error {
 	waits := make(chan struct{}, maxControlWaits)
 	statusStreams := make(chan struct{}, maxControlStatusStreams)
 	forwards := newForwardManager(h, tunnels)
+	containers := newContainerSupervisor()
 	watchCtx, cancelWatch := context.WithCancel(context.Background())
 	watchDone := make(chan struct{})
 	go func() {
@@ -282,6 +291,7 @@ func serveControl(h controlNode, listener net.Listener) error {
 	}()
 	defer func() {
 		cancelWatch()
+		containers.closePermanent()
 		forwards.closePermanent()
 		<-watchDone
 	}()
@@ -292,7 +302,7 @@ func serveControl(h controlNode, listener net.Listener) error {
 		}
 		select {
 		case requests <- struct{}{}:
-			go controlConn(h, conn, requests, tunnels, contexts, waits, statusStreams, shares, forwards)
+			go controlConn(h, conn, requests, tunnels, contexts, waits, statusStreams, shares, forwards, containers)
 		default:
 			conn.Close()
 		}
@@ -388,7 +398,7 @@ func controlReply(conn net.Conn, value any, err error) error {
 	return writeErr
 }
 
-func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, waits, statusStreams, shares chan struct{}, forwards *forwardManager) {
+func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, waits, statusStreams, shares chan struct{}, forwards *forwardManager, containers *containerSupervisor) {
 	defer func() {
 		if requests != nil {
 			<-requests
@@ -414,6 +424,7 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 		eofErr = decoder.Decode(new(any))
 	}
 	valid := decodeErr == nil && eofErr == io.EOF && validControlRequest(req)
+	var containerSSHInstanceID, containerSSHSlug string
 	if valid {
 		switch {
 		case isForwardOp(req.Op):
@@ -422,6 +433,10 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 			valid = validStatusStreamRequestJSON(line)
 		case req.Op == "dial":
 			valid = validDialRequestJSON(line)
+		case req.Op == "container_capabilities", req.Op == "container_policy":
+			valid = validEmptyControlOpJSON(line, req.Op)
+		case req.Op == "ssh_container_dial":
+			containerSSHInstanceID, containerSSHSlug, valid = parseSSHContainerDialJSON(line)
 		}
 	}
 	clear(line)
@@ -434,6 +449,13 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 		return
 	}
 	conn.SetReadDeadline(time.Time{})
+	releaseRequest := func() {
+		if requests != nil {
+			<-requests
+			requests = nil
+		}
+	}
+	cn, _ := h.(containerControlNode)
 	var value any
 	switch req.Op {
 	case "status":
@@ -563,11 +585,27 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 	case "forget":
 		err = forwards.runDestructive(req.InstanceID, false, func() error { return h.Forget(req.InstanceID) })
 	case "forward_open":
-		value, err = forwards.open(req.InstanceID)
+		if cn != nil && cn.IsLocalOnly() {
+			err = mesh.ErrLocalOnly
+		} else {
+			value, err = forwards.open(req.InstanceID)
+		}
 	case "forward_close":
 		forwards.closeInstance(req.InstanceID)
 	case "forward_list":
 		value = forwards.list()
+	case "container_capabilities":
+		if cn == nil {
+			err = mesh.ErrContainerUnsupported
+		} else {
+			value = cn.ContainerCapabilities()
+		}
+	case "container_policy":
+		serveContainerPolicy(cn, containers, conn, reader, releaseRequest)
+		return
+	case "ssh_container_dial":
+		handleSSHContainerDial(h, cn, containers, conn, reader, containerSSHInstanceID, containerSSHSlug, tunnels, releaseRequest)
+		return
 	case "ssh_info":
 		value, err = h.SSHInfo(req.InstanceID)
 	case "context_request":
