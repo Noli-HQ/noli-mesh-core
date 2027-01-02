@@ -57,9 +57,13 @@ type containerExecResult struct {
 	err      error
 }
 
+// containerControlWriteTimeout bounds resize/signal control frames on the SSH
+// request loop (overridable in tests for deterministic sub-second checks).
+var containerControlWriteTimeout = 2 * time.Second
+
 func (b *containerExecBridge) writeFrame(kind byte, payload []byte, bounded bool) error {
 	if bounded {
-		timer := time.NewTimer(2 * time.Second)
+		timer := time.NewTimer(containerControlWriteTimeout)
 		select {
 		case b.writeSem <- struct{}{}:
 			timer.Stop()
@@ -78,7 +82,7 @@ func (b *containerExecBridge) writeFrame(kind byte, payload []byte, bounded bool
 	}
 	defer func() { <-b.writeSem }()
 	if bounded {
-		_ = b.conn.SetWriteDeadline(time.Now().Add(2 * time.Second))
+		_ = b.conn.SetWriteDeadline(time.Now().Add(containerControlWriteTimeout))
 		err := WriteContainerFrame(b.conn, kind, payload)
 		_ = b.conn.SetWriteDeadline(time.Time{})
 		if err != nil {
@@ -145,7 +149,10 @@ func startContainerExecBridge(ctx context.Context, channel ssh.Channel, brokerCo
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					_ = bridge.writeFrame(ContainerFrameEOF, nil, true)
+					// Stdin EOF stays unbounded like stdin data so slow consumers
+					// under backpressure are never aborted prematurely; revocation
+					// and session close still interrupt via closeConn().
+					_ = bridge.writeFrame(ContainerFrameEOF, nil, false)
 				}
 				return
 			}

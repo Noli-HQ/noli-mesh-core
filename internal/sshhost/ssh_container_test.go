@@ -17,19 +17,20 @@ import (
 )
 
 type recordedBroker struct {
-	mu          sync.Mutex
-	execReqs    []ContainerExecRequest
-	sftpCalls   int
-	dialPorts   []uint16
-	resizes     [][4]byte
-	signals     []string
-	sftpErr     error
-	dialErr     error
-	openConns   []net.Conn
-	blockExec   chan struct{}
-	execEntered chan struct{}
-	stallRead   bool
-	eofNoExit   bool
+	mu           sync.Mutex
+	execReqs     []ContainerExecRequest
+	sftpCalls    int
+	dialPorts    []uint16
+	resizes      [][4]byte
+	signals      []string
+	sftpErr      error
+	dialErr      error
+	openConns    []net.Conn
+	blockExec    chan struct{}
+	execEntered  chan struct{}
+	stallRead    bool
+	eofNoExit    bool
+	delayReadDur time.Duration
 }
 
 func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest) (net.Conn, error) {
@@ -39,6 +40,7 @@ func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest)
 	entered := b.execEntered
 	stallRead := b.stallRead
 	eofNoExit := b.eofNoExit
+	delayReadDur := b.delayReadDur
 	b.mu.Unlock()
 
 	c1, c2 := net.Pipe()
@@ -53,6 +55,9 @@ func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest)
 			case entered <- struct{}{}:
 			default:
 			}
+		}
+		if delayReadDur > 0 {
+			time.Sleep(delayReadDur)
 		}
 		if eofNoExit {
 			// Write partial stdout and close WITHOUT Frame 5 exit (simulating broker crash).
@@ -578,6 +583,46 @@ func TestSSHContainerUnexpectedEOFAndStalledBrokerRevocation(t *testing.T) {
 		<-b.stdinDone
 		cancel()
 	}
+
+	// 4. Slow stdin consumer backpressure > 2x containerControlWriteTimeout MUST NOT
+	// abort ContainerFrameEOF, while a stalled control write (resize) acquiring writeSem
+	// DOES time out at containerControlWriteTimeout and close the bridge cleanly!
+	prevTO := containerControlWriteTimeout
+	containerControlWriteTimeout = 60 * time.Millisecond
+	t.Cleanup(func() { containerControlWriteTimeout = prevTO })
+
+	brokerSlowStdin := &recordedBroker{delayReadDur: 150 * time.Millisecond}
+	_, clientSlow, _ := startContainerSSHFixture(t, brokerSlowStdin)
+	sessSlow, err := clientSlow.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var slowOut bytes.Buffer
+	sessSlow.Stdin = bytes.NewReader([]byte("slow-consumer-stdin"))
+	sessSlow.Stdout = &slowOut
+	err = sessSlow.Run("cat")
+	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 7 {
+		t.Fatalf("slow stdin consumer should complete with exit 7 (not 255 timeout), got err=%v", err)
+	}
+	if slowOut.String() != "OUT:cat:slow-consumer-stdin" {
+		t.Fatalf("slow stdin consumer output mismatch: %q", slowOut.String())
+	}
+	_ = sessSlow.Close()
+
+	// Stalled control write after acquiring writeSem immediately (no stdin blocking)
+	// MUST hit SetWriteDeadline and close the bridge cleanly without hanging!
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	ch1, ch2 := net.Pipe()
+	defer ch2.Close()
+	bCtrl := startContainerExecBridge(context.Background(), &pipeSSHChannel{Conn: ch1}, c1)
+	if err := bCtrl.resize(100, 40); err == nil {
+		t.Fatal("stalled resize write unexpectedly succeeded")
+	}
+	_ = ch2.Close()
+	bCtrl.close()
+	<-bCtrl.done
+	<-bCtrl.stdinDone
 }
 
 type pipeSSHChannel struct {

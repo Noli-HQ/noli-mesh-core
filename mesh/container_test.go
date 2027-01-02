@@ -497,31 +497,45 @@ func TestContainerRegistryLeasesAndValidation(t *testing.T) {
 		t.Fatalf("same-seq retry with explicit ops:[] must conflict with omitted ops, got %v", err)
 	}
 
-	// Sleep-then-shorter-TTL renewal: 4h lease sleeps 3h (monotonic stays ~4h ahead),
-	// then renews to wallNow+2h (strictly later wall clock, shorter than stale monotonic).
+	// Sleep-then-shorter-TTL renewal: register a 4h lease with real time.Now()
+	// (so g.deadline carries real monotonic now+4h), then shift ONLY g.expiresAt
+	// back by 3h (simulating 3h of host sleep where wall clock advanced 3h while
+	// Go's monotonic clock paused, leaving 1h wall remaining vs 4h monotonic).
+	// Renewing to wallNow+2h strictly advances expires_at while wallDeadline
+	// (now+2h) is earlier than stale g.deadline (now+4h) -> MUST succeed!
 	seq++
 	sleepRenGID := makeGrantHex('7')
-	t0 := time.Now()
 	a.Node.mu.Lock()
-	a.Node.containers.nowFn = func() time.Time { return t0 }
+	a.Node.containers.nowFn = nil
 	a.Node.mu.unlockQuiet()
+	realBase := time.Now()
+	fourHoursMS := (4 * time.Hour).Milliseconds()
 	if _, err := pa.RegisterC2C(seq, C2CRegisterRequest{
 		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
-		Grant: C2CGrantSpec{GrantID: sleepRenGID, SourcePeerID: a.Node.id, SourceThreadID: "sr", TargetThreadID: "tr", TargetPort: 3099, ExpiresAt: t0.Round(0).Add(4 * time.Hour).UnixMilli()},
+		Grant: C2CGrantSpec{GrantID: sleepRenGID, SourcePeerID: a.Node.id, SourceThreadID: "sr", TargetThreadID: "tr", TargetPort: 3099, TTLMS: &fourHoursMS},
 	}); err != nil {
 		t.Fatalf("register sleep-renew grant: %v", err)
 	}
-	// Simulate 3h host sleep: wall clock advances 3h while monotonic stays pinned near t0.
-	tAfterSleep := t0.Round(0).Add(3 * time.Hour)
 	a.Node.mu.Lock()
-	a.Node.containers.nowFn = func() time.Time { return tAfterSleep }
+	sg := a.Node.containers.active[sleepRenGID]
+	sg.expiresAt = sg.expiresAt.Add(-3 * time.Hour) // Wall now has ~1h left; monotonic g.deadline still has ~4h!
+	oldMonoDeadline := sg.deadline
 	a.Node.mu.unlockQuiet()
 	seq++
-	if rep, err := pa.RenewGrant(seq, GrantRenewRequest{
-		GrantID:   sleepRenGID,
-		ExpiresAt: tAfterSleep.Add(2 * time.Hour).UnixMilli(),
-	}); err != nil || rep.ExpiresAt != tAfterSleep.Add(2*time.Hour).UnixMilli() {
-		t.Fatalf("post-sleep shorter-TTL renewal should succeed: rep=%+v err=%v", rep, err)
+	twoHoursMS := (2 * time.Hour).Milliseconds()
+	rep, err := pa.RenewGrant(seq, GrantRenewRequest{
+		GrantID: sleepRenGID,
+		TTLMS:   &twoHoursMS,
+	})
+	if err != nil {
+		t.Fatalf("post-sleep shorter-TTL renewal should succeed: err=%v", err)
+	}
+	a.Node.mu.Lock()
+	newMonoDeadline := a.Node.containers.active[sleepRenGID].deadline
+	a.Node.mu.unlockQuiet()
+	if !newMonoDeadline.Before(oldMonoDeadline) || rep.ExpiresAt < realBase.Round(0).Add(119*time.Minute).UnixMilli() {
+		t.Fatalf("expected post-sleep renewal to tighten stale monotonic deadline and advance expires_at: old=%v new=%v rep=%+v",
+			oldMonoDeadline, newMonoDeadline, rep)
 	}
 }
 
