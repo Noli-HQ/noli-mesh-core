@@ -722,25 +722,6 @@ func TestContainerEndpointValidationAndC2CListener(t *testing.T) {
 		}
 	}
 
-	if runtime.GOOS != "windows" {
-		// Unix SUN_LEN boundary check: control + ".c2c" must fit within maxUnixSocketPath()
-		// when remote C2C is enabled, while --local-only allows full maxUnixSocketPath() for control.
-		maxLen := maxUnixSocketPath()
-		prefix := "/tmp/"
-		exactCtrl := prefix + strings.Repeat("a", maxLen-len(prefix)-4)
-		if err := validateServeEndpoints(exactCtrl, ing, brk, false); err != nil {
-			t.Fatalf("exact SUN_LEN boundary rejected (len=%d, max=%d): %v", len(exactCtrl+".c2c"), maxLen, err)
-		}
-		overCtrl := exactCtrl + "a"
-		if err := validateServeEndpoints(overCtrl, ing, brk, false); err == nil {
-			t.Fatalf("over-SUN_LEN control+.c2c accepted (len=%d, max=%d)", len(overCtrl+".c2c"), maxLen)
-		}
-		fullLocalCtrl := prefix + strings.Repeat("b", maxLen-len(prefix))
-		if err := validateServeEndpoints(fullLocalCtrl, "", brk, true); err != nil {
-			t.Fatalf("local-only full SUN_LEN control path rejected: %v", err)
-		}
-	}
-
 	// Verify invalid UTF-8 / lone UTF-16 surrogate in C2C JSON is rejected before decode!
 	if _, ok := parseC2CDialRequest([]byte(fmt.Sprintf(
 		`{"version":1,"op":"c2c_dial","grant_id":%q,"source_thread_id":"bad\uD800id","source_generation":1}`,

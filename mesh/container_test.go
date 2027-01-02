@@ -192,6 +192,16 @@ func readTestFrame(r io.Reader) (byte, []byte, error) {
 	return hdr[0], payload, nil
 }
 
+func requireUnprivilegedContainerTest(t *testing.T) {
+	t.Helper()
+	if privilegedProcess() {
+		if os.Getenv(standardUserRun) != "" {
+			t.Fatal("the standard-user run is still privileged")
+		}
+		t.Skip("container operations intentionally refuse privileged helpers")
+	}
+}
+
 func attachMockContainerHost(t *testing.T, n *testNode) *mockContainerHost {
 	t.Helper()
 	n.Node.mu.Lock()
@@ -988,6 +998,7 @@ func TestContainerPolicyEpochFencingAndEvents(t *testing.T) {
 }
 
 func TestC2CEndToEndAndSecurity(t *testing.T) {
+	requireUnprivilegedContainerTest(t)
 	network := newNetwork()
 	a := startNode(t, network, "c2c-a", "", "")
 	b := startNode(t, network, "c2c-b", "", "")
@@ -1188,6 +1199,7 @@ func TestC2CEndToEndAndSecurity(t *testing.T) {
 }
 
 func TestC2CDelayedACKBlockingAndRebuild(t *testing.T) {
+	requireUnprivilegedContainerTest(t)
 	network := newNetwork()
 	a := startNode(t, network, "ack-a", "", "")
 	b := startNode(t, network, "ack-b", "", "")
@@ -1242,7 +1254,11 @@ func TestC2CDelayedACKBlockingAndRebuild(t *testing.T) {
 		s1, err = a.Node.DialC2C(context.Background(), gid, "sa", 1)
 		s1Done <- err
 	}()
-	<-firstEntered
+	select {
+	case <-firstEntered:
+	case err := <-s1Done:
+		t.Fatalf("DialC2C s1 returned before reaching target broker: %v", err)
+	}
 
 	// While s1 is still waiting for target broker dial, s2 MUST succeed over the same session!
 	s2, err := a.Node.DialC2C(context.Background(), gid, "sa", 1)
@@ -1371,6 +1387,7 @@ func TestC2CFramingHalfCloseAndNoIdleCutoff(t *testing.T) {
 }
 
 func TestC2CPerPeerStreamCapIs64AndDiscoveryValidation(t *testing.T) {
+	requireUnprivilegedContainerTest(t)
 	// Verify per-peer cap = 64 lets two sibling grants each hold 32 streams without starving each other.
 	network := newNetwork()
 	a := startNode(t, network, "cap-a", "", "")
@@ -1479,6 +1496,7 @@ func TestC2CPerPeerStreamCapIs64AndDiscoveryValidation(t *testing.T) {
 }
 
 func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
+	requireUnprivilegedContainerTest(t)
 	// 1. Remote container SSH with % thread ID (via 24-hex target_slug) and 0->1 / 1->0 grant_state events!
 	network := newNetwork()
 	a := startNode(t, network, "sshc-a", "", "")
@@ -1842,6 +1860,7 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 }
 
 func TestSSHContainerRemoteBindSlugAndSetupCancel(t *testing.T) {
+	requireUnprivilegedContainerTest(t)
 	network := newNetwork()
 	a := startNode(t, network, "bind-a", "", "")
 	b := startNode(t, network, "bind-b", "", "")
