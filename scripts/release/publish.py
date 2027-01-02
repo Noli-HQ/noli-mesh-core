@@ -28,7 +28,7 @@ import mobile
 
 
 # Desktop archives contain no mobile library, so their mobile_c_abi is null.
-DESKTOP_CONTRACTS = {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
+DESKTOP_CONTRACTS = {"desktop_ipc": 10, "mesh_wire": 1, "state": 3, "mobile_c_abi": None}
 DRY_RUN_VERSION = mobile.DRY_RUN_VERSION
 
 
@@ -78,7 +78,7 @@ RELEASE_DESCRIPTION = release_description(tuple(TARGETS))
 
 
 def release_contracts(abi):
-    return {"desktop_ipc": 9, "mesh_wire": 1, "state": 3, "mobile_c_abi": abi}
+    return {"desktop_ipc": 10, "mesh_wire": 1, "state": 3, "mobile_c_abi": abi}
 
 
 TAG_PATTERN = mobile.STABLE_TAG

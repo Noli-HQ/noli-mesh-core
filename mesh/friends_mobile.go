@@ -33,6 +33,9 @@ func (h *Node) resetFriendsLocked(string) {}
 
 // SetFriends fails closed on builds that omit Serve/ACME or target mobile.
 func (h *Node) SetFriends(bool, *string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	return errors.New("friends unavailable")
 }
 

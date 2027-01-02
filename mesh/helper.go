@@ -69,20 +69,20 @@ type LANStatus struct {
 }
 
 type Status struct {
-	ShareAPI    uint32          `json:"share_api,omitempty"`
-	Tailnet     string          `json:"tailnet,omitempty"`
-	Friends     *FriendsStatus  `json:"friends,omitempty"`
-	Enabled     bool            `json:"enabled"`
-	State       string          `json:"state"`
-	AuthURL     *string         `json:"auth_url"`
-	Error       *string         `json:"error"`
-	InstanceID  string          `json:"instance_id"`
-	Name        string          `json:"name"`
-	Peers       []Peer          `json:"peers"`
-	Servers     []PairedServer  `json:"servers"`
-	Controllers []Controller    `json:"controllers"`
-	Pairings    []Pairing       `json:"pairings"`
-	ContextAPI  uint32          `json:"context_api"`
+	ShareAPI    uint32         `json:"share_api,omitempty"`
+	Tailnet     string         `json:"tailnet,omitempty"`
+	Friends     *FriendsStatus `json:"friends,omitempty"`
+	Enabled     bool           `json:"enabled"`
+	State       string         `json:"state"`
+	AuthURL     *string        `json:"auth_url"`
+	Error       *string        `json:"error"`
+	InstanceID  string         `json:"instance_id"`
+	Name        string         `json:"name"`
+	Peers       []Peer         `json:"peers"`
+	Servers     []PairedServer `json:"servers"`
+	Controllers []Controller   `json:"controllers"`
+	Pairings    []Pairing      `json:"pairings"`
+	ContextAPI  uint32         `json:"context_api"`
 	// StateReset names why protected state was replaced by a new identity
 	// (StateReset* constants). Empty for desktop state and after acknowledgement.
 	StateReset string          `json:"state_reset,omitempty"`
@@ -344,24 +344,27 @@ type Node struct {
 	// discoveryDeadline replaces the 8 s pass bound when set (tests). Guarded by discovery.
 	discoveryDeadline time.Duration
 	// Test overrides for discovery intervals/timeouts (0 uses production defaults).
-	discoverySweep          time.Duration
-	discoveryNegTTL         time.Duration
-	discoveryOfflineBackoff time.Duration
-	discoveryFallbackBudget time.Duration
-	discoveryProbeTimeout   time.Duration
-	discoveryRetryDelays    []time.Duration
-	discoveryLoopRetryMin   time.Duration
-	discoveryLoopRetryMax   time.Duration
-	discoveryPairedMin      time.Duration
-	discoveryPairedMax      time.Duration
-	run                     *networkRun
-	pairs                   map[string]*pendingPair
-	connections             map[net.Conn]connMeta
-	inbound                 map[string]map[net.Conn]struct{}
-	outbound                map[string]map[net.Conn]struct{}
-	contextActive           int
-	closed                  bool
-	controller              bool
+	discoverySweep            time.Duration
+	discoveryNegTTL           time.Duration
+	discoveryOfflineBackoff   time.Duration
+	discoveryFallbackBudget   time.Duration
+	discoveryProbeTimeout     time.Duration
+	discoveryRetryDelays      []time.Duration
+	discoveryLoopRetryMin     time.Duration
+	discoveryLoopRetryMax     time.Duration
+	discoveryPairedMin        time.Duration
+	discoveryPairedMax        time.Duration
+	run                       *networkRun
+	pairs                     map[string]*pendingPair
+	connections               map[net.Conn]connMeta
+	inbound                   map[string]map[net.Conn]struct{}
+	outbound                  map[string]map[net.Conn]struct{}
+	contextActive             int
+	closed                    bool
+	controller                bool
+	localOnly                 bool
+	containerBrokerConfigured bool
+	containers                containerState
 	// udpPort caches the last locally bound Tailscale UDP port in memory across
 	// Suspend/Resume (cleared on Logout). Guarded by mu.
 	udpPort uint16
@@ -629,6 +632,7 @@ type Option func(*openOptions)
 type openOptions struct {
 	protector    KeyProtector
 	protectorSet bool
+	localOnly    bool
 }
 
 // WithKeyProtector seals the identity, grants and tsnet state under data keys
@@ -636,6 +640,14 @@ type openOptions struct {
 // makes opening fail rather than fall back to plaintext.
 func WithKeyProtector(protector KeyProtector) Option {
 	return func(o *openOptions) { o.protector, o.protectorSet = protector, true }
+}
+
+// WithLocalOnly loads the existing application identity and serves only local
+// control and local container SSH without activating remote networking,
+// listeners, discovery, or remote dialing. Saved remote configuration is
+// preserved untouched on disk.
+func WithLocalOnly() Option {
+	return func(o *openOptions) { o.localOnly = true }
 }
 
 func openNode(dir, name string, host Host, controller bool, options []Option) (*Node, error) {
@@ -683,20 +695,22 @@ func openNode(dir, name string, host Host, controller bool, options []Option) (*
 		return nil, err
 	}
 	h := &Node{
-		store:       store,
-		disk:        state,
-		identity:    identity,
-		id:          id,
-		name:        cleanName(name),
-		host:        host,
-		tsState:     "disabled",
-		lanState:    "disabled",
-		pairs:       map[string]*pendingPair{},
-		connections: map[net.Conn]connMeta{},
-		inbound:     map[string]map[net.Conn]struct{}{},
-		outbound:    map[string]map[net.Conn]struct{}{},
-		grantGen:    map[string]uint64{},
-		controller:  controller,
+		store:                     store,
+		disk:                      state,
+		identity:                  identity,
+		id:                        id,
+		name:                      cleanName(name),
+		host:                      host,
+		tsState:                   "disabled",
+		lanState:                  "disabled",
+		pairs:                     map[string]*pendingPair{},
+		connections:               map[net.Conn]connMeta{},
+		inbound:                   map[string]map[net.Conn]struct{}{},
+		outbound:                  map[string]map[net.Conn]struct{}{},
+		grantGen:                  map[string]uint64{},
+		controller:                controller,
+		localOnly:                 opts.localOnly,
+		containerBrokerConfigured: initContainerHost(host),
 	}
 	if friendsSupported {
 		if _, ok := host.(FriendsHost); ok && !controller && opts.protector == nil {
@@ -859,6 +873,19 @@ func (h *Node) statusLocked() (Status, bool) {
 	sort.Slice(s.Servers, func(i, j int) bool { return s.Servers[i].InstanceID < s.Servers[j].InstanceID })
 	sort.Slice(s.Controllers, func(i, j int) bool { return s.Controllers[i].ControllerID < s.Controllers[j].ControllerID })
 	sort.Slice(s.Pairings, func(i, j int) bool { return s.Pairings[i].RequestID < s.Pairings[j].RequestID })
+	if h.localOnly {
+		s.Enabled = false
+		s.State = "disabled"
+		s.AuthURL = nil
+		s.Tailscale.Enabled = false
+		s.Tailscale.State = "disabled"
+		s.Tailscale.AuthURL = nil
+		s.LAN.Enabled = false
+		s.LAN.State = "disabled"
+		s.LAN.Port = 0
+		s.LAN.PairingWindowUntil = 0
+		s.LAN.CurrentNetworks = nil
+	}
 	return s, expired
 }
 
@@ -924,6 +951,9 @@ func (h *Node) enable(interactive bool) error {
 }
 
 func (h *Node) enableInternal(interactive bool, authKey string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
@@ -1483,6 +1513,7 @@ func (h *Node) closeConnectionsByTransportLocked(transport TransportKind, gen ui
 			_ = forceCloseConn(conn)
 		}
 	}
+	h.closeContainerByTransportLocked(transport, gen)
 	for _, p := range h.pairs {
 		if p.transport == transport && (gen == 0 || p.slotGen == gen) && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
@@ -1516,6 +1547,7 @@ func (h *Node) closeConnectionsLocked() {
 	for conn := range h.shareIngress {
 		_ = forceCloseConn(conn)
 	}
+	h.closeAllRemoteContainerLocked()
 	for _, p := range h.pairs {
 		if p.view.State == "pending" || p.view.State == "approved" {
 			p.view.State, p.view.Code = "rejected", ""
@@ -1657,6 +1689,9 @@ func (h *Node) stopRun(r *networkRun) {
 }
 
 func (h *Node) disconnect() error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.mu.Lock()
@@ -1763,10 +1798,12 @@ func (h *Node) logout() error {
 		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
+	containerTD := h.retireAllContainerGrantsLocked("logout")
 	h.disk, h.identity, h.id = state, identity, id
 	h.pairs = map[string]*pendingPair{}
 	h.grantGen = map[string]uint64{}
 	h.mu.Unlock()
+	containerTD.execute()
 	if r != nil {
 		// Cancel the whole run immediately so callers observing r.ctx (and child
 		// slot contexts) unblock before bounded best-effort provider logout waits.
@@ -1852,7 +1889,9 @@ func (h *Node) close() {
 		r.closeAllMux(true)
 	}
 	h.closeConnectionsLocked()
+	containerTD := h.fenceAllContainerGrantsLocked("shutdown")
 	h.mu.Unlock()
+	containerTD.execute()
 	if r != nil {
 		h.stopRun(r)
 	}

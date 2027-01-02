@@ -65,6 +65,9 @@ func (h *Node) resetFriendsLocked(state string) {
 // SetFriends persists only the name. The host must opt in again after each
 // process start, once its policy and dedicated listener are ready.
 func (h *Node) SetFriends(on bool, name *string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	if on && (name == nil || !validPublicName(*name)) || !on && name != nil && *name != "" {

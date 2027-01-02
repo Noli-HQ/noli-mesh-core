@@ -1,12 +1,13 @@
 package desktop
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"io"
+	"net"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"syscall"
 
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
@@ -15,7 +16,7 @@ import (
 // Run dispatches the desktop helper's serve and ssh-stdio subcommands.
 func Run(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET --ingress SOCKET --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET INSTANCE_ID")
+		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET [--ingress SOCKET] [--container-broker SOCKET] [--local-only] --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET [--container SLUG] INSTANCE_ID")
 	}
 	switch args[0] {
 	case "serve":
@@ -23,7 +24,7 @@ func Run(args []string) error {
 	case "ssh-stdio":
 		return runSSHStdio(args[1:], os.Stdin, os.Stdout)
 	default:
-		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET --ingress SOCKET --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET INSTANCE_ID")
+		return errors.New("usage: noli-mesh serve --state-dir DIR --control SOCKET [--ingress SOCKET] [--container-broker SOCKET] [--local-only] --name NAME --owner-stdin | noli-mesh ssh-stdio --control SOCKET [--container SLUG] INSTANCE_ID")
 	}
 }
 
@@ -33,13 +34,15 @@ func runServe(args []string) error {
 	stateDir := flags.String("state-dir", "", "persistent private mesh directory")
 	control := flags.String("control", "", "private control Unix socket")
 	ingress := flags.String("ingress", "", "dedicated Rust mesh ingress Unix socket")
+	containerBroker := flags.String("container-broker", "", "restricted container-broker endpoint")
+	localOnly := flags.Bool("local-only", false, "serve local control and local container SSH without remote networking")
 	name := flags.String("name", "Noli", "peer display name")
 	ownerStdin := flags.Bool("owner-stdin", false, "stop when supervisor closes stdin")
-	if flags.Parse(args) != nil || flags.NArg() != 0 || *stateDir == "" || *control == "" || *ingress == "" {
+	if flags.Parse(args) != nil || flags.NArg() != 0 || *stateDir == "" || *control == "" || (!*localOnly && *ingress == "") {
 		return errors.New("invalid helper arguments")
 	}
-	if filepath.Clean(*control) == filepath.Clean(*ingress) {
-		return errors.New("control and ingress must be distinct")
+	if err := validateServeEndpoints(*control, *ingress, *containerBroker, *localOnly); err != nil {
+		return err
 	}
 	// This standalone helper exclusively uses interactive enrollment. Never let
 	// the supervising process's unrelated Tailscale credentials, control URL or
@@ -52,7 +55,17 @@ func runServe(args []string) error {
 	if err := secureProcess(); err != nil {
 		return err
 	}
-	helper, err := mesh.Open(*stateDir, *name, NewHost(*ingress))
+	var host *Host
+	if *containerBroker != "" {
+		host = NewHostWithContainerBroker(*ingress, NewRestrictedBrokerClient(*containerBroker))
+	} else {
+		host = NewHost(*ingress)
+	}
+	var openOpts []mesh.Option
+	if *localOnly {
+		openOpts = append(openOpts, mesh.WithLocalOnly())
+	}
+	helper, err := mesh.Open(*stateDir, *name, host, openOpts...)
 	if err != nil {
 		return err
 	}
@@ -62,7 +75,21 @@ func runServe(args []string) error {
 		return err
 	}
 	defer listener.Close()
-	if helper.Status().Enabled {
+
+	c2cCtx, c2cCancel := context.WithCancel(context.Background())
+	defer c2cCancel()
+	var c2cListener net.Listener
+	c2cStopped := make(chan error, 1)
+	if *containerBroker != "" && !*localOnly {
+		c2cListener, err = listenControl(*control + ".c2c")
+		if err != nil {
+			return err
+		}
+		defer c2cListener.Close()
+		go func() { c2cStopped <- ServeContainerC2C(c2cCtx, helper, c2cListener) }()
+	}
+
+	if !*localOnly && helper.Status().Enabled {
 		if err := helper.Enable(false); err != nil {
 			return err
 		}
@@ -83,5 +110,10 @@ func runServe(args []string) error {
 		return nil
 	case <-stopped:
 		return errors.New("control listener stopped")
+	case err := <-c2cStopped:
+		if err != nil {
+			return errors.New("c2c listener stopped")
+		}
+		return nil
 	}
 }

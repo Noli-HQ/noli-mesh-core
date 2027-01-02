@@ -565,7 +565,11 @@ func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request
 				w.Header().Set("Noli-Share", "1")
 			}
 		}
-		writeJSON(w, discoveryInfo{1, r.id, h.name})
+		h.setContainerDiscoveryHeaders(r, info, spki, w)
+		body, _ := json.Marshal(discoveryInfo{1, r.id, h.name})
+		body = append(body, '\n')
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		_, _ = w.Write(body)
 	case req.Method == "CONNECT" && req.URL.Path == "/v1/share":
 		h.acceptShare(r, w, req)
 	case req.Method == "POST" && req.URL.Path == "/v1/pair":
@@ -578,6 +582,10 @@ func (h *Node) serveMesh(r *networkRun, w http.ResponseWriter, req *http.Request
 		h.acceptSSH(r, w, req)
 	case req.Method == "GET" && req.URL.Path == "/v1/ssh-info":
 		h.acceptSSHInfo(r, w, req)
+	case req.Method == "CONNECT" && req.URL.Path == "/v1/container-c2c":
+		h.acceptContainerC2C(r, w, req)
+	case req.Method == "CONNECT" && req.URL.Path == "/v1/ssh-container":
+		h.acceptContainerSSH(r, w, req)
 	default:
 		http.Error(w, "not found", http.StatusNotFound)
 	}

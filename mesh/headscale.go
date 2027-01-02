@@ -11,6 +11,9 @@ import (
 // TailscaleResetPending transaction. Noli's Ed25519 identity, pairings, trusted
 // LAN networks, and live LAN sessions remain completely untouched.
 func (h *Node) setControlServer(rawURL string) error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	nextURL, err := normalizeControlURL(rawURL)
 	if err != nil {
 		return err
@@ -157,6 +160,9 @@ func (h *Node) setControlServer(rawURL string) error {
 // tailscale/ state directory while preserving Noli's Ed25519 identity, pairings,
 // ControlURL, trusted LAN networks, and live LAN sessions.
 func (h *Node) tailscaleSignOut() error {
+	if h.localOnly {
+		return ErrLocalOnly
+	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()

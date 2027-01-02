@@ -360,6 +360,8 @@ func (h *Node) revoke(id string) error {
 	if h.controller {
 		return ErrControllerOnly
 	}
+	var containerTD containerTeardown
+	defer func() { containerTD.execute() }()
 	h.mu.Lock()
 	changed := false
 	defer func() {
@@ -386,6 +388,7 @@ func (h *Node) revoke(id string) error {
 	if h.run != nil {
 		h.run.closeInboundMux(id)
 	}
+	containerTD = h.retireIncomingContainerGrantsLocked(id, "pairing_revoked")
 	for _, p := range h.pairs {
 		if p.view.Direction == "incoming" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
@@ -404,6 +407,8 @@ func (h *Node) setRole(id, role string) error {
 	if !approvableRole(role) {
 		return ErrInvalidRole
 	}
+	var containerTD containerTeardown
+	defer func() { containerTD.execute() }()
 	h.mu.Lock()
 	changed := false
 	defer func() {
@@ -442,10 +447,17 @@ func (h *Node) setRole(id, role string) error {
 	if h.run != nil {
 		h.run.closeInboundMux(id)
 	}
+	if role == RoleControlNoSSH {
+		containerTD = h.retireIncomingContainerGrantsLocked(id, "role_downgraded")
+	} else {
+		containerTD = h.closeIncomingContainerTransportsLocked(id)
+	}
 	return err
 }
 
 func (h *Node) forget(id string) error {
+	var containerTD containerTeardown
+	defer func() { containerTD.execute() }()
 	h.mu.Lock()
 	changed := false
 	defer func() {
@@ -489,6 +501,7 @@ func (h *Node) forget(id string) error {
 	if h.run != nil {
 		h.run.closeOutboundMux(id)
 	}
+	containerTD = h.retireOutgoingContainerGrantsLocked(id, "pairing_forgotten")
 	for _, p := range h.pairs {
 		if p.view.Direction == "outgoing" && p.view.InstanceID == id && (p.view.State == "pending" || p.view.State == "approved") {
 			p.view.State, p.view.Code = "rejected", ""
