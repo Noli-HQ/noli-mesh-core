@@ -19,23 +19,23 @@ import (
 
 // Desktop container constants and resource budgets.
 const (
-	DesktopIPCVersion  = 10
-	ContainerC2CAPI    = 1
-	ContainerSSHAPI    = 1
-	MinMeshBrokerAPI   = 1
-	ContainerC2CProto  = "noli-c2c/1"
-	MaxContainerLease  = 24 * time.Hour
-	MaxSafeJSInt       = (int64(1) << 53) - 1
-	MaxThreadIDBytes   = 512
-	ThreadSlugHexLen   = 24
-	MaxEditorGrantID   = 128
+	DesktopIPCVersion = 10
+	ContainerC2CAPI   = 1
+	ContainerSSHAPI   = 1
+	MinMeshBrokerAPI  = 1
+	ContainerC2CProto = "noli-c2c/1"
+	MaxContainerLease = 24 * time.Hour
+	MaxSafeJSInt      = (int64(1) << 53) - 1
+	MaxThreadIDBytes  = 512
+	ThreadSlugHexLen  = 24
+	MaxEditorGrantID  = 128
 
 	maxContainerActiveGrants  = 256
 	maxContainerTotalGrantIDs = 4096
 	maxPolicyEventQueue       = 256
 
-	maxC2CSessionsGlobal  = 64
-	maxC2CSessionsPerPeer = 16
+	maxC2CSessionsGlobal   = 64
+	maxC2CSessionsPerPeer  = 16
 	maxC2CSessionsPerGrant = 2
 
 	maxC2CStreamsGlobal   = 128
@@ -298,10 +298,16 @@ type containerGrant struct {
 	timer             *time.Timer
 	timerGen          uint64
 
-	c2cSessions    map[*muxSession]struct{}
-	c2cStreams     map[*muxStream]struct{}
-	c2cBrokerConns map[net.Conn]struct{}
-	sshConns       map[net.Conn]struct{}
+	c2cSessions     map[*muxSession]struct{}
+	c2cStreams      map[*muxStream]struct{}
+	c2cBrokerConns  map[net.Conn]struct{}
+	pendingC2CConns map[net.Conn]c2cPendingConnMeta
+	sshConns        map[net.Conn]struct{}
+}
+
+type c2cPendingConnMeta struct {
+	transport TransportKind
+	slotGen   uint64
 }
 
 type retiredGrantRecord struct {
@@ -352,23 +358,26 @@ type containerRegistry struct {
 	brokerC2C          bool
 	brokerContainerSSH bool
 
-	active     map[string]*containerGrant
-	editorIdx  map[editorLookupKey]string
-	retired    map[string]retiredGrantRecord
-	fenced     map[string]fencedGrantRecord
+	active    map[string]*containerGrant
+	editorIdx map[editorLookupKey]string
+	retired   map[string]retiredGrantRecord
+	fenced    map[string]fencedGrantRecord
 
 	// C2C session and stream capacity accounting (guarded by Node.mu).
-	c2cSessions       map[*muxSession]c2cSessionMeta
-	c2cOutboundByID   map[string][]*muxSession
-	c2cInboundByID    map[string][]*muxSession
-	c2cSessionsPeer   map[string]int
-	c2cDialFlights    map[string]*c2cDialFlight
-	c2cStreamsGlobal  int
-	c2cStreamsPeer    map[string]int
-	c2cStreamsGrant   map[string]int
-	c2cPendingGlobal  int
-	c2cPendingPeer    map[string]int
-	c2cPendingGrant   map[string]int
+	c2cSessions              map[*muxSession]c2cSessionMeta
+	c2cOutboundByID          map[string][]*muxSession
+	c2cInboundByID           map[string][]*muxSession
+	c2cSessionsPeer          map[string]int
+	c2cPendingSessionsGlobal int
+	c2cPendingSessionsPeer   map[string]int
+	c2cPendingSessionsGrant  map[string]int
+	c2cDialFlights           map[string]*c2cDialFlight
+	c2cStreamsGlobal         int
+	c2cStreamsPeer           map[string]int
+	c2cStreamsGrant          map[string]int
+	c2cPendingGlobal         int
+	c2cPendingPeer           map[string]int
+	c2cPendingGrant          map[string]int
 
 	// Test seams (zero/nil uses production defaults).
 	nowFn               func() time.Time
@@ -388,19 +397,21 @@ type containerState = *containerRegistry
 func (h *Node) ensureContainersLocked() *containerRegistry {
 	if h.containers == nil {
 		h.containers = &containerRegistry{
-			active:          make(map[string]*containerGrant),
-			editorIdx:       make(map[editorLookupKey]string),
-			retired:         make(map[string]retiredGrantRecord),
-			fenced:          make(map[string]fencedGrantRecord),
-			c2cSessions:     make(map[*muxSession]c2cSessionMeta),
-			c2cOutboundByID: make(map[string][]*muxSession),
-			c2cInboundByID:  make(map[string][]*muxSession),
-			c2cSessionsPeer: make(map[string]int),
-			c2cDialFlights:  make(map[string]*c2cDialFlight),
-			c2cStreamsPeer:  make(map[string]int),
-			c2cStreamsGrant: make(map[string]int),
-			c2cPendingPeer:  make(map[string]int),
-			c2cPendingGrant: make(map[string]int),
+			active:                  make(map[string]*containerGrant),
+			editorIdx:               make(map[editorLookupKey]string),
+			retired:                 make(map[string]retiredGrantRecord),
+			fenced:                  make(map[string]fencedGrantRecord),
+			c2cSessions:             make(map[*muxSession]c2cSessionMeta),
+			c2cOutboundByID:         make(map[string][]*muxSession),
+			c2cInboundByID:          make(map[string][]*muxSession),
+			c2cSessionsPeer:         make(map[string]int),
+			c2cPendingSessionsPeer:  make(map[string]int),
+			c2cPendingSessionsGrant: make(map[string]int),
+			c2cDialFlights:          make(map[string]*c2cDialFlight),
+			c2cStreamsPeer:          make(map[string]int),
+			c2cStreamsGrant:         make(map[string]int),
+			c2cPendingPeer:          make(map[string]int),
+			c2cPendingGrant:         make(map[string]int),
 		}
 	}
 	return h.containers
@@ -469,12 +480,20 @@ func (h *Node) containerPlatformSupportedLocked() bool {
 	return runtime.GOOS != "windows"
 }
 
+func initContainerHost(host Host) bool {
+	ch, ok := host.(ContainerHost)
+	if !ok || ch == nil {
+		return false
+	}
+	return ch.ContainerBrokerConfigured()
+}
+
 func (h *Node) containerHost() (ContainerHost, bool) {
 	ch, ok := h.host.(ContainerHost)
-	if !ok || ch == nil {
+	if !ok || ch == nil || !h.containerBrokerConfigured {
 		return nil, false
 	}
-	return ch, ch.ContainerBrokerConfigured()
+	return ch, true
 }
 
 // ContainerCapabilities returns local IPC 10 container readiness.
@@ -554,9 +573,9 @@ func (h *Node) OpenContainerPolicy() (*ContainerPolicySession, error) {
 	return sess, nil
 }
 
-func (s *ContainerPolicySession) Epoch() uint64             { return s.epoch }
-func (s *ContainerPolicySession) Events() <-chan struct{}   { return s.wakeCh }
-func (s *ContainerPolicySession) Fenced() <-chan struct{}   { return s.fencedCh }
+func (s *ContainerPolicySession) Epoch() uint64           { return s.epoch }
+func (s *ContainerPolicySession) Events() <-chan struct{} { return s.wakeCh }
+func (s *ContainerPolicySession) Fenced() <-chan struct{} { return s.fencedCh }
 
 func (s *ContainerPolicySession) signalFenced() {
 	s.fenceOnce.Do(func() {
@@ -585,7 +604,10 @@ func (s *ContainerPolicySession) enqueueEvent(grantID, state, reason string) {
 		return
 	}
 	// Once a terminal "retired" event is queued for grantID, never let a later
-	// "detached" from transport teardown overwrite or follow it.
+	// "detached" from transport teardown overwrite or follow it. If an earlier
+	// non-retired event for grantID is already queued, coalesce it in place before
+	// checking queue capacity so 256 active grants cannot trigger a false overflow.
+	existingIdx := -1
 	for i := len(s.events) - 1; i >= 0; i-- {
 		if s.events[i].GrantID == grantID {
 			if s.events[i].State == "retired" {
@@ -596,20 +618,26 @@ func (s *ContainerPolicySession) enqueueEvent(grantID, state, reason string) {
 				s.evMu.Unlock()
 				return
 			}
+			existingIdx = i
 			break
 		}
 	}
-	if len(s.events) >= maxPolicyEventQueue {
-		// Coalesce pending events keeping only the latest state per grant_id in FIFO order.
-		s.events = coalesceGrantEvents(s.events)
-	}
-	if len(s.events) >= maxPolicyEventQueue {
-		// Still full after coalescing: slow/stalled policy reader -> fence cleanly.
-		s.fenced = true
-		s.events = nil
-		overflow = true
-	} else {
+	if existingIdx >= 0 {
+		// Remove prior entry for grantID and append latest state at tail (FIFO latest-edge).
+		s.events = append(s.events[:existingIdx], s.events[existingIdx+1:]...)
 		s.events = append(s.events, ev)
+	} else {
+		if len(s.events) >= maxPolicyEventQueue {
+			s.events = coalesceGrantEvents(s.events)
+		}
+		if len(s.events) >= maxPolicyEventQueue {
+			// Still full after coalescing: slow/stalled policy reader -> fence cleanly.
+			s.fenced = true
+			s.events = nil
+			overflow = true
+		} else {
+			s.events = append(s.events, ev)
+		}
 	}
 	s.evMu.Unlock()
 	if overflow {
@@ -686,6 +714,10 @@ func (td *containerTeardown) collectGrantLocked(g *containerGrant) {
 		td.conns = append(td.conns, c)
 	}
 	clear(g.c2cBrokerConns)
+	for c := range g.pendingC2CConns {
+		td.conns = append(td.conns, c)
+	}
+	clear(g.pendingC2CConns)
 	for c := range g.sshConns {
 		td.conns = append(td.conns, c)
 	}
@@ -851,8 +883,11 @@ func (s *ContainerPolicySession) runSeq(seq uint64, op string, req any, fn func(
 }
 
 func hasRequiredBrokerOps(ops []string, needC2C, needSSH bool) bool {
-	if len(ops) == 0 {
+	if ops == nil {
 		return true
+	}
+	if len(ops) == 0 {
+		return !needC2C && !needSSH
 	}
 	present := make(map[string]bool, len(ops))
 	for _, op := range ops {
@@ -938,9 +973,12 @@ func (s *ContainerPolicySession) ApplyBrokerState(seq uint64, req BrokerStateReq
 }
 
 // resolveLease validates expires_at and optional ttl_ms against the hard 24h ceiling.
-// Never silently clamps over-limit leases.
+// Never silently clamps over-limit leases. Always returns a pure wall-clock expiresAt
+// (monotonic reading stripped via Round(0)) so wall-clock sleep checks never fall back
+// to monotonic subtraction on TTL-only grants.
 func resolveLease(now time.Time, expiresAtMS int64, ttlMS *int64) (expiresAt time.Time, ttl time.Duration, err error) {
 	maxMS := MaxContainerLease.Milliseconds()
+	wallNow := now.Round(0)
 	if ttlMS != nil {
 		if *ttlMS <= 0 {
 			return time.Time{}, 0, ErrContainerGrantExpired
@@ -950,21 +988,33 @@ func resolveLease(now time.Time, expiresAtMS int64, ttlMS *int64) (expiresAt tim
 		}
 		if expiresAtMS == 0 {
 			ttl = time.Duration(*ttlMS) * time.Millisecond
-			return now.Add(ttl), ttl, nil
+			return wallNow.Add(ttl), ttl, nil
 		}
 	}
 	if expiresAtMS <= 0 {
 		return time.Time{}, 0, validationErr("expires_at must be a positive Unix millisecond timestamp")
 	}
 	expiresAt = time.UnixMilli(expiresAtMS)
-	ttl = expiresAt.Sub(now)
-	if ttl <= 0 {
+	wallTTL := expiresAt.Sub(wallNow)
+	if wallTTL <= 0 {
 		return time.Time{}, 0, ErrContainerGrantExpired
 	}
-	if ttl > MaxContainerLease {
+	if wallTTL > MaxContainerLease {
 		return time.Time{}, 0, ErrContainerLeaseTooLong
 	}
-	return expiresAt, ttl, nil
+	if ttlMS != nil {
+		reqTTL := time.Duration(*ttlMS) * time.Millisecond
+		diff := wallTTL - reqTTL
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 5*time.Second {
+			return time.Time{}, 0, validationErr("conflicting expires_at and ttl_ms values")
+		}
+		effectiveTTL := min(wallTTL, reqTTL)
+		return wallNow.Add(effectiveTTL), effectiveTTL, nil
+	}
+	return expiresAt, wallTTL, nil
 }
 
 func (s *ContainerPolicySession) RegisterC2C(seq uint64, req C2CRegisterRequest) (GrantLeaseReply, error) {
@@ -1216,6 +1266,7 @@ func (h *Node) installGrantLocked(
 	td *containerTeardown,
 ) (GrantLeaseReply, error) {
 	reg := h.containers
+	wallNow := now.Round(0)
 	// Terminal retirement permanently blocks grant_id reuse.
 	if _, retired := reg.retired[grantID]; retired {
 		return GrantLeaseReply{}, ErrContainerGrantRevoked
@@ -1223,9 +1274,25 @@ func (h *Node) installGrantLocked(
 	if _, exists := reg.active[grantID]; exists {
 		return GrantLeaseReply{}, validationErr("grant_id is already active")
 	}
-	// If previously fenced, re-registration is allowed ONLY with an identical binding.
+	// If previously fenced, first check whether its original lease already expired
+	// (lease expiry is terminal and permanently blocks grant_id reuse), otherwise
+	// allow re-registration ONLY with an identical binding.
 	wasFenced := false
 	if fenced, ok := reg.fenced[grantID]; ok {
+		if !wallNow.Before(fenced.expiresAt) {
+			delete(reg.fenced, grantID)
+			reg.retired[grantID] = retiredGrantRecord{
+				direction:    fenced.binding.Direction,
+				kind:         fenced.binding.Kind,
+				sourcePeerID: fenced.binding.SourcePeerID,
+				targetPeerID: fenced.binding.TargetPeerID,
+				targetSlug:   fenced.binding.TargetSlug,
+				reason:       "expired",
+				expiresAt:    fenced.expiresAt,
+				retiredAt:    wallNow,
+			}
+			return GrantLeaseReply{}, ErrContainerGrantRevoked
+		}
 		if fenced.binding != binding {
 			return GrantLeaseReply{}, validationErr("fenced grant re-registration binding mismatch")
 		}
@@ -1243,17 +1310,15 @@ func (h *Node) installGrantLocked(
 		}
 	}
 
-	h.pruneExpiredContainerRecordsLocked(now, 64)
+	// Lazily retire expired idle active grants (and convert expired fenced records
+	// to terminal retired records) without running periodic timers at rest.
+	h.sweepExpiredActiveGrantsLocked(now, td)
 	if len(reg.active) >= maxContainerActiveGrants {
 		return GrantLeaseReply{}, ErrContainerBusy
 	}
 	totalIDs := len(reg.active) + len(reg.retired) + len(reg.fenced)
 	if !wasFenced && totalIDs >= maxContainerTotalGrantIDs {
-		h.pruneExpiredContainerRecordsLocked(now, 256)
-		totalIDs = len(reg.active) + len(reg.retired) + len(reg.fenced)
-		if totalIDs >= maxContainerTotalGrantIDs {
-			return GrantLeaseReply{}, ErrContainerBusy
-		}
+		return GrantLeaseReply{}, ErrContainerBusy
 	}
 	if wasFenced {
 		delete(reg.fenced, grantID)
@@ -1277,6 +1342,7 @@ func (h *Node) installGrantLocked(
 		c2cSessions:     make(map[*muxSession]struct{}),
 		c2cStreams:      make(map[*muxStream]struct{}),
 		c2cBrokerConns:  make(map[net.Conn]struct{}),
+		pendingC2CConns: make(map[net.Conn]c2cPendingConnMeta),
 		sshConns:        make(map[net.Conn]struct{}),
 	}
 	reg.active[grantID] = grant
@@ -1284,7 +1350,7 @@ func (h *Node) installGrantLocked(
 		reg.editorIdx[binding.editorKey(h.id)] = grantID
 	}
 
-	remainingMS := max(expiresAt.Sub(now).Milliseconds(), 1)
+	remainingMS := max(expiresAt.Sub(wallNow).Milliseconds(), 1)
 	return GrantLeaseReply{
 		Seq:        seq,
 		GrantID:    grantID,
@@ -1362,7 +1428,7 @@ func (s *ContainerPolicySession) RenewGrant(seq uint64, req GrantRenewRequest) (
 			GrantID:    g.id,
 			TargetSlug: g.binding.TargetSlug,
 			ExpiresAt:  g.expiresAt.UnixMilli(),
-			TTLMS:      max(g.expiresAt.Sub(now).Milliseconds(), 1),
+			TTLMS:      max(g.expiresAt.Sub(now.Round(0)).Milliseconds(), 1),
 		}
 		h.mu.unlockQuiet()
 		return reply, nil
@@ -1406,13 +1472,17 @@ func (s *ContainerPolicySession) RevokeGrant(seq uint64, grantID string) (GrantR
 				retiredAt:    now,
 			}
 		} else if _, already := reg.retired[grantID]; !already {
-			// Record durable denial for an offline/restart-replayed revocation if capacity allows.
-			if len(reg.active)+len(reg.retired)+len(reg.fenced) < maxContainerTotalGrantIDs {
-				reg.retired[grantID] = retiredGrantRecord{
-					reason:    "revoked",
-					expiresAt: now.Add(MaxContainerLease),
-					retiredAt: now,
-				}
+			// Record durable denial for an offline/restart-replayed revocation; fail
+			// closed with ErrContainerBusy if the bounded tombstone registry is full.
+			if len(reg.active)+len(reg.retired)+len(reg.fenced) >= maxContainerTotalGrantIDs {
+				h.mu.unlockQuiet()
+				return GrantRevokeReply{}, ErrContainerBusy
+			}
+			wallNow := now.Round(0)
+			reg.retired[grantID] = retiredGrantRecord{
+				reason:    "revoked",
+				expiresAt: wallNow.Add(MaxContainerLease),
+				retiredAt: wallNow,
 			}
 		}
 		h.mu.unlockQuiet()
@@ -1489,7 +1559,8 @@ func (h *Node) grantExpiredAtLocked(g *containerGrant, now time.Time) bool {
 	if g == nil {
 		return true
 	}
-	return !now.Before(g.expiresAt) || !now.Before(g.deadline)
+	wallNow := now.Round(0)
+	return !wallNow.Before(g.expiresAt) || !now.Before(g.deadline)
 }
 
 func (h *Node) grantPairingValidLocked(g *containerGrant) bool {
@@ -1549,7 +1620,7 @@ func (h *Node) armGrantSliceTimerLocked(g *containerGrant, now time.Time) {
 	grantID := g.id
 	regID := g.regID
 
-	remWall := g.expiresAt.Sub(now)
+	remWall := g.expiresAt.Sub(now.Round(0))
 	remMono := g.deadline.Sub(now)
 	rem := min(remWall, remMono)
 	if rem < 0 {
@@ -1632,6 +1703,11 @@ func (h *Node) fenceGrantLocked(grantID string, g *containerGrant, now time.Time
 	if reg == nil || g == nil {
 		return
 	}
+	// Lease expiry is always terminal: never downgrade an already-expired grant to fenced.
+	if h.grantExpiredAtLocked(g, now) {
+		h.retireGrantLocked(grantID, g, "expired", true, now, td)
+		return
+	}
 	if reg.active[grantID] == g {
 		delete(reg.active, grantID)
 	}
@@ -1642,12 +1718,12 @@ func (h *Node) fenceGrantLocked(grantID string, g *containerGrant, now time.Time
 		}
 	}
 	// Preserve immutable binding so a subsequent policy epoch may re-register the
-	// same grant_id ONLY with an unchanged binding. Never add to retired.
+	// same grant_id ONLY with an unchanged binding (before its original expiry).
 	if _, alreadyRetired := reg.retired[grantID]; !alreadyRetired {
 		reg.fenced[grantID] = fencedGrantRecord{
 			binding:   g.binding,
 			expiresAt: g.expiresAt,
-			fencedAt:  now,
+			fencedAt:  now.Round(0),
 		}
 	}
 	if f := reg.c2cDialFlights[grantID]; f != nil && f.regID == g.regID {
@@ -1666,8 +1742,10 @@ func (h *Node) detachGrantSessionsLocked(g *containerGrant, td *containerTeardow
 		return
 	}
 	for sess := range g.c2cSessions {
+		td.sessions = append(td.sessions, sess)
 		h.removeC2CSessionFromIndexLocked(sess)
 	}
+	clear(g.c2cSessions)
 }
 
 func (h *Node) removeC2CSessionFromIndexLocked(sess *muxSession) {
@@ -1740,42 +1818,41 @@ func (h *Node) cancelAllDialFlightsLocked(td *containerTeardown) {
 	}
 }
 
-// pruneExpiredContainerRecordsLocked performs bounded pruning ONLY when total
-// records approach capacity. It never evicts an unexpired retirement record.
-func (h *Node) pruneExpiredContainerRecordsLocked(now time.Time, maxWork int) {
+// sweepExpiredActiveGrantsLocked lazily retires expired idle active grants (and
+// promotes expired fenced grants to terminal retired records) without periodic
+// timers at rest. Terminal retired records are preserved for the helper lifetime
+// and never evicted to permit grant_id reuse.
+func (h *Node) sweepExpiredActiveGrantsLocked(now time.Time, td *containerTeardown) {
 	reg := h.containers
 	if reg == nil {
 		return
 	}
-	// Only prune retired records when we are near capacity so recently expired
-	// grant_ids stay permanently blocked during normal helper lifetime.
-	if len(reg.active)+len(reg.retired)+len(reg.fenced) < maxContainerTotalGrantIDs {
-		return
+	wallNow := now.Round(0)
+	for id, g := range reg.active {
+		if h.grantExpiredAtLocked(g, now) {
+			h.retireGrantLocked(id, g, "expired", true, now, td)
+		}
 	}
-	checked := 0
 	for id, f := range reg.fenced {
-		if checked >= maxWork {
-			break
-		}
-		checked++
-		if !now.Before(f.expiresAt) {
+		if !wallNow.Before(f.expiresAt) {
 			delete(reg.fenced, id)
-		}
-	}
-	for id, r := range reg.retired {
-		if checked >= maxWork {
-			break
-		}
-		checked++
-		if !now.Before(r.expiresAt) {
-			delete(reg.retired, id)
+			reg.retired[id] = retiredGrantRecord{
+				direction:    f.binding.Direction,
+				kind:         f.binding.Kind,
+				sourcePeerID: f.binding.SourcePeerID,
+				targetPeerID: f.binding.TargetPeerID,
+				targetSlug:   f.binding.TargetSlug,
+				reason:       "expired",
+				expiresAt:    f.expiresAt,
+				retiredAt:    wallNow,
+			}
 		}
 	}
 }
 
 // Centralized Node lifecycle hooks called while caller holds Node.mu.
-// Every close performed here is non-blocking (context cancel, muxSession.Close,
-// forceCloseConn) and never invokes callbacks inline or reacquires Node.mu.
+// Transport hooks close only non-blocking network sockets/muxes; grant teardown
+// hooks return containerTeardown for execution AFTER releasing Node.mu.
 
 func (h *Node) closeContainerByTransportLocked(transport TransportKind, gen uint64) {
 	reg := h.containers
@@ -1791,6 +1868,13 @@ func (h *Node) closeContainerByTransportLocked(transport TransportKind, gen uint
 	for _, sess := range toClose {
 		h.removeC2CSessionFromIndexLocked(sess)
 		_ = sess.Close()
+	}
+	for _, g := range reg.active {
+		for conn, pm := range g.pendingC2CConns {
+			if pm.transport == transport && (gen == 0 || pm.slotGen == gen) {
+				_ = forceCloseConn(conn)
+			}
+		}
 	}
 	// Cancel any in-flight C2C dial if the remaining transport is offline.
 	if !h.anyOnlineLocked(h.run) {
@@ -1817,18 +1901,24 @@ func (h *Node) closeAllRemoteContainerLocked() {
 		h.removeC2CSessionFromIndexLocked(sess)
 		_ = sess.Close()
 	}
+	for _, g := range reg.active {
+		for conn := range g.pendingC2CConns {
+			_ = forceCloseConn(conn)
+		}
+	}
 	for _, cancel := range td.cancels {
 		cancel()
 	}
 }
 
-func (h *Node) retireIncomingContainerGrantsLocked(controllerID, reason string) {
+func (h *Node) retireIncomingContainerGrantsLocked(controllerID, reason string) containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
 	now := reg.now()
-	var td containerTeardown
+	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		if g.binding.Direction == grantDirInbound && g.binding.SourcePeerID == controllerID {
 			h.retireGrantLocked(id, g, reason, true, now, &td)
@@ -1845,19 +1935,19 @@ func (h *Node) retireIncomingContainerGrantsLocked(controllerID, reason string) 
 				targetSlug:   fenced.binding.TargetSlug,
 				reason:       reason,
 				expiresAt:    fenced.expiresAt,
-				retiredAt:    now,
+				retiredAt:    wallNow,
 			}
 		}
 	}
-	td.execute()
+	return td
 }
 
-func (h *Node) closeIncomingContainerTransportsLocked(controllerID string) {
+func (h *Node) closeIncomingContainerTransportsLocked(controllerID string) containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
-	var td containerTeardown
 	for _, g := range reg.active {
 		if g.binding.Direction == grantDirInbound && g.binding.SourcePeerID == controllerID {
 			for sess := range g.c2cSessions {
@@ -1870,21 +1960,25 @@ func (h *Node) closeIncomingContainerTransportsLocked(controllerID string) {
 			for c := range g.c2cBrokerConns {
 				td.conns = append(td.conns, c)
 			}
+			for c := range g.pendingC2CConns {
+				td.conns = append(td.conns, c)
+			}
 			for c := range g.sshConns {
 				td.conns = append(td.conns, c)
 			}
 		}
 	}
-	td.execute()
+	return td
 }
 
-func (h *Node) retireOutgoingContainerGrantsLocked(serverID, reason string) {
+func (h *Node) retireOutgoingContainerGrantsLocked(serverID, reason string) containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
 	now := reg.now()
-	var td containerTeardown
+	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		if g.binding.Direction == grantDirOutbound && g.binding.TargetPeerID == serverID {
 			h.retireGrantLocked(id, g, reason, true, now, &td)
@@ -1901,20 +1995,21 @@ func (h *Node) retireOutgoingContainerGrantsLocked(serverID, reason string) {
 				targetSlug:   fenced.binding.TargetSlug,
 				reason:       reason,
 				expiresAt:    fenced.expiresAt,
-				retiredAt:    now,
+				retiredAt:    wallNow,
 			}
 		}
 	}
-	td.execute()
+	return td
 }
 
-func (h *Node) retireAllContainerGrantsLocked(reason string) {
+func (h *Node) retireAllContainerGrantsLocked(reason string) containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
 	now := reg.now()
-	var td containerTeardown
+	wallNow := now.Round(0)
 	for id, g := range reg.active {
 		h.retireGrantLocked(id, g, reason, true, now, &td)
 	}
@@ -1928,20 +2023,20 @@ func (h *Node) retireAllContainerGrantsLocked(reason string) {
 			targetSlug:   fenced.binding.TargetSlug,
 			reason:       reason,
 			expiresAt:    fenced.expiresAt,
-			retiredAt:    now,
+			retiredAt:    wallNow,
 		}
 	}
 	h.cancelAllDialFlightsLocked(&td)
-	td.execute()
+	return td
 }
 
-func (h *Node) fenceAllContainerGrantsLocked(_ string) {
+func (h *Node) fenceAllContainerGrantsLocked(_ string) containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
 	now := reg.now()
-	var td containerTeardown
 	policy := reg.policy
 	reg.policy = nil
 	reg.brokerReady = false
@@ -1959,16 +2054,16 @@ func (h *Node) fenceAllContainerGrantsLocked(_ string) {
 		policy.evMu.Unlock()
 		policy.signalFenced()
 	}
-	td.execute()
+	return td
 }
 
-func (h *Node) revalidateContainerLeasesLocked() {
+func (h *Node) revalidateContainerLeasesLocked() containerTeardown {
+	var td containerTeardown
 	reg := h.containers
 	if reg == nil {
-		return
+		return td
 	}
 	now := reg.now()
-	var td containerTeardown
 	for id, g := range reg.active {
 		if h.grantExpiredAtLocked(g, now) {
 			h.retireGrantLocked(id, g, "expired", true, now, &td)
@@ -1976,5 +2071,6 @@ func (h *Node) revalidateContainerLeasesLocked() {
 			h.retireGrantLocked(id, g, "pairing_changed", true, now, &td)
 		}
 	}
-	td.execute()
+	h.sweepExpiredActiveGrantsLocked(now, &td)
+	return td
 }

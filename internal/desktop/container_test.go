@@ -19,6 +19,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Noli-HQ/noli-mesh-core/internal/sshhost"
 	"github.com/Noli-HQ/noli-mesh-core/mesh"
 	"golang.org/x/crypto/ssh"
 )
@@ -41,7 +42,7 @@ func startMockRestrictedBroker(t *testing.T, dir string) (string, *atomic.Int32)
 			go func(conn net.Conn) {
 				defer conn.Close()
 				reader := bufio.NewReader(conn)
-				line, err := readLine(reader, maxBrokerLine)
+				line, err := readLine(reader, maxBrokerExecReqLine)
 				if err != nil {
 					return
 				}
@@ -266,21 +267,98 @@ func TestContainerPolicyControlAndSlowReader(t *testing.T) {
 	}
 
 	// Probe restricted broker capabilities directly (no pty_stdio!).
-	api, ops, err := NewRestrictedBrokerClient(brokerPath).ProbeCapabilities(context.Background())
+	brkClient := NewRestrictedBrokerClient(brokerPath)
+	api, ops, err := brkClient.ProbeCapabilities(context.Background())
 	if err != nil || api != 1 || len(ops) != 3 {
 		t.Fatalf("ProbeCapabilities: api=%d ops=%v err=%v", api, ops, err)
 	}
 
-	// Register local editor grant, test exact duplicate retry, revoke, and fence on EOF.
+	// Verify OpenExec supports >4 KiB (16 KiB) VS Code Remote / Cursor bootstrap commands!
+	bigCmd := strings.Repeat("echo bootstrap;", 1100) // ~16.5 KiB
+	execConn, err := brkClient.OpenExec(context.Background(), sshhost.ContainerExecRequest{
+		ThreadID:   "vscode%3Athread%2F1",
+		Generation: 2,
+		Command:    bigCmd,
+	})
+	if err != nil {
+		t.Fatalf("OpenExec 16 KiB bootstrap command failed: %v", err)
+	}
+	var hdr [5]byte
+	if _, err := io.ReadFull(execConn, hdr[:]); err != nil || hdr[0] != mesh.ContainerFrameStdout {
+		t.Fatalf("OpenExec big command stdout hdr: %v %v", hdr, err)
+	}
+	outBytes := make([]byte, binary.BigEndian.Uint32(hdr[1:5]))
+	if _, err := io.ReadFull(execConn, outBytes); err != nil || !strings.Contains(string(outBytes), bigCmd) {
+		t.Fatalf("OpenExec big command output mismatch: len=%d err=%v", len(outBytes), err)
+	}
+	_ = execConn.Close()
+
+	// Verify broker_state rejects explicit empty ops:[] when c2c/container_ssh true,
+	// and accepts ready:false with omitted optional fields without fencing policy!
+	_, _ = io.WriteString(polConn, `{"op":"broker_state","seq":2,"ready":true,"mesh_broker_api":1,"c2c":true,"container_ssh":true,"ops":[]}`+"\n")
+	line, err = readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(line), `"ok":false`) {
+		t.Fatalf("explicit empty ops:[] should fail validation: %q %v", line, err)
+	}
+	_, _ = io.WriteString(polConn, `{"op":"broker_state","seq":3,"ready":false}`+"\n")
+	line, err = readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(line), `"ready":false`) {
+		t.Fatalf("ready:false with omitted optional fields failed: %q %v", line, err)
+	}
+	_, _ = io.WriteString(polConn, `{"op":"broker_state","seq":4,"ready":true,"mesh_broker_api":1,"c2c":true,"container_ssh":true,"ops":["dial_local","exec_stdio","sftp_stdio"]}`+"\n")
+	line, err = readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(line), `"ready":true`) {
+		t.Fatalf("re-enabling broker_state failed: %q %v", line, err)
+	}
+
+	// Register local editor grant, test explicit expires_at:0 rejection, and read real
+	// grant_state attached/detached events directly over the container_policy socket!
 	exp := time.Now().Add(time.Hour).UnixMilli()
 	threadID := "local%3Athread%2F1"
 	slug := mesh.ContainerThreadSlug(threadID)
-	edMut := fmt.Sprintf(`{"op":"editor_register","seq":2,"grant_id":"ed-ipc-1","direction":"local","source_peer_id":%q,"target_peer_id":%q,"target_thread_id":%q,"target_slug":%q,"target_generation":5,"expires_at":%d}`,
+	_, _ = io.WriteString(polConn, fmt.Sprintf(
+		`{"op":"editor_register","seq":5,"grant_id":"ed-zero-exp","direction":"local","source_peer_id":%q,"target_peer_id":%q,"target_thread_id":%q,"target_slug":%q,"target_generation":5,"expires_at":0,"ttl_ms":60000}`+"\n",
+		node.Status().InstanceID, node.Status().InstanceID, threadID, slug))
+	line, err = readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(line), `"ok":false`) {
+		t.Fatalf("explicit expires_at:0 should be rejected: %q %v", line, err)
+	}
+
+	edMut := fmt.Sprintf(`{"op":"editor_register","seq":6,"grant_id":"ed-ipc-1","direction":"local","source_peer_id":%q,"target_peer_id":%q,"target_thread_id":%q,"target_slug":%q,"target_generation":5,"expires_at":%d}`,
 		node.Status().InstanceID, node.Status().InstanceID, threadID, slug, exp)
 	_, _ = io.WriteString(polConn, edMut+"\n")
 	line, err = readLine(polReader, maxControlLine)
 	if err != nil || !strings.Contains(string(line), `"ok":true`) || !strings.Contains(string(line), `"ttl_ms":`) {
 		t.Fatalf("editor_register reply: %q %v", line, err)
+	}
+
+	// Dial local SSH for ed-ipc-1 -> observe real grant_state attached & detached on polReader!
+	sshConn, err := dialControl(context.Background(), controlPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(sshConn, fmt.Sprintf(`{"op":"ssh_container_dial","instance_id":%q,"payload":{"target_slug":%q}}`+"\n", node.Status().InstanceID, slug))
+	if ackLine, err := readLine(bufio.NewReader(sshConn), maxControlLine); err != nil || !strings.Contains(string(ackLine), `"ok":true`) {
+		t.Fatalf("ssh_container_dial ack: %q %v", ackLine, err)
+	}
+	_ = polConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	evLine, err := readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(evLine), `"event":"grant_state"`) || !strings.Contains(string(evLine), `"state":"attached"`) {
+		t.Fatalf("expected attached grant_state event on socket, got %q %v", evLine, err)
+	}
+	_ = sshConn.Close()
+	evLine, err = readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(evLine), `"event":"grant_state"`) || !strings.Contains(string(evLine), `"state":"detached"`) {
+		t.Fatalf("expected detached grant_state event on socket, got %q %v", evLine, err)
+	}
+	_ = polConn.SetReadDeadline(time.Time{})
+
+	// Malformed policy frame flushes error JSON reliably before closing!
+	_, _ = io.WriteString(polConn, `{"op":"bogus_op","seq":99}`+"\n")
+	_ = polConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	errLine, err := readLine(polReader, maxControlLine)
+	if err != nil || !strings.Contains(string(errLine), `"ok":false`) {
+		t.Fatalf("fatal policy frame dropped error reply: %q %v", errLine, err)
 	}
 
 	// 3. Slow-reader policy fencing: a stalled client that stops reading replies/events
@@ -640,7 +718,8 @@ func TestContainerEndpointValidationAndC2CListener(t *testing.T) {
 	}
 
 	if runtime.GOOS != "windows" {
-		// Unix SUN_LEN boundary check: control + ".c2c" must fit within maxUnixSocketPath().
+		// Unix SUN_LEN boundary check: control + ".c2c" must fit within maxUnixSocketPath()
+		// when remote C2C is enabled, while --local-only allows full maxUnixSocketPath() for control.
 		maxLen := maxUnixSocketPath()
 		prefix := "/tmp/"
 		exactCtrl := prefix + strings.Repeat("a", maxLen-len(prefix)-4)
@@ -651,6 +730,17 @@ func TestContainerEndpointValidationAndC2CListener(t *testing.T) {
 		if err := validateServeEndpoints(overCtrl, ing, brk, false); err == nil {
 			t.Fatalf("over-SUN_LEN control+.c2c accepted (len=%d, max=%d)", len(overCtrl+".c2c"), maxLen)
 		}
+		fullLocalCtrl := prefix + strings.Repeat("b", maxLen-len(prefix))
+		if err := validateServeEndpoints(fullLocalCtrl, "", brk, true); err != nil {
+			t.Fatalf("local-only full SUN_LEN control path rejected: %v", err)
+		}
+	}
+
+	// Verify invalid UTF-8 / lone UTF-16 surrogate in C2C JSON is rejected before decode!
+	if _, ok := parseC2CDialRequest([]byte(fmt.Sprintf(
+		`{"version":1,"op":"c2c_dial","grant_id":%q,"source_thread_id":"bad\uD800id","source_generation":1}`,
+		strings.Repeat("7", 64)))); ok {
+		t.Fatal("lone UTF-16 surrogate accepted in parseC2CDialRequest")
 	}
 
 	// Verify RestrictedBrokerClient rejects reserved port 4096 before dialing.

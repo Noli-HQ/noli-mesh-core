@@ -10,6 +10,12 @@ import "net/http"
 
 type containerState struct{}
 
+type containerTeardown struct{}
+
+func (t *containerTeardown) execute() {}
+
+func initContainerHost(_ Host) bool { return false }
+
 func (h *Node) setContainerDiscoveryHeaders(_ *networkRun, _ connTransportInfo, _ []byte, _ http.ResponseWriter) {
 }
 
@@ -21,11 +27,23 @@ func (h *Node) acceptContainerSSH(_ *networkRun, w http.ResponseWriter, _ *http.
 	http.Error(w, "not found", http.StatusNotFound)
 }
 
-func (h *Node) closeContainerByTransportLocked(_ TransportKind, _ uint64)  {}
-func (h *Node) closeAllRemoteContainerLocked()                             {}
-func (h *Node) retireIncomingContainerGrantsLocked(_ string, _ string)     {}
-func (h *Node) closeIncomingContainerTransportsLocked(_ string)            {}
-func (h *Node) retireOutgoingContainerGrantsLocked(_ string, _ string)     {}
-func (h *Node) retireAllContainerGrantsLocked(_ string)                    {}
-func (h *Node) fenceAllContainerGrantsLocked(_ string)                     {}
-func (h *Node) revalidateContainerLeasesLocked()                           {}
+func (h *Node) closeContainerByTransportLocked(_ TransportKind, _ uint64) {}
+func (h *Node) closeAllRemoteContainerLocked()                            {}
+func (h *Node) retireIncomingContainerGrantsLocked(_ string, _ string) containerTeardown {
+	return containerTeardown{}
+}
+func (h *Node) closeIncomingContainerTransportsLocked(_ string) containerTeardown {
+	return containerTeardown{}
+}
+func (h *Node) retireOutgoingContainerGrantsLocked(_ string, _ string) containerTeardown {
+	return containerTeardown{}
+}
+func (h *Node) retireAllContainerGrantsLocked(_ string) containerTeardown {
+	return containerTeardown{}
+}
+func (h *Node) fenceAllContainerGrantsLocked(_ string) containerTeardown {
+	return containerTeardown{}
+}
+func (h *Node) revalidateContainerLeasesLocked() containerTeardown {
+	return containerTeardown{}
+}

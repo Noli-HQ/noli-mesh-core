@@ -116,25 +116,25 @@ func (f *fakeControlNode) WaitStatus(ctx context.Context, after uint64) (mesh.St
 	}
 }
 
-func (f *fakeControlNode) SetFriends(bool, *string) error         { return nil }
-func (f *fakeControlNode) Enable(bool) error                      { return nil }
-func (f *fakeControlNode) SetControlServer(string) error          { return nil }
-func (f *fakeControlNode) TailscaleSignOut() error                { return nil }
-func (f *fakeControlNode) EnableWithAuthKey(string) error         { return nil }
-func (f *fakeControlNode) SetLANEnabled(bool) error               { return nil }
-func (f *fakeControlNode) TrustLANNetwork(string, string) error   { return nil }
-func (f *fakeControlNode) ForgetLANNetwork(string) error          { return nil }
+func (f *fakeControlNode) SetFriends(bool, *string) error                 { return nil }
+func (f *fakeControlNode) Enable(bool) error                              { return nil }
+func (f *fakeControlNode) SetControlServer(string) error                  { return nil }
+func (f *fakeControlNode) TailscaleSignOut() error                        { return nil }
+func (f *fakeControlNode) EnableWithAuthKey(string) error                 { return nil }
+func (f *fakeControlNode) SetLANEnabled(bool) error                       { return nil }
+func (f *fakeControlNode) TrustLANNetwork(string, string) error           { return nil }
+func (f *fakeControlNode) ForgetLANNetwork(string) error                  { return nil }
 func (f *fakeControlNode) OpenPairingWindow(time.Duration) (int64, error) { return 0, nil }
-func (f *fakeControlNode) ClosePairingWindow() error              { return nil }
-func (f *fakeControlNode) DiscoverLAN() error                     { return nil }
-func (f *fakeControlNode) Discover() error                        { return nil }
-func (f *fakeControlNode) StartPair(string) (mesh.Pairing, error) { return mesh.Pairing{}, nil }
-func (f *fakeControlNode) DecidePair(string, string) error        { return nil }
-func (f *fakeControlNode) ApprovePair(string, string) error       { return nil }
-func (f *fakeControlNode) SetRole(string, string) error           { return nil }
-func (f *fakeControlNode) Revoke(string) error                    { return nil }
-func (f *fakeControlNode) SSHInfo(string) (mesh.SSHInfo, error)   { return mesh.SSHInfo{}, nil }
-func (f *fakeControlNode) DialShare(string) (net.Conn, error)     { return nil, errors.New("unused") }
+func (f *fakeControlNode) ClosePairingWindow() error                      { return nil }
+func (f *fakeControlNode) DiscoverLAN() error                             { return nil }
+func (f *fakeControlNode) Discover() error                                { return nil }
+func (f *fakeControlNode) StartPair(string) (mesh.Pairing, error)         { return mesh.Pairing{}, nil }
+func (f *fakeControlNode) DecidePair(string, string) error                { return nil }
+func (f *fakeControlNode) ApprovePair(string, string) error               { return nil }
+func (f *fakeControlNode) SetRole(string, string) error                   { return nil }
+func (f *fakeControlNode) Revoke(string) error                            { return nil }
+func (f *fakeControlNode) SSHInfo(string) (mesh.SSHInfo, error)           { return mesh.SSHInfo{}, nil }
+func (f *fakeControlNode) DialShare(string) (net.Conn, error)             { return nil, errors.New("unused") }
 func (f *fakeControlNode) ContextRequest(context.Context, string, json.RawMessage) (json.RawMessage, error) {
 	return nil, errors.New("unused")
 }

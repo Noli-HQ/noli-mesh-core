@@ -28,12 +28,12 @@ const (
 	defaultLANPeerTTL       = 90 * time.Second
 	defaultLANExpiryTick    = 15 * time.Second
 
-	lanHandshakeTimeout      = 5 * time.Second
-	lanPreAuthGlobalCap      = 64
-	lanPreAuthPerIPCap       = 8
-	lanHandshakeRatePerIP    = rate.Limit(10)
-	lanHandshakeBurstPerIP   = 20
-	lanRateLimiterMaxIPs     = 1024
+	lanHandshakeTimeout    = 5 * time.Second
+	lanPreAuthGlobalCap    = 64
+	lanPreAuthPerIPCap     = 8
+	lanHandshakeRatePerIP  = rate.Limit(10)
+	lanHandshakeBurstPerIP = 20
+	lanRateLimiterMaxIPs   = 1024
 
 	lanPairGlobalInterval = 10 * time.Second // 6/min
 	lanPairGlobalBurst    = 6

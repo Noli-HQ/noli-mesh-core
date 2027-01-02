@@ -32,15 +32,15 @@ type dnsQuestion struct {
 }
 
 type dnsRecord struct {
-	Name     string
-	Type     uint16
-	Class    uint16
-	TTL      uint32
-	PTR      string
-	TXT      []string
-	SRVPort  uint16
-	SRVHost  string
-	A        netip.Addr
+	Name    string
+	Type    uint16
+	Class   uint16
+	TTL     uint32
+	PTR     string
+	TXT     []string
+	SRVPort uint16
+	SRVHost string
+	A       netip.Addr
 }
 
 type dnsMessage struct {
@@ -261,7 +261,7 @@ func decodeMDNSMessage(data []byte) (dnsMessage, error) {
 				return nil, errors.New("invalid DNS resource record header")
 			}
 			rrType := binary.BigEndian.Uint16(data[next : next+2])
-			rrClass := binary.BigEndian.Uint16(data[next+2 : next+4]) & 0x7FFF
+			rrClass := binary.BigEndian.Uint16(data[next+2:next+4]) & 0x7FFF
 			ttl := binary.BigEndian.Uint32(data[next+4 : next+8])
 			rdlen := int(binary.BigEndian.Uint16(data[next+8 : next+10]))
 			rdataStart := next + 10

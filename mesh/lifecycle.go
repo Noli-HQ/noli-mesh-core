@@ -168,22 +168,26 @@ func (h *Node) suspend(ctx context.Context) error {
 
 func (h *Node) resume() error {
 	if h.localOnly {
+		var td containerTeardown
 		h.mu.Lock()
 		if !h.closed {
-			h.revalidateContainerLeasesLocked()
+			td = h.revalidateContainerLeasesLocked()
 		}
 		h.mu.unlockQuiet()
+		td.execute()
 		return ErrLocalOnly
 	}
 	h.lifecycle.Lock()
 	defer h.lifecycle.Unlock()
 	h.settle()
+	var containerTD containerTeardown
+	defer func() { containerTD.execute() }()
 	h.mu.Lock()
 	if h.closed {
 		h.mu.unlockQuiet()
 		return ErrClosed
 	}
-	h.revalidateContainerLeasesLocked()
+	containerTD = h.revalidateContainerLeasesLocked()
 	h.suspended = false
 	r := h.run
 	if !h.disk.Enabled || h.disk.ResetPending || (!h.disk.LAN.Enabled && !h.disk.TailscaleEnabled && (r == nil || r.ts == nil)) {

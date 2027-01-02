@@ -269,7 +269,11 @@ func serveContainerPolicy(
 	// Dedicated policy permit: immediately release ordinary control request slot.
 	releaseRequest()
 
-	writeCh := make(chan []byte, 4)
+	type policyWriteItem struct {
+		frame []byte
+		done  chan struct{}
+	}
+	writeCh := make(chan policyWriteItem, 4)
 	writerStop := make(chan struct{})
 	writerDone := make(chan struct{})
 
@@ -311,10 +315,15 @@ func serveContainerPolicy(
 			case <-writerStop:
 				return
 			case <-sess.Fenced():
+				sess.Close()
 				_ = conn.Close()
 				return
-			case frame := <-writeCh:
-				if !writeRawFrame(frame) {
+			case item := <-writeCh:
+				ok := writeRawFrame(item.frame)
+				if item.done != nil {
+					close(item.done)
+				}
+				if !ok {
 					return
 				}
 				if !drainEvents() {
@@ -333,7 +342,7 @@ func serveContainerPolicy(
 		<-writerDone
 	}()
 
-	sendReply := func(value any, replyErr error) bool {
+	sendReply := func(value any, replyErr error, waitFlush bool) bool {
 		buf := controlReplyPool.Get().(*bytes.Buffer)
 		buf.Reset()
 		overflow := encodeControlFrame(buf, value, replyErr)
@@ -347,8 +356,19 @@ func serveContainerPolicy(
 		if buf.Cap() <= controlReplyMaxPoolCap {
 			controlReplyPool.Put(buf)
 		}
+		var flushDone chan struct{}
+		if waitFlush {
+			flushDone = make(chan struct{})
+		}
 		select {
-		case writeCh <- frame:
+		case writeCh <- policyWriteItem{frame: frame, done: flushDone}:
+			if flushDone != nil {
+				select {
+				case <-flushDone:
+				case <-writerDone:
+				case <-sess.Fenced():
+				}
+			}
 			return true
 		case <-writerDone:
 			return false
@@ -377,11 +397,11 @@ func serveContainerPolicy(
 		clear(line)
 		*bufp = line[:0]
 		if fatalFrame {
-			// Malformed framing fences the policy session cleanly.
-			_ = sendReply(nil, errors.New("invalid policy mutation"))
+			// Malformed framing flushes an error frame synchronously before fencing.
+			_ = sendReply(nil, errors.New("invalid policy mutation"), true)
 			return
 		}
-		if !sendReply(val, mutErr) {
+		if !sendReply(val, mutErr, false) {
 			return
 		}
 	}
@@ -430,10 +450,39 @@ func dispatchPolicyMutation(sess *mesh.ContainerPolicySession, line []byte) (val
 			}
 		}
 		ready, ok1 := parseStrictBool(fields["ready"])
-		api, ok2 := parseStrictInt64(fields["mesh_broker_api"])
-		c2c, ok3 := parseStrictBool(fields["c2c"])
-		sshOK, ok4 := parseStrictBool(fields["container_ssh"])
-		if !ok1 || !ok2 || !ok3 || !ok4 || api < 0 || api > 1<<30 {
+		if !ok1 {
+			return nil, nil, true
+		}
+		var (
+			api   int64
+			c2c   bool
+			sshOK bool
+		)
+		if rawAPI, has := fields["mesh_broker_api"]; has {
+			v, ok := parseStrictInt64(rawAPI)
+			if !ok || v < 0 || v > 1<<30 {
+				return nil, nil, true
+			}
+			api = v
+		} else if ready {
+			return nil, nil, true
+		}
+		if rawC2C, has := fields["c2c"]; has {
+			v, ok := parseStrictBool(rawC2C)
+			if !ok {
+				return nil, nil, true
+			}
+			c2c = v
+		} else if ready {
+			return nil, nil, true
+		}
+		if rawSSH, has := fields["container_ssh"]; has {
+			v, ok := parseStrictBool(rawSSH)
+			if !ok {
+				return nil, nil, true
+			}
+			sshOK = v
+		} else if ready {
 			return nil, nil, true
 		}
 		var ops []string
@@ -516,6 +565,9 @@ func dispatchPolicyMutation(sess *mesh.ContainerPolicySession, line []byte) (val
 		if !hasExp && ttlMS == nil {
 			return nil, nil, true
 		}
+		if hasExp && expiresAt <= 0 {
+			return nil, errors.New("expires_at must be a positive Unix millisecond timestamp"), false
+		}
 		v, e := sess.RegisterC2C(seq, mesh.C2CRegisterRequest{
 			Direction:        dir,
 			TargetPeerID:     targetPeer,
@@ -589,6 +641,9 @@ func dispatchPolicyMutation(sess *mesh.ContainerPolicySession, line []byte) (val
 		if !hasExp && ttlMS == nil {
 			return nil, nil, true
 		}
+		if hasExp && expiresAt <= 0 {
+			return nil, errors.New("expires_at must be a positive Unix millisecond timestamp"), false
+		}
 		v, e := sess.RegisterEditor(seq, mesh.EditorRegisterRequest{
 			GrantID:          grantID,
 			Direction:        dir,
@@ -633,6 +688,9 @@ func dispatchPolicyMutation(sess *mesh.ContainerPolicySession, line []byte) (val
 		}
 		if !hasExp && ttlMS == nil {
 			return nil, nil, true
+		}
+		if hasExp && expiresAt <= 0 {
+			return nil, errors.New("expires_at must be a positive Unix millisecond timestamp"), false
 		}
 		v, e := sess.RenewGrant(seq, mesh.GrantRenewRequest{
 			GrantID:   grantID,

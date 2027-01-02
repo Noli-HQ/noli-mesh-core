@@ -368,9 +368,9 @@ const (
 const stateStorageFailed = "storage_failed"
 
 const (
-	authURLMismatchMessage  = "control server returned a login URL from an unexpected origin; verify Headscale server_url matches your configured control server URL"
-	nonCGNATPrefixWarning   = "Headscale peers use a non-CGNAT IPv4 prefix; configure 100.64.0.0/10 in Headscale"
-	authKeyRejectedMessage  = "control server rejected the pre-auth key; check that it is valid, unused, and not expired"
+	authURLMismatchMessage = "control server returned a login URL from an unexpected origin; verify Headscale server_url matches your configured control server URL"
+	nonCGNATPrefixWarning  = "Headscale peers use a non-CGNAT IPv4 prefix; configure 100.64.0.0/10 in Headscale"
+	authKeyRejectedMessage = "control server rejected the pre-auth key; check that it is valid, unused, and not expired"
 )
 
 type tailscaleBackend struct {
@@ -384,12 +384,12 @@ type tailscaleBackend struct {
 	controlURL        string
 	authKey           string
 	syncFile          func(*os.File) error
-	startServer  func(*tsnet.Server) error
-	targetGOOS   string
-	funnelStart  context.Context
-	server       *tsnet.Server
-	protected    *protectedTailscale
-	mtu          string
+	startServer       func(*tsnet.Server) error
+	targetGOOS        string
+	funnelStart       context.Context
+	server            *tsnet.Server
+	protected         *protectedTailscale
+	mtu               string
 	// Test overrides for watch reconnect & off-loop relay backoff.
 	watchBackoffMin   time.Duration
 	watchBackoffMax   time.Duration

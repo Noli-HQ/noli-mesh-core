@@ -99,8 +99,8 @@ func (h *Node) ServeLocalContainerSSH(parent context.Context, conn net.Conn, rea
 	key := editorLookupKey{direction: grantDirLocal, peerID: h.id, slug: targetSlug}
 	grantID = reg.editorIdx[key]
 	if grantID == "" {
-		// Distinguish fenced vs retired vs denied.
-		if h.hasFencedEditorLocked(grantDirLocal, h.id, targetSlug) {
+		// Distinguish fenced vs retired vs denied (promoting expired fenced grants to retired).
+		if h.hasFencedEditorLocked(grantDirLocal, h.id, targetSlug, reg.now()) {
 			h.mu.unlockQuiet()
 			return ErrContainerUnavailable
 		}
@@ -265,7 +265,7 @@ func (h *Node) DialContainerSSH(targetInstanceID, targetSlug string) (net.Conn, 
 	key := editorLookupKey{direction: grantDirOutbound, peerID: targetInstanceID, slug: targetSlug}
 	grantID = reg.editorIdx[key]
 	if grantID == "" {
-		if h.hasFencedEditorLocked(grantDirOutbound, targetInstanceID, targetSlug) {
+		if h.hasFencedEditorLocked(grantDirOutbound, targetInstanceID, targetSlug, reg.now()) {
 			h.mu.unlockQuiet()
 			return nil, ErrContainerUnavailable
 		}
@@ -340,12 +340,20 @@ func (h *Node) DialContainerSSH(targetInstanceID, targetSlug string) (net.Conn, 
 		}
 	}()
 
+	// Bound discovery + CONNECT + bind to ctx's 15s overall deadline AND
+	// interrupt immediately on grant revocation or run cancellation.
+	if dl, ok := ctx.Deadline(); ok {
+		_ = rawTLSConn.SetDeadline(dl)
+	}
+	stopClose := context.AfterFunc(ctx, func() { _ = forceCloseConn(rawTLSConn) })
+	defer stopClose()
+
 	reader, err := persistentDiscoveryAndConnect(rawTLSConn, targetInstanceID, headerNoliContainerSSH, "/v1/ssh-container")
 	if err != nil {
 		return nil, err
 	}
 
-	_ = rawTLSConn.SetDeadline(time.Now().Add(bindTO))
+	_ = rawTLSConn.SetDeadline(clampSetupDeadline(ctx, bindTO))
 	if err := writeBoundedWireJSON(rawTLSConn, sshContainerBindRequest{
 		Version:    1,
 		TargetSlug: targetSlug,
@@ -374,6 +382,13 @@ func (h *Node) DialContainerSSH(targetInstanceID, targetSlug string) (net.Conn, 
 			retTD.execute()
 		}
 		return nil, mapped
+	}
+	// Addendum §2: Remote SSH bind ACK MUST echo the exact requested 24-hex target_slug.
+	if ack.TargetSlug != targetSlug {
+		return nil, validationErr("container SSH target_slug binding mismatch")
+	}
+	if !stopClose() {
+		return nil, ErrContainerUnavailable
 	}
 
 	var recheckTD containerTeardown
@@ -472,7 +487,7 @@ func (h *Node) acceptContainerSSH(r *networkRun, w http.ResponseWriter, req *htt
 	}
 
 	var bind sshContainerBindRequest
-	if err := readJSON(rw.Reader, &bind); err != nil {
+	if err := readStrictWireJSON(rw.Reader, &bind); err != nil {
 		_ = writeContainerBindAck(rawConn, false, "denied")
 		return
 	}
@@ -506,7 +521,7 @@ func (h *Node) acceptContainerSSH(r *networkRun, w http.ResponseWriter, req *htt
 		key := editorLookupKey{direction: grantDirInbound, peerID: sourcePeerID, slug: bind.TargetSlug}
 		grantID = reg.editorIdx[key]
 		if grantID == "" {
-			if h.hasFencedEditorLocked(grantDirInbound, sourcePeerID, bind.TargetSlug) {
+			if h.hasFencedEditorLocked(grantDirInbound, sourcePeerID, bind.TargetSlug, reg.now()) {
 				failCode = "unavailable"
 			} else if h.hasRetiredEditorLocked(grantDirInbound, sourcePeerID, bind.TargetSlug) {
 				failCode = "revoked"
@@ -590,7 +605,7 @@ func (h *Node) acceptContainerSSH(r *networkRun, w http.ResponseWriter, req *htt
 		h.mu.unlockQuiet()
 	}()
 
-	if err := writeContainerBindAck(rawConn, true, ""); err != nil {
+	if err := writeSSHContainerBindAck(rawConn, true, bind.TargetSlug, ""); err != nil {
 		return
 	}
 	_ = rawConn.SetDeadline(time.Now().Add(defaultContainerSSHSetup))
@@ -606,19 +621,35 @@ func (h *Node) acceptContainerSSH(r *networkRun, w http.ResponseWriter, req *htt
 	containerHost.ServeContainerSSH(serveCtx, unwrapBufferedConn(rawConn, rw.Reader), r.identity.PrivateKey, threadID, localGen)
 }
 
-func (h *Node) hasFencedEditorLocked(dir grantDirection, peerID, slug string) bool {
+func (h *Node) hasFencedEditorLocked(dir grantDirection, peerID, slug string, now time.Time) bool {
 	reg := h.containers
 	if reg == nil {
 		return false
 	}
-	for _, f := range reg.fenced {
+	wallNow := now.Round(0)
+	found := false
+	for id, f := range reg.fenced {
 		if f.binding.Kind == grantKindEditor && f.binding.Direction == dir && f.binding.TargetSlug == slug {
 			if f.binding.editorKey(h.id).peerID == peerID {
-				return true
+				if !wallNow.Before(f.expiresAt) {
+					delete(reg.fenced, id)
+					reg.retired[id] = retiredGrantRecord{
+						direction:    f.binding.Direction,
+						kind:         f.binding.Kind,
+						sourcePeerID: f.binding.SourcePeerID,
+						targetPeerID: f.binding.TargetPeerID,
+						targetSlug:   f.binding.TargetSlug,
+						reason:       "expired",
+						expiresAt:    f.expiresAt,
+						retiredAt:    wallNow,
+					}
+					continue
+				}
+				found = true
 			}
 		}
 	}
-	return false
+	return found
 }
 
 func (h *Node) hasRetiredEditorLocked(dir grantDirection, peerID, slug string) bool {

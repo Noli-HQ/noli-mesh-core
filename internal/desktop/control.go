@@ -595,15 +595,25 @@ func controlConn(h controlNode, conn net.Conn, requests, tunnels, contexts, wait
 	case "forward_list":
 		value = forwards.list()
 	case "container_capabilities":
-		if cn == nil {
+		if perr := verifyAcceptedPeer(conn); perr != nil {
+			err = perr
+		} else if cn == nil {
 			err = mesh.ErrContainerUnsupported
 		} else {
 			value = cn.ContainerCapabilities()
 		}
 	case "container_policy":
+		if perr := verifyAcceptedPeer(conn); perr != nil {
+			_ = controlReply(conn, nil, perr)
+			return
+		}
 		serveContainerPolicy(cn, containers, conn, reader, releaseRequest)
 		return
 	case "ssh_container_dial":
+		if perr := verifyAcceptedPeer(conn); perr != nil {
+			_ = controlReply(conn, nil, perr)
+			return
+		}
 		handleSSHContainerDial(h, cn, containers, conn, reader, containerSSHInstanceID, containerSSHSlug, tunnels, releaseRequest)
 		return
 	case "ssh_info":

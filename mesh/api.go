@@ -196,9 +196,9 @@ func (h *Node) ApprovePair(requestID, role string) error {
 // SetRole changes an existing incoming grant's role (RoleControl,
 // RoleControlFleetSync or RoleControlNoSSH) without pairing again. The
 // controller's live connections close, so the new role applies at once.
-func (h *Node) SetRole(id, role string) error            { return h.setRole(id, role) }
-func (h *Node) Revoke(id string) error                   { return h.revoke(id) }
-func (h *Node) Forget(id string) error                   { return h.forget(id) }
+func (h *Node) SetRole(id, role string) error { return h.setRole(id, role) }
+func (h *Node) Revoke(id string) error        { return h.revoke(id) }
+func (h *Node) Forget(id string) error        { return h.forget(id) }
 func (h *Node) Dial(instanceID string) (net.Conn, error) {
 	if h.localOnly {
 		return nil, ErrLocalOnly

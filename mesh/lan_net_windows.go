@@ -27,14 +27,14 @@ var (
 )
 
 const (
-	winAF_INET             = 2
-	winCLSCTX_ALL          = 0x17
-	winCOINIT_MULTITHREAD  = 0x0
-	winNlmCategoryPublic   = 0
-	winNlmCategoryPrivate  = 1
-	winNlmCategoryDomain   = 2
-	winNlnsProbe           = 2
-	winNlnsPermanent       = 6
+	winAF_INET            = 2
+	winCLSCTX_ALL         = 0x17
+	winCOINIT_MULTITHREAD = 0x0
+	winNlmCategoryPublic  = 0
+	winNlmCategoryPrivate = 1
+	winNlmCategoryDomain  = 2
+	winNlnsProbe          = 2
+	winNlnsPermanent      = 6
 )
 
 var (

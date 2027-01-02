@@ -5,6 +5,7 @@ package mesh
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -222,7 +224,9 @@ func persistentDiscoveryAndConnect(conn *tls.Conn, expectedInstanceID, requiredH
 	}
 	switch cResp.StatusCode {
 	case http.StatusOK:
-		if len(cResp.TransferEncoding) > 0 || len(cResp.Header.Values("Transfer-Encoding")) > 0 || cResp.ContentLength > 0 {
+		clVals := cResp.Header.Values("Content-Length")
+		badCL := len(clVals) > 1 || (len(clVals) == 1 && strings.TrimSpace(clVals[0]) != "0")
+		if len(cResp.TransferEncoding) > 0 || len(cResp.Header.Values("Transfer-Encoding")) > 0 || cResp.ContentLength > 0 || badCL {
 			return nil, errors.New("invalid mesh connect response")
 		}
 		return reader, nil
@@ -255,9 +259,123 @@ type sshContainerBindRequest struct {
 }
 
 type containerBindAck struct {
-	Version int    `json:"version"`
-	OK      bool   `json:"ok"`
-	Code    string `json:"code,omitempty"`
+	Version    int    `json:"version"`
+	OK         bool   `json:"ok"`
+	Code       string `json:"code,omitempty"`
+	TargetSlug string `json:"target_slug,omitempty"`
+}
+
+func parseHex4(b []byte) (uint16, bool) {
+	if len(b) < 4 {
+		return 0, false
+	}
+	var v uint16
+	for i := range 4 {
+		c := b[i]
+		var d uint16
+		switch {
+		case '0' <= c && c <= '9':
+			d = uint16(c - '0')
+		case 'a' <= c && c <= 'f':
+			d = uint16(c-'a') + 10
+		case 'A' <= c && c <= 'F':
+			d = uint16(c-'A') + 10
+		default:
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+// ValidStrictJSONUTF8 rejects raw invalid UTF-8 bytes and unpaired UTF-16
+// surrogate \uXXXX escapes inside JSON string literals so Go's json decoder
+// never silently normalizes malformed input into U+FFFD replacement runes.
+func ValidStrictJSONUTF8(raw []byte) bool {
+	if !utf8.Valid(raw) {
+		return false
+	}
+	inString := false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+			}
+			continue
+		}
+		if c == '"' {
+			inString = false
+			continue
+		}
+		if c != '\\' {
+			continue
+		}
+		i++
+		if i >= len(raw) {
+			return false
+		}
+		if raw[i] != 'u' {
+			continue
+		}
+		code, ok := parseHex4(raw[i+1:])
+		if !ok {
+			return false
+		}
+		i += 4
+		if code >= 0xDC00 && code <= 0xDFFF {
+			// Unpaired low surrogate.
+			return false
+		}
+		if code >= 0xD800 && code <= 0xDBFF {
+			// High surrogate MUST be immediately followed by \u<low-surrogate>.
+			if i+6 >= len(raw) || raw[i+1] != '\\' || raw[i+2] != 'u' {
+				return false
+			}
+			low, ok := parseHex4(raw[i+3:])
+			if !ok || low < 0xDC00 || low > 0xDFFF {
+				return false
+			}
+			i += 6
+		}
+	}
+	return !inString
+}
+
+func readStrictWireJSON(reader *bufio.Reader, dst any) error {
+	bufp := meshLinePool.Get().(*[]byte)
+	defer func() {
+		clear(*bufp)
+		if cap(*bufp) <= maxPooledMeshLine {
+			*bufp = (*bufp)[:0]
+			meshLinePool.Put(bufp)
+		}
+	}()
+	line, err := readLineInto(reader, (*bufp)[:0], maxWireLine)
+	if err != nil {
+		return err
+	}
+	*bufp = line
+	if !ValidStrictJSONUTF8(line) {
+		return errors.New("invalid UTF-8 in wire message")
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	if dec.Decode(new(any)) != io.EOF {
+		return errors.New("trailing wire data")
+	}
+	return nil
+}
+
+func clampSetupDeadline(ctx context.Context, phaseTimeout time.Duration) time.Time {
+	dl := time.Now().Add(phaseTimeout)
+	if ctxDL, ok := ctx.Deadline(); ok && ctxDL.Before(dl) {
+		return ctxDL
+	}
+	return dl
 }
 
 func writeBoundedWireJSON(w io.Writer, v any) error {
@@ -280,9 +398,19 @@ func writeContainerBindAck(w io.Writer, ok bool, code string) error {
 	return writeBoundedWireJSON(w, ack)
 }
 
+func writeSSHContainerBindAck(w io.Writer, ok bool, targetSlug, code string) error {
+	ack := containerBindAck{Version: 1, OK: ok}
+	if ok {
+		ack.TargetSlug = targetSlug
+	} else {
+		ack.Code = code
+	}
+	return writeBoundedWireJSON(w, ack)
+}
+
 func readContainerBindAck(reader *bufio.Reader) (containerBindAck, error) {
 	var ack containerBindAck
-	if err := readJSON(reader, &ack); err != nil {
+	if err := readStrictWireJSON(reader, &ack); err != nil {
 		return containerBindAck{}, ErrContainerUnavailable
 	}
 	if ack.Version != 1 {
@@ -336,11 +464,11 @@ func closeC2CEndpoint(c net.Conn, abort bool) {
 
 // bridgeFramedC2C validates and relays Data(1) (1..32768 bytes) and EOF(6) (0 bytes)
 // records in both directions.
-// - Fully open streams have NO idle inactivity timeout.
-// - Once one direction cleanly sends EOF(6), a bounded half-close timeout guards
-//   the opposite direction (refreshed on each valid frame received).
-// - Duplicate EOF, data following EOF, malformed frame kinds, oversized payloads,
-//   or unexpected EOF before EOF(6) immediately abort both ends (mux RST).
+//   - Fully open streams have NO idle inactivity timeout.
+//   - Once one direction cleanly sends EOF(6), a bounded half-close timeout guards
+//     the opposite direction (refreshed on each valid frame received).
+//   - Duplicate EOF, data following EOF, malformed frame kinds, oversized payloads,
+//     or unexpected EOF before EOF(6) immediately abort both ends (mux RST).
 func bridgeFramedC2C(left, right net.Conn, halfCloseTimeout time.Duration) {
 	if halfCloseTimeout <= 0 {
 		halfCloseTimeout = defaultC2CHalfCloseTimeout

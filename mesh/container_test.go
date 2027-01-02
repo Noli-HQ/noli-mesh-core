@@ -197,6 +197,7 @@ func attachMockContainerHost(t *testing.T, n *testNode) *mockContainerHost {
 	n.Node.mu.Lock()
 	m := newMockContainerHost(n.Node.host)
 	n.Node.host = m
+	n.Node.containerBrokerConfigured = true
 	reg := n.Node.ensureContainersLocked()
 	reg.allowWindows = true
 	n.Node.mu.unlockQuiet()
@@ -383,13 +384,13 @@ func TestContainerRegistryLeasesAndValidation(t *testing.T) {
 	// 5. Missing explicit grant_id or mismatched target_slug on editor_register rejected.
 	seq++
 	if _, err := pa.RegisterEditor(seq, EditorRegisterRequest{
-		GrantID:        "",
-		Direction:      "local",
-		SourcePeerID:   a.Node.id,
-		TargetPeerID:   a.Node.id,
-		TargetThreadID: "local-1",
+		GrantID:          "",
+		Direction:        "local",
+		SourcePeerID:     a.Node.id,
+		TargetPeerID:     a.Node.id,
+		TargetThreadID:   "local-1",
 		TargetGeneration: int64Ptr(1),
-		ExpiresAt:      now.Add(time.Hour).UnixMilli(),
+		ExpiresAt:        now.Add(time.Hour).UnixMilli(),
 	}); !errors.Is(err, ErrContainerValidation) {
 		t.Fatalf("missing editor grant_id should fail validation, got %v", err)
 	}
@@ -443,6 +444,43 @@ func TestContainerRegistryLeasesAndValidation(t *testing.T) {
 		ExpiresAt: now.Add(25 * time.Hour).UnixMilli(),
 	}); !errors.Is(err, ErrContainerLeaseTooLong) {
 		t.Fatalf("expected ErrContainerLeaseTooLong on >24h renew, got %v", err)
+	}
+
+	// 7. TTL-only registration & renewal strip monotonic clock so sleep-safe wall-clock
+	// checks never fall back to monotonic subtraction, and conflicting expires_at + ttl_ms fail.
+	realNow := time.Now()
+	oneMinMS := time.Minute.Milliseconds()
+	expTTL, _, err := resolveLease(realNow, 0, &oneMinMS)
+	if err != nil {
+		t.Fatalf("TTL-only resolveLease failed: %v", err)
+	}
+	if strings.Contains(expTTL.String(), "m=") {
+		t.Fatalf("TTL-only expiresAt retained monotonic reading: %s", expTTL.String())
+	}
+	// Conflicting expires_at (+2h) and ttl_ms (1m) must be rejected.
+	if _, _, err := resolveLease(realNow, realNow.Add(2*time.Hour).UnixMilli(), &oneMinMS); !errors.Is(err, ErrContainerValidation) {
+		t.Fatalf("conflicting expires_at + ttl_ms should fail validation, got %v", err)
+	}
+	// Strict JSON UTF-8 validator rejects raw invalid UTF-8 and lone UTF-16 surrogates,
+	// while accepting valid surrogate pairs, Unicode, and '%'.
+	for _, badJSON := range [][]byte{
+		[]byte(`{"id":"bad` + "\xff" + `utf8"}`),
+		[]byte(`{"id":"lone-hi-\uD800"}`),
+		[]byte(`{"id":"lone-lo-\uDC00"}`),
+		[]byte(`{"id":"bad-pair-\uD800\u0041"}`),
+	} {
+		if ValidStrictJSONUTF8(badJSON) {
+			t.Fatalf("ValidStrictJSONUTF8 unexpectedly accepted %q", badJSON)
+		}
+	}
+	for _, okJSON := range [][]byte{
+		[]byte(`{"id":"delegated%3Athread%2F1"}`),
+		[]byte(`{"id":"emoji-\uD83D\uDE00-ok"}`),
+		[]byte(`{"id":"utf8-日本語-ok"}`),
+	} {
+		if !ValidStrictJSONUTF8(okJSON) {
+			t.Fatalf("ValidStrictJSONUTF8 rejected valid JSON %q", okJSON)
+		}
 	}
 }
 
@@ -577,6 +615,97 @@ func TestContainerRegistryTerminalVsFenced(t *testing.T) {
 		Grant: C2CGrantSpec{GrantID: pairGID, SourcePeerID: a.Node.id, SourceThreadID: "s", TargetThreadID: "t", TargetPort: 3000, ExpiresAt: time.Now().Add(time.Hour).UnixMilli()},
 	}); !errors.Is(err, ErrContainerGrantRevoked) {
 		t.Fatalf("inbound grant must be terminally retired after pairing replacement, got %v", err)
+	}
+
+	// 6. Expired fenced grant converts to terminal retired and cannot be re-registered!
+	var clockMu sync.Mutex
+	curNow := time.Now().Truncate(time.Millisecond)
+	a.Node.mu.Lock()
+	a.Node.containers.nowFn = func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return curNow
+	}
+	a.Node.mu.unlockQuiet()
+
+	fencedExpGID := makeGrantHex('6')
+	fencedExpReq := C2CRegisterRequest{
+		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: fencedExpGID, SourcePeerID: a.Node.id, SourceThreadID: "sf", TargetThreadID: "tf", TargetPort: 3005, ExpiresAt: curNow.Add(time.Minute).UnixMilli()},
+	}
+	if _, err := pa3.RegisterC2C(5, fencedExpReq); err != nil {
+		t.Fatalf("register fencedExpGID: %v", err)
+	}
+	pa3.Close()
+	// Advance clock past original expiry while fenced!
+	clockMu.Lock()
+	curNow = curNow.Add(2 * time.Minute)
+	clockMu.Unlock()
+	pa4 := openReadyPolicy(t, a.Node, true, true)
+	fencedExpReq.Grant.ExpiresAt = curNow.Add(time.Hour).UnixMilli()
+	if _, err := pa4.RegisterC2C(2, fencedExpReq); !errors.Is(err, ErrContainerGrantRevoked) {
+		t.Fatalf("expired fenced grant must convert to terminal retired and block re-registration, got %v", err)
+	}
+
+	// 7. 256 expired idle active grants are lazily retired without exhausting active capacity,
+	// AND terminal retired IDs stay permanently blocked at 4096 capacity while unknown revoke fails closed.
+	seq := uint64(3)
+	for i := range maxContainerActiveGrants {
+		gid := fmt.Sprintf("idle-exp-%03d", i)
+		if _, err := pa4.RegisterEditor(seq, EditorRegisterRequest{
+			GrantID:          gid,
+			Direction:        "local",
+			SourcePeerID:     a.Node.id,
+			TargetPeerID:     a.Node.id,
+			TargetThreadID:   fmt.Sprintf("idle-thread-%d", i),
+			TargetGeneration: int64Ptr(1),
+			ExpiresAt:        curNow.Add(time.Minute).UnixMilli(),
+		}); err != nil {
+			t.Fatalf("register idle grant %d: %v", i, err)
+		}
+		seq++
+	}
+	clockMu.Lock()
+	curNow = curNow.Add(2 * time.Minute)
+	clockMu.Unlock()
+	if _, err := pa4.RegisterEditor(seq, EditorRegisterRequest{
+		GrantID:          "after-256-idle-expired",
+		Direction:        "local",
+		SourcePeerID:     a.Node.id,
+		TargetPeerID:     a.Node.id,
+		TargetThreadID:   "fresh-thread",
+		TargetGeneration: int64Ptr(1),
+		ExpiresAt:        curNow.Add(time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatalf("registration after 256 idle expiries should succeed via lazy sweep, got %v", err)
+	}
+	seq++
+	// Fill retired set up to maxContainerTotalGrantIDs and assert permanent non-eviction + fail-closed revoke.
+	a.Node.mu.Lock()
+	regA := a.Node.containers
+	for i := 0; len(regA.active)+len(regA.retired)+len(regA.fenced) < maxContainerTotalGrantIDs; i++ {
+		regA.retired[fmt.Sprintf("sat-%04d", i)] = retiredGrantRecord{
+			reason:    "expired",
+			expiresAt: curNow.Add(-time.Hour),
+			retiredAt: curNow.Add(-time.Hour),
+		}
+	}
+	a.Node.mu.unlockQuiet()
+	if _, err := pa4.RevokeGrant(seq, "never-seen-at-capacity"); !errors.Is(err, ErrContainerBusy) {
+		t.Fatalf("unknown grant_revoke at registry capacity must fail closed with ErrContainerBusy, got %v", err)
+	}
+	seq++
+	// Previously retired ID must STILL be permanently blocked (never pruned!).
+	if _, err := pa4.RegisterEditor(seq, EditorRegisterRequest{
+		GrantID:          "idle-exp-000",
+		Direction:        "local",
+		SourcePeerID:     a.Node.id,
+		TargetPeerID:     a.Node.id,
+		TargetThreadID:   "idle-thread-0",
+		TargetGeneration: int64Ptr(1),
+		ExpiresAt:        curNow.Add(time.Hour).UnixMilli(),
+	}); !errors.Is(err, ErrContainerGrantRevoked) {
+		t.Fatalf("retired grant_id must never become reusable under capacity pressure, got %v", err)
 	}
 }
 
@@ -713,7 +842,24 @@ func TestContainerPolicyEpochFencingAndEvents(t *testing.T) {
 		t.Fatalf("stale seq should fail, got %v", err)
 	}
 
-	// Event overflow cleanly fences policy session without blocking under Node.mu.
+	// 256 distinct queued grants updating state (attached -> detached / retired)
+	// must coalesce in-place without triggering a false overflow fence.
+	for i := range maxPolicyEventQueue {
+		p1.enqueueEvent(fmt.Sprintf("coalesce-%d", i), "attached", "ssh_connected")
+	}
+	p1.enqueueEvent("coalesce-0", "detached", "ssh_disconnected")
+	p1.enqueueEvent("coalesce-1", "retired", "expired")
+	select {
+	case <-p1.Fenced():
+		t.Fatal("in-place coalescing at 256 active grants caused false overflow fence")
+	default:
+	}
+	drained, overflow := p1.DrainEvents()
+	if overflow || len(drained) != maxPolicyEventQueue {
+		t.Fatalf("unexpected drained events after in-place coalescing: overflow=%v len=%d", overflow, len(drained))
+	}
+
+	// Event overflow (257th distinct grant) cleanly fences policy session without blocking under Node.mu.
 	for i := range maxPolicyEventQueue + 10 {
 		p1.enqueueEvent(fmt.Sprintf("grant-%d", i), "retired", "expired")
 	}
@@ -1335,7 +1481,94 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 		return false
 	})
 
-	// 2. --local-only mode enforced directly inside mesh.Node!
+	// 2. Disconnect and Suspend MUST leave active local editor SSH & container_policy intact,
+	// while Logout tears down active local editor SSH and preserves retired(logout) event!
+	locThread := "local%3Asurvive%2Fdisconnect"
+	locSlug := ContainerThreadSlug(locThread)
+	if _, err := pb.RegisterEditor(3, EditorRegisterRequest{
+		GrantID:          "ed-local-survive",
+		Direction:        "local",
+		SourcePeerID:     b.Node.id,
+		TargetPeerID:     b.Node.id,
+		TargetThreadID:   locThread,
+		TargetSlug:       locSlug,
+		TargetGeneration: int64Ptr(11),
+		ExpiresAt:        exp,
+	}); err != nil {
+		t.Fatalf("local editor_register on b: %v", err)
+	}
+	locCli, locSrv := tcpPair(t)
+	locServeDone := make(chan error, 1)
+	go func() {
+		locServeDone <- b.Node.ServeLocalContainerSSH(context.Background(), locSrv, bufio.NewReader(locSrv), locSlug, nil)
+	}()
+	lccSurv, lchansSurv, lreqsSurv, err := ssh.NewClientConn(locCli, "local-survive", &ssh.ClientConfig{
+		User:            "noli",
+		HostKeyCallback: ssh.FixedHostKey(bPubKey),
+	})
+	if err != nil {
+		t.Fatalf("local SSH before disconnect: %v", err)
+	}
+	lclientSurv := ssh.NewClient(lccSurv, lchansSurv, lreqsSurv)
+
+	// Disconnect networking on b -> local editor SSH and container_policy MUST remain alive!
+	if err := b.Node.Disconnect(); err != nil {
+		t.Fatalf("Disconnect on b: %v", err)
+	}
+	select {
+	case <-pb.Fenced():
+		t.Fatal("Disconnect fenced container_policy and broke local editor access")
+	default:
+	}
+	sSurv, err := lclientSurv.NewSession()
+	if err != nil {
+		t.Fatalf("local SSH NewSession after Disconnect failed: %v", err)
+	}
+	outSurv, err := sSurv.Output("ok")
+	if err != nil || string(outSurv) != fmt.Sprintf("thread=%s gen=11", locThread) {
+		t.Fatalf("local SSH exec after Disconnect: out=%q err=%v", outSurv, err)
+	}
+	_ = sSurv.Close()
+
+	// Suspend on b -> local editor SSH and container_policy MUST still remain alive!
+	if err := b.Node.Suspend(context.Background()); err != nil {
+		t.Fatalf("Suspend on b: %v", err)
+	}
+	sSurv2, err := lclientSurv.NewSession()
+	if err != nil {
+		t.Fatalf("local SSH NewSession after Suspend failed: %v", err)
+	}
+	outSurv2, err := sSurv2.Output("ok2")
+	if err != nil || string(outSurv2) != fmt.Sprintf("thread=%s gen=11", locThread) {
+		t.Fatalf("local SSH exec after Suspend: out=%q err=%v", outSurv2, err)
+	}
+	_ = sSurv2.Close()
+
+	// Logout on b WITH active local SSH -> closes local SSH immediately AND preserves retired(logout) event!
+	if err := b.Node.Logout(); err != nil {
+		t.Fatalf("Logout on b: %v", err)
+	}
+	select {
+	case <-locServeDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Logout did not close active local SSH session")
+	}
+	_ = lclientSurv.Close()
+	logoutEvents, overflow := pb.DrainEvents()
+	if overflow {
+		t.Fatal("unexpected overflow on Logout")
+	}
+	sawLogoutRetired := false
+	for _, ev := range logoutEvents {
+		if ev.GrantID == "ed-local-survive" && ev.State == "retired" && ev.Reason == "logout" {
+			sawLogoutRetired = true
+		}
+	}
+	if !sawLogoutRetired {
+		t.Fatalf("Logout wiped retired(logout) policy event before flush: got %+v", logoutEvents)
+	}
+
+	// 3. --local-only mode enforced directly inside mesh.Node!
 	dir := privateTemp(t)
 	statePath := filepath.Join(dir, "state")
 	// Seed saved disk state with Enabled: true to prove --local-only preserves it without activating.
@@ -1377,6 +1610,7 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 		err  error
 	}{
 		{"Enable", lo.Enable(true)},
+		{"Disconnect", lo.Disconnect()},
 		{"EnableWithAuthKey", lo.EnableWithAuthKey("tskey-auth-123")},
 		{"SetControlServer", lo.SetControlServer("https://hs.example.com")},
 		{"TailscaleSignOut", lo.TailscaleSignOut()},
@@ -1397,7 +1631,10 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 		{"DialForwarded", func() error { _, e := lo.DialForwarded(otherID); return e }()},
 		{"DialSSH", func() error { _, e := lo.DialSSH(otherID); return e }()},
 		{"DialShare", func() error { _, e := lo.DialShare(otherID); return e }()},
-		{"ContextRequest", func() error { _, e := lo.ContextRequest(context.Background(), otherID, []byte(`{"op":"inspect","reference_id":"r"}`)); return e }()},
+		{"ContextRequest", func() error {
+			_, e := lo.ContextRequest(context.Background(), otherID, []byte(`{"op":"inspect","reference_id":"r"}`))
+			return e
+		}()},
 		{"WaitServer", lo.WaitServer(context.Background(), otherID)},
 		{"Resume", lo.Resume()},
 		{"RemoteSSHInfo", func() error { _, e := lo.SSHInfo(otherID); return e }()},
@@ -1483,5 +1720,299 @@ func TestSSHContainerLocalRemoteAndLocalOnly(t *testing.T) {
 	}
 	if lo.Status().InstanceID == seedID {
 		t.Fatal("Logout did not rotate local identity")
+	}
+}
+
+func TestSSHContainerRemoteBindSlugAndSetupCancel(t *testing.T) {
+	network := newNetwork()
+	a := startNode(t, network, "bind-a", "", "")
+	b := startNode(t, network, "bind-b", "", "")
+	pairNodes(t, a, b)
+	attachMockContainerHost(t, a)
+	attachMockContainerHost(t, b)
+	pa := openReadyPolicy(t, a.Node, true, true)
+	pb := openReadyPolicy(t, b.Node, true, true)
+
+	threadID := "remote%3Aslug%2Fcheck"
+	slug := ContainerThreadSlug(threadID)
+	exp := time.Now().Add(time.Hour).UnixMilli()
+
+	// 1. Remote SSH ACK missing or mismatched target_slug MUST be rejected by DialContainerSSH!
+	a.Node.mu.Lock()
+	origAddr := ""
+	outPair := a.Node.disk.Outgoing[b.Node.id]
+	a.Node.mu.unlockQuiet()
+	network.mu.Lock()
+	origAddr = network.addresses[outPair.PeerID]
+	network.mu.Unlock()
+	if _, err := pa.RegisterEditor(2, EditorRegisterRequest{
+		GrantID:        "ed-slug-check",
+		Direction:      "outbound",
+		SourcePeerID:   a.Node.id,
+		TargetPeerID:   b.Node.id,
+		TargetThreadID: threadID,
+		TargetSlug:     slug,
+		ExpiresAt:      exp,
+	}); err != nil {
+		t.Fatalf("register ed-slug-check: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		ack  string
+	}{
+		{"missing_slug", `{"version":1,"ok":true}` + "\n"},
+		{"mismatched_slug", fmt.Sprintf(`{"version":1,"ok":true,"target_slug":%q}`+"\n", strings.Repeat("0", 24))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer ln.Close()
+			go func() {
+				c, err := ln.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+				tcConn := tls.Server(c, b.Node.run.serverTLS())
+				if tcConn.Handshake() != nil {
+					return
+				}
+				br := bufio.NewReader(tcConn)
+				_, _ = readBoundedHTTPHeader(br)
+				body := fmt.Sprintf(`{"version":1,"instance_id":%q,"name":"B"}`+"\n", b.Node.id)
+				_, _ = fmt.Fprintf(tcConn, "HTTP/1.1 200 OK\r\nNoli-Container-SSH: 1\r\nContent-Length: %d\r\n\r\n%s", len(body), body)
+				_, _ = readBoundedHTTPHeader(br)
+				_, _ = io.WriteString(tcConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+				_, _ = readLine(br, maxWireLine)
+				_, _ = io.WriteString(tcConn, tc.ack)
+			}()
+			network.mu.Lock()
+			network.addresses[outPair.PeerID] = ln.Addr().String()
+			network.mu.Unlock()
+			c, err := a.Node.DialContainerSSH(b.Node.id, slug)
+			if c != nil {
+				c.Close()
+			}
+			if !errors.Is(err, ErrContainerValidation) {
+				t.Fatalf("DialContainerSSH(%s): got %v, want ErrContainerValidation", tc.name, err)
+			}
+		})
+	}
+	network.mu.Lock()
+	network.addresses[outPair.PeerID] = origAddr
+	network.mu.Unlock()
+
+	// 2. Concurrent inbound C2C binds respect maxC2CSessionsPerGrant = 2 without overshooting!
+	gid := makeGrantHex('7')
+	if _, err := pa.RegisterC2C(3, C2CRegisterRequest{
+		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: gid, SourcePeerID: a.Node.id, SourceThreadID: "s", TargetThreadID: "t", TargetPort: 3123, ExpiresAt: exp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pb.RegisterC2C(2, C2CRegisterRequest{
+		Direction: "inbound", TargetPeerID: b.Node.id, TargetGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: gid, SourcePeerID: a.Node.id, SourceThreadID: "s", TargetThreadID: "t", TargetPort: 3123, ExpiresAt: exp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rA, err := a.Node.currentRun()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	const parallelBinds = 6
+	var (
+		wg       sync.WaitGroup
+		okCount  atomic.Int32
+		busyCnt  atomic.Int32
+		holdMu   sync.Mutex
+		heldConn []net.Conn
+	)
+	for range parallelBinds {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c, _, _, err := a.Node.dialCandidateRoutes(context.Background(), rA, b.Node.id, outPair.PeerID, outPair.SPKI, false)
+			if err != nil {
+				return
+			}
+			br, err := persistentDiscoveryAndConnect(c, b.Node.id, headerNoliC2C, "/v1/container-c2c")
+			if err != nil {
+				c.Close()
+				return
+			}
+			_ = writeBoundedWireJSON(c, c2cBindRequest{
+				Protocol:       ContainerC2CProto,
+				GrantID:        gid,
+				SourceThreadID: "s",
+				TargetThreadID: "t",
+				TargetPort:     3123,
+			})
+			ack, err := readContainerBindAck(br)
+			if err != nil {
+				c.Close()
+				return
+			}
+			if ack.OK {
+				okCount.Add(1)
+				holdMu.Lock()
+				heldConn = append(heldConn, c)
+				holdMu.Unlock()
+			} else {
+				if ack.Code == "busy" {
+					busyCnt.Add(1)
+				}
+				c.Close()
+			}
+		}()
+	}
+	wg.Wait()
+	b.Node.mu.Lock()
+	inSessions := len(b.Node.containers.c2cInboundByID[gid])
+	pendingGlobal := b.Node.containers.c2cPendingSessionsGlobal
+	b.Node.mu.unlockQuiet()
+	if inSessions > maxC2CSessionsPerGrant || pendingGlobal != 0 {
+		t.Fatalf("inbound C2C session cap overshot: inSessions=%d (max=%d) pendingGlobal=%d ok=%d busy=%d",
+			inSessions, maxC2CSessionsPerGrant, pendingGlobal, okCount.Load(), busyCnt.Load())
+	}
+	holdMu.Lock()
+	for _, c := range heldConn {
+		_ = c.Close()
+	}
+	holdMu.Unlock()
+
+	// 3. Renewal keeps an active C2C stream open past its initial expires_at!
+	var clockMu sync.Mutex
+	curNow := time.Date(2027, 2, 1, 12, 0, 0, 0, time.UTC)
+	for _, n := range []*Node{a.Node, b.Node} {
+		n.mu.Lock()
+		n.containers.expirySlice = 20 * time.Millisecond
+		n.containers.nowFn = func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return curNow
+		}
+		n.mu.unlockQuiet()
+	}
+	renGID := makeGrantHex('8')
+	initExp := curNow.Add(5 * time.Minute).UnixMilli()
+	if _, err := pa.RegisterC2C(4, C2CRegisterRequest{
+		Direction: "outbound", TargetPeerID: b.Node.id, SourceGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: renGID, SourcePeerID: a.Node.id, SourceThreadID: "rs", TargetThreadID: "rt", TargetPort: 3200, ExpiresAt: initExp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pb.RegisterC2C(3, C2CRegisterRequest{
+		Direction: "inbound", TargetPeerID: b.Node.id, TargetGeneration: int64Ptr(1),
+		Grant: C2CGrantSpec{GrantID: renGID, SourcePeerID: a.Node.id, SourceThreadID: "rs", TargetThreadID: "rt", TargetPort: 3200, ExpiresAt: initExp},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	rs, err := a.Node.DialC2C(context.Background(), renGID, "rs", 1)
+	if err != nil {
+		t.Fatalf("DialC2C before renewal: %v", err)
+	}
+	defer rs.Close()
+	extExp := curNow.Add(30 * time.Minute).UnixMilli()
+	if _, err := pa.RenewGrant(5, GrantRenewRequest{GrantID: renGID, ExpiresAt: extExp}); err != nil {
+		t.Fatalf("source renew: %v", err)
+	}
+	if _, err := pb.RenewGrant(4, GrantRenewRequest{GrantID: renGID, ExpiresAt: extExp}); err != nil {
+		t.Fatalf("target renew: %v", err)
+	}
+	// Jump wall clock past initial 5m expiry (but before 30m renewed expiry) -> stream stays alive!
+	clockMu.Lock()
+	curNow = curNow.Add(10 * time.Minute)
+	clockMu.Unlock()
+	time.Sleep(60 * time.Millisecond)
+	if err := writeTestFrame(rs, ContainerFrameData, []byte("post-renew")); err != nil {
+		t.Fatalf("active stream closed despite renewal: %v", err)
+	}
+	kind, got, err := readTestFrame(rs)
+	if err != nil || kind != ContainerFrameData || string(got) != "post-renew" {
+		t.Fatalf("post-renew echo: kind=%d got=%q err=%v", kind, got, err)
+	}
+	// Now jump past 30m renewed expiry -> stream closes automatically via wall-clock slice timer!
+	clockMu.Lock()
+	curNow = curNow.Add(25 * time.Minute)
+	clockMu.Unlock()
+	await(t, func() bool {
+		a.Node.mu.Lock()
+		_, active := a.Node.containers.active[renGID]
+		a.Node.mu.unlockQuiet()
+		return !active
+	})
+
+	// 4. Stalled discovery peer during DialContainerSSH is interrupted immediately on grant revoke!
+	stallLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stallLn.Close()
+	stallAccepted := make(chan struct{}, 1)
+	stallRelease := make(chan struct{})
+	defer close(stallRelease)
+	go func() {
+		c, err := stallLn.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		tcConn := tls.Server(c, b.Node.run.serverTLS())
+		if tcConn.Handshake() != nil {
+			return
+		}
+		select {
+		case stallAccepted <- struct{}{}:
+		default:
+		}
+		<-stallRelease
+	}()
+	stallSlug := ContainerThreadSlug("stall%3Atest")
+	if _, err := pa.RegisterEditor(6, EditorRegisterRequest{
+		GrantID:        "ed-stall-revoke",
+		Direction:      "outbound",
+		SourcePeerID:   a.Node.id,
+		TargetPeerID:   b.Node.id,
+		TargetThreadID: "stall%3Atest",
+		TargetSlug:     stallSlug,
+		ExpiresAt:      curNow.Add(time.Hour).UnixMilli(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Redirect b's peer address on the test network to our stalling TLS listener!
+	network.mu.Lock()
+	network.addresses[outPair.PeerID] = stallLn.Addr().String()
+	network.mu.Unlock()
+	dialDone := make(chan error, 1)
+	go func() {
+		c, err := a.Node.DialContainerSSH(b.Node.id, stallSlug)
+		if c != nil {
+			c.Close()
+		}
+		dialDone <- err
+	}()
+	select {
+	case <-stallAccepted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalling TLS listener did not receive DialContainerSSH")
+	}
+	startRevoke := time.Now()
+	if _, err := pa.RevokeGrant(7, "ed-stall-revoke"); err != nil {
+		t.Fatalf("RevokeGrant during stalled discovery: %v", err)
+	}
+	select {
+	case err := <-dialDone:
+		if err == nil {
+			t.Fatal("DialContainerSSH unexpectedly succeeded against stalling peer")
+		}
+		if elapsed := time.Since(startRevoke); elapsed > 2*time.Second {
+			t.Fatalf("stalled DialContainerSSH took %v to cancel after grant revoke", elapsed)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("stalled DialContainerSSH did not interrupt on grant revoke")
 	}
 }

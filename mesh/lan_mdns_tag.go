@@ -12,13 +12,13 @@ import (
 )
 
 const (
-	mdnsServiceType    = "_noli-mesh._tcp"
-	mdnsServiceFQDN    = "_noli-mesh._tcp.local."
-	mdnsDomain         = "local."
-	mdnsMulticastIPv4  = "224.0.0.251"
-	mdnsPort           = 5353
-	mdnsTagHexLen      = 16
-	mdnsDefaultTTL     = 120
+	mdnsServiceType   = "_noli-mesh._tcp"
+	mdnsServiceFQDN   = "_noli-mesh._tcp.local."
+	mdnsDomain        = "local."
+	mdnsMulticastIPv4 = "224.0.0.251"
+	mdnsPort          = 5353
+	mdnsTagHexLen     = 16
+	mdnsDefaultTTL    = 120
 )
 
 // mdnsTagForDay computes the rotating daily 64-bit HMAC-SHA256 mDNS discovery

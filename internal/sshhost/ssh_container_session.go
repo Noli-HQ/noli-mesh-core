@@ -42,10 +42,13 @@ func formatContainerEnv(env map[string]string) []string {
 }
 
 type containerExecBridge struct {
-	conn    net.Conn
-	writeMu sync.Mutex
-	done    chan containerExecResult
-	stop    sync.Once
+	ctx       context.Context
+	conn      net.Conn
+	writeSem  chan struct{}
+	done      chan containerExecResult
+	stdinDone chan struct{}
+	stop      sync.Once
+	stopCtx   func() bool
 }
 
 type containerExecResult struct {
@@ -54,50 +57,77 @@ type containerExecResult struct {
 	err      error
 }
 
-func (b *containerExecBridge) writeFrame(kind byte, payload []byte) error {
-	b.writeMu.Lock()
-	defer b.writeMu.Unlock()
+func (b *containerExecBridge) writeFrame(kind byte, payload []byte, bounded bool) error {
+	if bounded {
+		timer := time.NewTimer(2 * time.Second)
+		select {
+		case b.writeSem <- struct{}{}:
+			timer.Stop()
+		case <-b.ctx.Done():
+			timer.Stop()
+			return b.ctx.Err()
+		case <-timer.C:
+			return errors.New("broker control write timed out")
+		}
+	} else {
+		select {
+		case b.writeSem <- struct{}{}:
+		case <-b.ctx.Done():
+			return b.ctx.Err()
+		}
+	}
+	defer func() { <-b.writeSem }()
 	return WriteContainerFrame(b.conn, kind, payload)
 }
 
 func (b *containerExecBridge) resize(cols, rows uint16) error {
 	payload := EncodeContainerResizePayload(cols, rows)
-	return b.writeFrame(ContainerFrameResize, payload[:])
+	return b.writeFrame(ContainerFrameResize, payload[:], true)
 }
 
 func (b *containerExecBridge) signal(name string) error {
 	if !containerSignalAllowed(name) {
 		return errors.ErrUnsupported
 	}
-	return b.writeFrame(ContainerFrameSignal, []byte(name))
+	return b.writeFrame(ContainerFrameSignal, []byte(name), true)
 }
 
 func (b *containerExecBridge) close() {
 	b.stop.Do(func() {
+		if b.stopCtx != nil {
+			b.stopCtx()
+		}
 		_ = b.conn.Close()
 	})
 }
 
-func startContainerExecBridge(channel ssh.Channel, brokerConn net.Conn) *containerExecBridge {
+func startContainerExecBridge(ctx context.Context, channel ssh.Channel, brokerConn net.Conn) *containerExecBridge {
 	bridge := &containerExecBridge{
-		conn: brokerConn,
-		done: make(chan containerExecResult, 1),
+		ctx:       ctx,
+		conn:      brokerConn,
+		writeSem:  make(chan struct{}, 1),
+		done:      make(chan containerExecResult, 1),
+		stdinDone: make(chan struct{}),
 	}
+	// Independent revocation/cancellation watcher: guarantees a stalled broker
+	// write is interrupted immediately even if stdin holds writeSem.
+	bridge.stopCtx = context.AfterFunc(ctx, bridge.close)
 
 	// Channel stdin -> broker Frame 1 (stdin) + Frame 6 (EOF).
 	go func() {
+		defer close(bridge.stdinDone)
 		buf := make([]byte, ContainerMaxForwardPayload)
 		defer clear(buf)
 		for {
 			n, err := channel.Read(buf)
 			if n > 0 {
-				if werr := bridge.writeFrame(ContainerFrameStdin, buf[:n]); werr != nil {
+				if werr := bridge.writeFrame(ContainerFrameStdin, buf[:n], false); werr != nil {
 					return
 				}
 			}
 			if err != nil {
 				if errors.Is(err, io.EOF) {
-					_ = bridge.writeFrame(ContainerFrameEOF, nil)
+					_ = bridge.writeFrame(ContainerFrameEOF, nil, true)
 				}
 				return
 			}
@@ -223,6 +253,7 @@ func serveContainerSSHSession(ctx context.Context, incoming ssh.NewChannel, brok
 			if done != nil {
 				<-done
 			}
+			<-proc.stdinDone
 		}
 	}()
 
@@ -233,22 +264,28 @@ func serveContainerSSHSession(ctx context.Context, incoming ssh.NewChannel, brok
 		case <-timer.C:
 			return
 		case res := <-done:
+			finished := proc
 			proc = nil
 			done = nil
-			status := uint32(0)
+			// Unexpected broker EOF before Frame 5 exit MUST report failure (never exit 0).
+			status := uint32(255)
 			if res.hasExit {
 				status = res.exitCode
-			} else if res.err != nil {
-				status = 1
 			}
 			_, _ = channel.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 			_ = channel.CloseWrite()
+			_ = channel.Close()
+			if finished != nil {
+				finished.close()
+				<-finished.stdinDone
+			}
 			return
 		case req, open := <-requests:
 			if !open {
 				return
 			}
 			accepted := false
+			replied := false
 			started := done != nil
 			switch req.Type {
 			case "env":
@@ -300,7 +337,12 @@ func serveContainerSSHSession(ctx context.Context, incoming ssh.NewChannel, brok
 					brokerConn, openErr := broker.OpenExec(openCtx, execReq)
 					cancel()
 					if openErr == nil {
-						proc = startContainerExecBridge(channel, brokerConn)
+						// Reply SSH_MSG_CHANNEL_SUCCESS BEFORE pumping broker stdout/EOF.
+						if req.WantReply {
+							_ = req.Reply(true, nil)
+						}
+						replied = true
+						proc = startContainerExecBridge(ctx, channel, brokerConn)
 						done = proc.done
 						timer.Stop()
 						accepted = true
@@ -313,7 +355,11 @@ func serveContainerSSHSession(ctx context.Context, incoming ssh.NewChannel, brok
 					brokerConn, openErr := broker.OpenSFTP(openCtx, threadID, generation)
 					cancel()
 					if openErr == nil {
-						proc = startContainerExecBridge(channel, brokerConn)
+						if req.WantReply {
+							_ = req.Reply(true, nil)
+						}
+						replied = true
+						proc = startContainerExecBridge(ctx, channel, brokerConn)
 						done = proc.done
 						timer.Stop()
 						accepted = true
@@ -325,7 +371,7 @@ func serveContainerSSHSession(ctx context.Context, incoming ssh.NewChannel, brok
 					accepted = proc.signal(value.Signal) == nil
 				}
 			}
-			if req.WantReply {
+			if req.WantReply && !replied {
 				_ = req.Reply(accepted, nil)
 			}
 		}

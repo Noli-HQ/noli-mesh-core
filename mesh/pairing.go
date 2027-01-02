@@ -387,6 +387,7 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 			h.disk.Incoming[controllerID] = incomingGrant{Controller: Controller{ControllerID: controllerID, Name: p.view.Name,
 				CreatedMS: time.Now().UnixMilli(), Generation: generation, RequestID: offer.RequestID, Role: p.role}, SPKI: p.spki}
 			if err := h.store.save(h.disk); err != nil {
+				var containerTD containerTeardown
 				if !stateSaveCommitted(err) {
 					if exists {
 						h.disk.Incoming[controllerID] = old
@@ -398,24 +399,27 @@ func (h *Node) acceptPair(r *networkRun, w http.ResponseWriter, req *http.Reques
 						_ = forceCloseConn(live)
 					}
 					r.closeInboundMux(controllerID)
-					h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
+					containerTD = h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
 				}
 				message := err.Error()
 				p.view.State, p.view.Code, p.view.Error = "error", "", &message
 				h.mu.Unlock()
+				containerTD.execute()
 				return
 			}
 			// The grant has a new generation: connections registered under the
 			// old one carry its preface, so they close as on revoke.
+			var containerTD containerTeardown
 			if exists {
 				for live := range h.inbound[controllerID] {
 					_ = forceCloseConn(live)
 				}
 				r.closeInboundMux(controllerID)
-				h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
+				containerTD = h.retireIncomingContainerGrantsLocked(controllerID, "pairing_replaced")
 			}
 			p.view.State, p.view.Code = "complete", ""
 			h.mu.Unlock()
+			containerTD.execute()
 			writeJSON(conn, pairMessage{"complete"})
 			return
 		}
@@ -488,6 +492,7 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 				}
 				h.disk.Outgoing[p.view.InstanceID] = outgoingGrant{PairedServer: PairedServer{p.view.InstanceID, nextPeerID, p.view.Name}, SPKI: p.spki}
 				if err := h.store.save(h.disk); err != nil {
+					var containerTD containerTeardown
 					if !stateSaveCommitted(err) {
 						if exists {
 							h.disk.Outgoing[p.view.InstanceID] = old
@@ -501,24 +506,27 @@ func (h *Node) finishOutgoing(r *networkRun, p *pendingPair, reader *bufio.Reade
 						}
 						delete(h.outbound, p.view.InstanceID)
 						r.closeOutboundMux(p.view.InstanceID)
-						h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
+						containerTD = h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
 					}
 					message := err.Error()
 					p.view.State, p.view.Code, p.view.Error = "error", "", &message
 					h.mu.Unlock()
+					containerTD.execute()
 					return
 				}
 				h.bumpGrantGenLocked(p.view.InstanceID)
+				var containerTD containerTeardown
 				if exists {
 					for live := range h.outbound[p.view.InstanceID] {
 						_ = forceCloseConn(live)
 					}
 					delete(h.outbound, p.view.InstanceID)
 					r.closeOutboundMux(p.view.InstanceID)
-					h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
+					containerTD = h.retireOutgoingContainerGrantsLocked(p.view.InstanceID, "pairing_replaced")
 				}
 				p.view.State, p.view.Code = "complete", ""
 				h.mu.Unlock()
+				containerTD.execute()
 				return
 			default:
 				h.mu.unlockQuiet()

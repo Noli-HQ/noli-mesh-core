@@ -25,7 +25,9 @@ func TestNativeContextTwoServerSmoke(t *testing.T) {
 		t.Skip("native scoped context fixture is opt-in")
 	}
 	for _, path := range []string{sourceIngress, destinationIngress, readyPath, donePath} {
-		if path == "" || !filepath.IsAbs(path) { t.Fatal("native fixture paths must be absolute") }
+		if path == "" || !filepath.IsAbs(path) {
+			t.Fatal("native fixture paths must be absolute")
+		}
 	}
 	if _, err := os.Stat(donePath); err == nil || !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("native completion signal must not already exist")
@@ -35,29 +37,42 @@ func TestNativeContextTwoServerSmoke(t *testing.T) {
 	destination := startNode(t, network, "native-destination", "", destinationIngress)
 	for _, node := range []*testNode{source, destination} {
 		run, err := node.Node.currentRun()
-		if err != nil { t.Fatal(err) }
-		if err := node.Node.discover(run); err != nil { t.Fatal(err) }
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := node.Node.discover(run); err != nil {
+			t.Fatal(err)
+		}
 		if len(node.Node.Status().Controllers) != 0 || len(node.Node.Status().Servers) != 0 {
 			t.Fatal("native scoped fixture unexpectedly paired")
 		}
 	}
 	metadata := struct {
-		SourceMachine string `json:"source_machine"`
+		SourceMachine      string `json:"source_machine"`
 		DestinationMachine string `json:"destination_machine"`
-		SourceControl string `json:"source_control"`
+		SourceControl      string `json:"source_control"`
 		DestinationControl string `json:"destination_control"`
 	}{source.Node.id, destination.Node.id, source.control, destination.control}
 	data, err := json.Marshal(metadata)
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	// O_EXCL prevents overwriting an unrelated metadata file. This file contains
 	// only public certificate fingerprints and local socket paths, no secrets.
 	ready, err := os.OpenFile(readyPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if err != nil { t.Fatal("cannot publish native fixture metadata", err) }
-	if _, err := ready.Write(append(data, '\n')); err != nil { ready.Close(); t.Fatal(err) }
-	if err := ready.Close(); err != nil { t.Fatal(err) }
-	deadline := time.NewTimer(180*time.Second)
+	if err != nil {
+		t.Fatal("cannot publish native fixture metadata", err)
+	}
+	if _, err := ready.Write(append(data, '\n')); err != nil {
+		ready.Close()
+		t.Fatal(err)
+	}
+	if err := ready.Close(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.NewTimer(180 * time.Second)
 	defer deadline.Stop()
-	ticker := time.NewTicker(25*time.Millisecond)
+	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
@@ -71,7 +86,9 @@ func TestNativeContextTwoServerSmoke(t *testing.T) {
 					}
 				}
 				return
-			} else if !errors.Is(err, os.ErrNotExist) { t.Fatal("cannot inspect native completion signal", err) }
+			} else if !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("cannot inspect native completion signal", err)
+			}
 		}
 	}
 }

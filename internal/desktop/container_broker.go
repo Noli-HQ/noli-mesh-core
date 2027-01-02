@@ -18,9 +18,11 @@ import (
 
 const (
 	maxBrokerLine        = 4096
+	maxBrokerExecReqLine = (1 << 20) + (64 << 10) // 1 MiB exec command + env + JSON overhead
 	brokerHandshakeLimit = 7 * time.Second
 	maxC2CHandshakes     = 16
 	maxC2CServerConns    = 128
+	maxC2COverloadReply  = 16
 )
 
 // validateServeEndpoints checks every configured and derived endpoint path for
@@ -55,11 +57,14 @@ func validateServeEndpoints(control, ingress, containerBroker string, localOnly 
 		if err := validateEndpointPath(containerBroker); err != nil {
 			return err
 		}
-		c2cPath := control + ".c2c"
-		if err := validateEndpointPath(c2cPath); err != nil {
-			return err
+		paths = append(paths, containerBroker)
+		if !localOnly {
+			c2cPath := control + ".c2c"
+			if err := validateEndpointPath(c2cPath); err != nil {
+				return err
+			}
+			paths = append(paths, c2cPath)
 		}
-		paths = append(paths, containerBroker, c2cPath)
 	}
 
 	seen := make(map[string]struct{}, len(paths))
@@ -93,7 +98,7 @@ type brokerReply struct {
 	Ops           []string `json:"ops,omitempty"`
 }
 
-func (c *RestrictedBrokerClient) dialAndHandshake(ctx context.Context, req any) (net.Conn, *bufio.Reader, brokerReply, error) {
+func (c *RestrictedBrokerClient) dialAndHandshake(ctx context.Context, req any, maxReqLine int) (net.Conn, *bufio.Reader, brokerReply, error) {
 	if c == nil || c.endpoint == "" {
 		return nil, nil, brokerReply{}, mesh.ErrContainerUnavailable
 	}
@@ -111,18 +116,25 @@ func (c *RestrictedBrokerClient) dialAndHandshake(ctx context.Context, req any) 
 		_ = conn.SetDeadline(dl)
 	}
 	data, err := json.Marshal(req)
-	if err != nil || len(data)+1 > maxBrokerLine {
+	if err != nil || len(data)+1 > maxReqLine {
+		clear(data)
 		_ = conn.Close()
 		return nil, nil, brokerReply{}, mesh.ErrContainerValidation
 	}
 	data = append(data, '\n')
-	if _, err := conn.Write(data); err != nil {
+	_, writeErr := conn.Write(data)
+	clear(data)
+	if writeErr != nil {
 		_ = conn.Close()
 		return nil, nil, brokerReply{}, mesh.ErrContainerUnavailable
 	}
 	reader := bufio.NewReaderSize(conn, 4096)
 	line, err := readLine(reader, maxBrokerLine)
 	if err != nil {
+		_ = conn.Close()
+		return nil, nil, brokerReply{}, mesh.ErrContainerUnavailable
+	}
+	if !mesh.ValidStrictJSONUTF8(line) {
 		_ = conn.Close()
 		return nil, nil, brokerReply{}, mesh.ErrContainerUnavailable
 	}
@@ -151,7 +163,7 @@ func (c *RestrictedBrokerClient) ProbeCapabilities(ctx context.Context) (int, []
 	conn, _, reply, err := c.dialAndHandshake(ctx, struct {
 		Version int    `json:"version"`
 		Op      string `json:"op"`
-	}{Version: 1, Op: "capabilities"})
+	}{Version: 1, Op: "capabilities"}, maxBrokerLine)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -184,7 +196,7 @@ func (c *RestrictedBrokerClient) DialContainerLocal(ctx context.Context, purpose
 		ThreadID:   threadID,
 		Generation: generation,
 		TargetPort: targetPort,
-	})
+	}, maxBrokerLine)
 	if err != nil {
 		return nil, err
 	}
@@ -230,7 +242,7 @@ func (c *RestrictedBrokerClient) OpenExec(ctx context.Context, req sshhost.Conta
 		wireReq.Cols = req.Cols
 		wireReq.Rows = req.Rows
 	}
-	conn, reader, _, err := c.dialAndHandshake(ctx, wireReq)
+	conn, reader, _, err := c.dialAndHandshake(ctx, wireReq, maxBrokerExecReqLine)
 	if err != nil {
 		return nil, err
 	}
@@ -252,7 +264,7 @@ func (c *RestrictedBrokerClient) OpenSFTP(ctx context.Context, threadID string, 
 		Op:         "sftp_stdio",
 		ThreadID:   threadID,
 		Generation: generation,
-	})
+	}, maxBrokerLine)
 	if err != nil {
 		return nil, err
 	}
@@ -324,7 +336,7 @@ func parseStrictUint64(raw json.RawMessage) (uint64, bool) {
 
 func parseStrictString(raw json.RawMessage) (string, bool) {
 	b := bytes.TrimSpace(raw)
-	if len(b) < 2 || b[0] != '"' {
+	if len(b) < 2 || b[0] != '"' || !mesh.ValidStrictJSONUTF8(b) {
 		return "", false
 	}
 	var s string
@@ -345,9 +357,13 @@ func parseStrictBool(raw json.RawMessage) (bool, bool) {
 	return false, false
 }
 
-// parseExactJSONObject decodes a single JSON object rejecting duplicate keys
-// (including escaped duplicates), non-objects, and trailing tokens.
+// parseExactJSONObject decodes a single JSON object rejecting invalid raw UTF-8,
+// unpaired UTF-16 surrogates, duplicate keys (including escaped duplicates),
+// non-objects, and trailing tokens.
 func parseExactJSONObject(line []byte) (map[string]json.RawMessage, bool) {
+	if !mesh.ValidStrictJSONUTF8(line) {
+		return nil, false
+	}
 	dec := json.NewDecoder(bytes.NewReader(line))
 	tok, err := dec.Token()
 	if err != nil || tok != json.Delim('{') {
@@ -414,6 +430,7 @@ func parseC2CDialRequest(line []byte) (c2cDialRequest, bool) {
 func ServeContainerC2C(ctx context.Context, h c2cDialNode, listener net.Listener) error {
 	handshakes := make(chan struct{}, maxC2CHandshakes)
 	active := make(chan struct{}, maxC2CServerConns)
+	overloadReplies := make(chan struct{}, maxC2COverloadReply)
 	var (
 		mu    sync.Mutex
 		conns = make(map[net.Conn]struct{})
@@ -434,6 +451,22 @@ func ServeContainerC2C(ctx context.Context, h c2cDialNode, listener net.Listener
 		_ = listener.Close()
 	}()
 
+	replyBusy := func(c net.Conn) {
+		select {
+		case overloadReplies <- struct{}{}:
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				defer func() { <-overloadReplies }()
+				defer c.Close()
+				_ = c.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+				_ = controlReply(c, nil, mesh.ErrContainerBusy)
+			}()
+		default:
+			_ = c.Close()
+		}
+	}
+
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -445,14 +478,14 @@ func ServeContainerC2C(ctx context.Context, h c2cDialNode, listener net.Listener
 		select {
 		case active <- struct{}{}:
 		default:
-			_ = conn.Close()
+			replyBusy(conn)
 			continue
 		}
 		select {
 		case handshakes <- struct{}{}:
 		default:
 			<-active
-			_ = conn.Close()
+			replyBusy(conn)
 			continue
 		}
 		wg.Add(1)

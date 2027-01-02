@@ -17,17 +17,19 @@ import (
 )
 
 type recordedBroker struct {
-	mu           sync.Mutex
-	execReqs     []ContainerExecRequest
-	sftpCalls    int
-	dialPorts    []uint16
-	resizes      [][4]byte
-	signals      []string
-	sftpErr      error
-	dialErr      error
-	openConns    []net.Conn
-	blockExec    chan struct{}
-	execEntered  chan struct{}
+	mu          sync.Mutex
+	execReqs    []ContainerExecRequest
+	sftpCalls   int
+	dialPorts   []uint16
+	resizes     [][4]byte
+	signals     []string
+	sftpErr     error
+	dialErr     error
+	openConns   []net.Conn
+	blockExec   chan struct{}
+	execEntered chan struct{}
+	stallRead   bool
+	eofNoExit   bool
 }
 
 func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest) (net.Conn, error) {
@@ -35,6 +37,8 @@ func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest)
 	b.execReqs = append(b.execReqs, req)
 	block := b.blockExec
 	entered := b.execEntered
+	stallRead := b.stallRead
+	eofNoExit := b.eofNoExit
 	b.mu.Unlock()
 
 	c1, c2 := net.Pipe()
@@ -49,6 +53,16 @@ func (b *recordedBroker) OpenExec(ctx context.Context, req ContainerExecRequest)
 			case entered <- struct{}{}:
 			default:
 			}
+		}
+		if eofNoExit {
+			// Write partial stdout and close WITHOUT Frame 5 exit (simulating broker crash).
+			_ = WriteContainerFrame(c2, ContainerFrameStdout, []byte("partial-before-crash"))
+			return
+		}
+		if stallRead {
+			// Never read from c2 so stdin writes block until connection is closed on revoke.
+			<-ctx.Done()
+			return
 		}
 		if block != nil {
 			// Read resize/signal frames while open until cancelled or released.
@@ -475,4 +489,70 @@ func TestSSHContainerBackendExecPTYResizeSignalSFTPForward(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("ActiveChannels leaked: %d", host.ActiveChannels())
+}
+
+func TestSSHContainerUnexpectedEOFAndStalledBrokerRevocation(t *testing.T) {
+	// 1. Broker EOF before Frame 5 exit MUST return exit status 255 (never silent exit 0).
+	brokerEOF := &recordedBroker{eofNoExit: true}
+	_, clientEOF, _ := startContainerSSHFixture(t, brokerEOF)
+	sessEOF, err := clientEOF.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	sessEOF.Stdout = &out
+	err = sessEOF.Run("make test")
+	var exitErr *ssh.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitStatus() != 255 {
+		t.Fatalf("unexpected broker EOF must fail with exit status 255, got err=%v", err)
+	}
+	if out.String() != "partial-before-crash" {
+		t.Fatalf("missing stdout before crash: %q", out.String())
+	}
+	_ = sessEOF.Close()
+
+	// 2. Stalled broker (never reads stdin) + queued resize/signal MUST abort immediately
+	// upon revocation (ctx cancel) with zero leaked ActiveChannels!
+	brokerStall := &recordedBroker{
+		stallRead:   true,
+		execEntered: make(chan struct{}, 1),
+	}
+	hostStall, clientStall, cancelStall := startContainerSSHFixture(t, brokerStall)
+	sessStall, err := clientStall.NewSession()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessStall.RequestPty("xterm", 24, 80, ssh.TerminalModes{}); err != nil {
+		t.Fatal(err)
+	}
+	stdinPipe, err := sessStall.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sessStall.Shell(); err != nil {
+		t.Fatal(err)
+	}
+	<-brokerStall.execEntered
+
+	// Flood stdin so stdin goroutine blocks in brokerConn.Write holding writeSem.
+	go func() {
+		_, _ = stdinPipe.Write(bytes.Repeat([]byte("A"), 64*1024))
+	}()
+	time.Sleep(30 * time.Millisecond)
+	// Queue resize + signal while stdin is stalled, then immediately revoke!
+	go func() {
+		_ = sessStall.WindowChange(30, 100)
+		_ = sessStall.Signal(ssh.SIGTERM)
+	}()
+	time.Sleep(20 * time.Millisecond)
+	cancelStall()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if hostStall.ActiveChannels() == 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("stalled broker revocation leaked ActiveChannels: %d", hostStall.ActiveChannels())
 }

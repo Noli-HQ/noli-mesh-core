@@ -196,7 +196,7 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 	}
 
 	var bind c2cBindRequest
-	if err := readJSON(rw.Reader, &bind); err != nil {
+	if err := readStrictWireJSON(rw.Reader, &bind); err != nil {
 		_ = writeContainerBindAck(rawConn, false, "denied")
 		return
 	}
@@ -210,12 +210,12 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 	}
 
 	var (
-		failCode     string
-		evicted      *muxSession
-		td           containerTeardown
-		meta         c2cSessionMeta
-		grantRegID   uint64
-		policyEpoch  uint64
+		failCode    string
+		evicted     *muxSession
+		td          containerTeardown
+		meta        c2cSessionMeta
+		grantRegID  uint64
+		policyEpoch uint64
 	)
 
 	h.mu.Lock()
@@ -227,6 +227,7 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 		failCode = "unavailable"
 	default:
 		now := reg.now()
+		wallNow := now.Round(0)
 		if ret, retired := reg.retired[bind.GrantID]; retired {
 			if ret.kind == grantKindC2C && ret.direction == grantDirInbound && ret.sourcePeerID == sourcePeerID {
 				failCode = "revoked"
@@ -234,7 +235,24 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 				failCode = "denied"
 			}
 		} else if fenced, isFenced := reg.fenced[bind.GrantID]; isFenced {
-			if fenced.binding.Kind == grantKindC2C && fenced.binding.Direction == grantDirInbound && fenced.binding.SourcePeerID == sourcePeerID {
+			if !wallNow.Before(fenced.expiresAt) {
+				delete(reg.fenced, bind.GrantID)
+				reg.retired[bind.GrantID] = retiredGrantRecord{
+					direction:    fenced.binding.Direction,
+					kind:         fenced.binding.Kind,
+					sourcePeerID: fenced.binding.SourcePeerID,
+					targetPeerID: fenced.binding.TargetPeerID,
+					targetSlug:   fenced.binding.TargetSlug,
+					reason:       "expired",
+					expiresAt:    fenced.expiresAt,
+					retiredAt:    wallNow,
+				}
+				if fenced.binding.Kind == grantKindC2C && fenced.binding.Direction == grantDirInbound && fenced.binding.SourcePeerID == sourcePeerID {
+					failCode = "expired"
+				} else {
+					failCode = "denied"
+				}
+			} else if fenced.binding.Kind == grantKindC2C && fenced.binding.Direction == grantDirInbound && fenced.binding.SourcePeerID == sourcePeerID {
 				failCode = "unavailable"
 			} else {
 				failCode = "denied"
@@ -256,12 +274,12 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 			h.retireGrantLocked(g.id, g, "expired", true, now, &td)
 			failCode = "expired"
 		} else {
-			if len(reg.c2cInboundByID[g.id]) >= maxC2CSessionsPerGrant {
+			if len(reg.c2cInboundByID[g.id])+reg.c2cPendingSessionsGrant[g.id] >= maxC2CSessionsPerGrant {
 				evicted = h.evictIdleGrantSessionLocked(reg.c2cInboundByID[g.id])
 			}
-			if len(reg.c2cInboundByID[g.id]) >= maxC2CSessionsPerGrant ||
-				len(reg.c2cSessions) >= maxC2CSessionsGlobal ||
-				reg.c2cSessionsPeer[sourcePeerID] >= maxC2CSessionsPerPeer {
+			if len(reg.c2cInboundByID[g.id])+reg.c2cPendingSessionsGrant[g.id] >= maxC2CSessionsPerGrant ||
+				len(reg.c2cSessions)+reg.c2cPendingSessionsGlobal+len(reg.c2cDialFlights) >= maxC2CSessionsGlobal ||
+				reg.c2cSessionsPeer[sourcePeerID]+reg.c2cPendingSessionsPeer[sourcePeerID] >= maxC2CSessionsPerPeer {
 				failCode = "busy"
 			} else {
 				grantRegID = g.regID
@@ -275,8 +293,13 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 					transport:   info.transport,
 					slotGen:     info.gen,
 				}
-				// Reserve live-access and untrack the raw *tls.Conn from h.connections
-				// BEFORE sending bind ACK (Guard 2: always rawConn, never *prefixConn).
+				// Atomically reserve session capacity, pending transport ownership,
+				// live-access ref, and untrack rawConn from h.connections BEFORE
+				// sending bind ACK (Guard 2: always rawConn, never *prefixConn).
+				reg.c2cPendingSessionsGlobal++
+				reg.c2cPendingSessionsPeer[sourcePeerID]++
+				reg.c2cPendingSessionsGrant[g.id]++
+				g.pendingC2CConns[rawConn] = c2cPendingConnMeta{transport: info.transport, slotGen: info.gen}
 				h.retainGrantLiveAccessLocked(g)
 				delete(h.connections, rawConn)
 				handedOff = true
@@ -294,13 +317,40 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 		return
 	}
 
-	releasePreStart := func() {
-		h.mu.Lock()
-		if h.containers != nil {
-			if g := h.containers.active[meta.grantID]; g != nil && g.regID == meta.regID {
-				h.releaseGrantLiveAccessLocked(g)
+	releasePendingSlotLocked := func(reg *containerRegistry, transferTo *muxSession) {
+		if reg == nil {
+			return
+		}
+		if reg.c2cPendingSessionsGlobal > 0 {
+			reg.c2cPendingSessionsGlobal--
+		}
+		if n := reg.c2cPendingSessionsPeer[sourcePeerID]; n <= 1 {
+			delete(reg.c2cPendingSessionsPeer, sourcePeerID)
+		} else {
+			reg.c2cPendingSessionsPeer[sourcePeerID] = n - 1
+		}
+		if n := reg.c2cPendingSessionsGrant[meta.grantID]; n <= 1 {
+			delete(reg.c2cPendingSessionsGrant, meta.grantID)
+		} else {
+			reg.c2cPendingSessionsGrant[meta.grantID] = n - 1
+		}
+		activeG := reg.active[meta.grantID]
+		if activeG != nil && activeG.regID == meta.regID {
+			delete(activeG.pendingC2CConns, rawConn)
+			if transferTo != nil {
+				reg.c2cSessions[transferTo] = meta
+				reg.c2cInboundByID[meta.grantID] = append(reg.c2cInboundByID[meta.grantID], transferTo)
+				reg.c2cSessionsPeer[sourcePeerID]++
+				activeG.c2cSessions[transferTo] = struct{}{}
+			} else {
+				h.releaseGrantLiveAccessLocked(activeG)
 			}
 		}
+	}
+
+	releasePreStart := func() {
+		h.mu.Lock()
+		releasePendingSlotLocked(h.containers, nil)
 		h.mu.unlockQuiet()
 		_ = forceCloseConn(rawConn)
 	}
@@ -330,24 +380,18 @@ func (h *Node) acceptContainerC2C(r *networkRun, w http.ResponseWriter, req *htt
 		reg.brokerReady &&
 		reg.brokerC2C &&
 		h.transportOnlineLocked(r, info.transport, info.gen)
-	var activeGrant *containerGrant
 	if stillValid {
-		activeGrant = reg.active[meta.grantID]
+		activeGrant := reg.active[meta.grantID]
 		stillValid = activeGrant != nil && activeGrant.regID == grantRegID && !h.grantExpiredAtLocked(activeGrant, reg.now()) && h.grantPairingValidLocked(activeGrant)
 	}
 	if !stillValid {
-		if activeGrant != nil && activeGrant.regID == grantRegID {
-			h.releaseGrantLiveAccessLocked(activeGrant)
-		}
+		releasePendingSlotLocked(reg, nil)
 		h.mu.unlockQuiet()
 		_ = forceCloseConn(streamConn)
 		return
 	}
-	// Transfer the reserved live-access reference from pre-start directly to sess.
-	reg.c2cSessions[sess] = meta
-	reg.c2cInboundByID[meta.grantID] = append(reg.c2cInboundByID[meta.grantID], sess)
-	reg.c2cSessionsPeer[sourcePeerID]++
-	activeGrant.c2cSessions[sess] = struct{}{}
+	// Atomically transfer the reserved pending session slot + live-access ref to sess.
+	releasePendingSlotLocked(reg, sess)
 	h.mu.unlockQuiet()
 
 	defer func() {
@@ -448,16 +492,16 @@ func (h *Node) acceptC2CStreamWorker(r *networkRun, sess *muxSession, meta c2cSe
 	}()
 
 	var (
-		targetThreadID   string
-		targetGen        int64
-		targetPort       uint16
-		grantCtx         context.Context
-		brokerDialTO     time.Duration
-		halfCloseTO      time.Duration
-		acceptDelayHook  func()
-		grantRetired     bool
-		unavailable      bool
-		td               containerTeardown
+		targetThreadID  string
+		targetGen       int64
+		targetPort      uint16
+		grantCtx        context.Context
+		brokerDialTO    time.Duration
+		halfCloseTO     time.Duration
+		acceptDelayHook func()
+		grantRetired    bool
+		unavailable     bool
+		td              containerTeardown
 	)
 	h.mu.Lock()
 	reg := h.containers
@@ -629,7 +673,23 @@ func (h *Node) DialC2C(parent context.Context, grantID, sourceThreadID string, s
 		h.mu.unlockQuiet()
 		return nil, ErrContainerGrantRevoked
 	}
-	if _, fenced := reg.fenced[grantID]; fenced {
+	if fenced, isFenced := reg.fenced[grantID]; isFenced {
+		wallNow := reg.now().Round(0)
+		if !wallNow.Before(fenced.expiresAt) {
+			delete(reg.fenced, grantID)
+			reg.retired[grantID] = retiredGrantRecord{
+				direction:    fenced.binding.Direction,
+				kind:         fenced.binding.Kind,
+				sourcePeerID: fenced.binding.SourcePeerID,
+				targetPeerID: fenced.binding.TargetPeerID,
+				targetSlug:   fenced.binding.TargetSlug,
+				reason:       "expired",
+				expiresAt:    fenced.expiresAt,
+				retiredAt:    wallNow,
+			}
+			h.mu.unlockQuiet()
+			return nil, ErrContainerGrantExpired
+		}
 		h.mu.unlockQuiet()
 		return nil, ErrContainerUnavailable
 	}
@@ -760,18 +820,48 @@ func (h *Node) DialC2C(parent context.Context, grantID, sourceThreadID string, s
 
 			releasePending()
 			streamOwned = true
+
+			// Keep source stream permit and live-access ref held until BOTH the
+			// caller closes the stream AND mux flushing completes (C2 I3).
+			var (
+				permitMu    sync.Mutex
+				closeDone   bool
+				flushDone   bool
+				releaseOnce sync.Once
+			)
+			maybeRelease := func() {
+				permitMu.Lock()
+				ready := closeDone && flushDone
+				permitMu.Unlock()
+				if ready {
+					releaseOnce.Do(func() {
+						h.mu.Lock()
+						if h.containers != nil {
+							if cg := h.containers.active[grantID]; cg != nil && cg.regID == regID {
+								delete(cg.c2cStreams, st)
+							}
+							h.releaseC2CStreamPermitLocked(binding.TargetPeerID, grantID, regID)
+						}
+						h.mu.unlockQuiet()
+					})
+				}
+			}
+			markCloseDone := func() {
+				permitMu.Lock()
+				closeDone = true
+				permitMu.Unlock()
+				maybeRelease()
+			}
+			markFlushDone := func() {
+				permitMu.Lock()
+				flushDone = true
+				permitMu.Unlock()
+				maybeRelease()
+			}
+			st.setOnFlushDone(markFlushDone)
 			return &c2cClientStream{
 				muxStream: st,
-				releaseFn: func() {
-					h.mu.Lock()
-					if h.containers != nil {
-						if cg := h.containers.active[grantID]; cg != nil && cg.regID == regID {
-							delete(cg.c2cStreams, st)
-						}
-						h.releaseC2CStreamPermitLocked(binding.TargetPeerID, grantID, regID)
-					}
-					h.mu.unlockQuiet()
-				},
+				releaseFn: markCloseDone,
 			}, nil
 		}
 
@@ -852,9 +942,15 @@ func (h *Node) acquireOutboundC2CSession(
 		if len(reg.c2cOutboundByID[grantID]) >= maxC2CSessionsPerGrant {
 			evicted = h.evictIdleGrantSessionLocked(reg.c2cOutboundByID[grantID])
 		}
+		flightsPeer := 0
+		for _, f := range reg.c2cDialFlights {
+			if f.peerID == binding.TargetPeerID {
+				flightsPeer++
+			}
+		}
 		if len(reg.c2cOutboundByID[grantID]) >= maxC2CSessionsPerGrant ||
-			len(reg.c2cSessions) >= maxC2CSessionsGlobal ||
-			reg.c2cSessionsPeer[binding.TargetPeerID] >= maxC2CSessionsPerPeer {
+			len(reg.c2cSessions)+reg.c2cPendingSessionsGlobal+len(reg.c2cDialFlights) >= maxC2CSessionsGlobal ||
+			reg.c2cSessionsPeer[binding.TargetPeerID]+reg.c2cPendingSessionsPeer[binding.TargetPeerID]+flightsPeer >= maxC2CSessionsPerPeer {
 			h.mu.unlockQuiet()
 			if evicted != nil {
 				_ = evicted.Close()
@@ -964,13 +1060,21 @@ func (h *Node) runOutboundC2CFlight(
 		}
 	}()
 
+	// Bound discovery + CONNECT + bind to flightCtx's overall deadline AND
+	// interrupt immediately if grantCtx/flightCtx cancels (revocation/shutdown).
+	if dl, ok := flightCtx.Deadline(); ok {
+		_ = rawTLSConn.SetDeadline(dl)
+	}
+	stopClose := context.AfterFunc(flightCtx, func() { _ = forceCloseConn(rawTLSConn) })
+	defer stopClose()
+
 	reader, err := persistentDiscoveryAndConnect(rawTLSConn, binding.TargetPeerID, headerNoliC2C, "/v1/container-c2c")
 	if err != nil {
 		resErr = err
 		return
 	}
 
-	_ = rawTLSConn.SetDeadline(time.Now().Add(bindTO))
+	_ = rawTLSConn.SetDeadline(clampSetupDeadline(flightCtx, bindTO))
 	bindReq := c2cBindRequest{
 		Protocol:       ContainerC2CProto,
 		GrantID:        flight.grantID,
@@ -995,6 +1099,14 @@ func (h *Node) runOutboundC2CFlight(
 			retireReason = "peer_expired"
 		}
 		resErr = mapped
+		return
+	}
+	if ack.TargetSlug != "" {
+		resErr = ErrContainerUnavailable
+		return
+	}
+	if !stopClose() {
+		resErr = ErrContainerUnavailable
 		return
 	}
 
@@ -1030,8 +1142,8 @@ func (h *Node) runOutboundC2CFlight(
 		evicted = h.evictIdleGrantSessionLocked(reg.c2cOutboundByID[flight.grantID])
 	}
 	if len(reg.c2cOutboundByID[flight.grantID]) >= maxC2CSessionsPerGrant ||
-		len(reg.c2cSessions) >= maxC2CSessionsGlobal ||
-		reg.c2cSessionsPeer[binding.TargetPeerID] >= maxC2CSessionsPerPeer {
+		len(reg.c2cSessions)+reg.c2cPendingSessionsGlobal >= maxC2CSessionsGlobal ||
+		reg.c2cSessionsPeer[binding.TargetPeerID]+reg.c2cPendingSessionsPeer[binding.TargetPeerID] >= maxC2CSessionsPerPeer {
 		h.mu.unlockQuiet()
 		if evicted != nil {
 			_ = evicted.Close()
